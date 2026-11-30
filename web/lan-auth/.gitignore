@@ -1,0 +1,31 @@
+*
+
+# Metadata files
+!readme.md
+!UNLICENSE
+
+# Config files
+!package.json
+!package-lock.json
+!tsconfig.json
+!.gitignore
+!vite.config.ts
+!uno.config.ts
+!biome.json
+
+# Backbone files
+!index.html
+
+# Assets files
+!public/
+!public/**/
+!public/**/*.svg
+!public/**/*.png
+
+# Source code
+!src/
+!src/**/
+!src/**/*.ts
+!src/**/*.d.ts
+!src/**/*.tsx
+!src/**/*.css

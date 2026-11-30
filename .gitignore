@@ -13,15 +13,21 @@
 *.log
 *.cookie
 *SessionID*
-*token*
-*ticket*
+*.token
+*.ticket
+session-*.json
 .env
 .env.*
 /tmp/
 /.sharlayan-local/
+
+# Frontend build & dependencies
+node_modules/
+/web/lan-auth/dist/
 
 # Editor & OS files
 .DS_Store
 .idea/
 .vscode/
 *~
+/skills/system/
