@@ -1,51 +1,69 @@
 import { applyDiff } from "webjsx"
-import viteLogo from "/vite.svg"
-import webjsxlogo from "/webjsx.png"
 import "@unocss/reset/tailwind.css"
 import "virtual:uno.css"
 import "./style.css"
-import "./counter"
+import "./pages/stageInitialConn"
+import "./pages/stageUsernameInput"
+import "./components/topbar"
+import "./components/bottombar"
 
 class App extends HTMLElement {
-	constructor() {
-		super()
-		this.render()
-	}
+	// stage code:
+	// 0 = initial verification
+	// 1 = login name input
+	// 2 = daoyu one-click auth
+	// 3 = password input
+	// 4 = completed
+	// -1 = error indication
+	stage = 1
+	private stageHost: HTMLDivElement | null = null
 
-	render = () => {
-		const content = (
-			<div w="100vw">
+	connectedCallback() {
+		const shell = (
+			<div class="min-h-screen w-screen flex flex-col">
+				<x-topbar />
 				<div
-					max-w="80rem"
-					m="y-0 x-auto"
-					p="8"
-					un-text="align-center"
-					flex="~ col"
-					items="center"
-				>
-					<div flex="~">
-						<a href="https://vite.dev" target="_blank" rel="noreferrer">
-							<img src={viteLogo} alt="Vite logo" h="24" p="6" />
-						</a>
-						<a href="https://webjsx.org/" target="_blank" rel="noreferrer">
-							<img src={webjsxlogo} alt="TypeScript logo" h="24" p="6" />
-						</a>
-					</div>
-					<h1 font="medium" un-text="3.2rem">
-						Vite + TypeScript + WebJSX
-					</h1>
-					<div class="card">
-						<button id="counter" type="button"></button>
-					</div>
-					<div p="8">
-						<x-counter />
-					</div>
-					<p text="#888">Click on the Vite and WebJSX logos to learn more</p>
-				</div>
+					class="p-2 pt-0 flex-1"
+					ref={(el: Node | null) => {
+						this.stageHost = el as HTMLDivElement | null
+					}}
+				/>
+				<x-bottombar />
 			</div>
 		)
 
-		applyDiff(this, content)
+		applyDiff(this, shell)
+		this.renderStage()
+	}
+
+	changeStage = (stage_num: number) => {
+		this.stage = stage_num
+		this.renderStage()
+	}
+
+	renderStage = () => {
+		if (!this.stageHost) return
+
+		const stageContent = (
+			<>
+				{
+					/* 1st stage - code confirm */
+					this.stage === 0 ? (
+						<x-stage-initial-conn onconfirmed={() => this.changeStage(1)} />
+					) : (
+						<></>
+					)
+				}
+				{
+					/* 2nd stage - username input */
+					this.stage === 1 ? (
+						<x-stage-username-input />
+					) : <></>
+				}
+			</>
+		)
+
+		applyDiff(this.stageHost, stageContent)
 	}
 }
 
