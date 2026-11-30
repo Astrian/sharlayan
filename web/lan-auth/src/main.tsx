@@ -1,6 +1,7 @@
 import { applyDiff } from "webjsx"
 import "@unocss/reset/tailwind.css"
 import "virtual:uno.css"
+import 'remixicon/fonts/remixicon.css'
 import "./style.css"
 import "./pages/stageInitialConn"
 import "./pages/stageUsernameInput"
@@ -15,15 +16,16 @@ class App extends HTMLElement {
 	// 3 = password input
 	// 4 = completed
 	// -1 = error indication
-	stage = 1
+	private stage = 0
 	private stageHost: HTMLDivElement | null = null
+	private username = ""
 
 	connectedCallback() {
 		const shell = (
 			<div class="min-h-screen w-screen flex flex-col">
 				<x-topbar />
 				<div
-					class="p-2 pt-0 flex-1"
+					class="p-4 pt-0 flex-1"
 					ref={(el: Node | null) => {
 						this.stageHost = el as HTMLDivElement | null
 					}}
@@ -36,9 +38,18 @@ class App extends HTMLElement {
 		this.renderStage()
 	}
 
+	// unified stage change method
 	changeStage = (stage_num: number) => {
 		this.stage = stage_num
 		this.renderStage()
+	}
+
+	// handle username submit event from stage 2
+	usernameSubmit = (username: string) => {
+		// store username
+		this.username = username
+		// TODO: loading state for sending username to handheld host
+		this.changeStage(2)
 	}
 
 	renderStage = () => {
@@ -57,7 +68,7 @@ class App extends HTMLElement {
 				{
 					/* 2nd stage - username input */
 					this.stage === 1 ? (
-						<x-stage-username-input />
+						<x-stage-username-input onsubmit-username={(e: CustomEvent<{ username: string }>) => this.usernameSubmit(e.detail.username)} />
 					) : <></>
 				}
 			</>

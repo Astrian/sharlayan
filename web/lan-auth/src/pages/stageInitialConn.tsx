@@ -2,10 +2,10 @@ import { applyDiff } from "webjsx"
 
 declare global {
 	namespace JSX {
-    interface IntrinsicElements {
+		interface IntrinsicElements {
 			"x-stage-initial-conn": {
 				onconfirmed?: (e: CustomEvent) => void
-      }
+			}
 		}
 	}
 }
@@ -19,7 +19,7 @@ class StageInitialConn extends HTMLElement {
 
 	render = () => {
 		const content = (
-			<div class="flex flex-col gap-4">
+			<div class="flex flex-col gap-8">
 				<h1 class="text-2xl font-bold">确认验证码</h1>
 				<div class="
 					w-full py-4
@@ -30,13 +30,24 @@ class StageInitialConn extends HTMLElement {
 					123<span class="text-amber-300">&middot;</span>456
 				</div>
 				<p>请确认在另一台设备上已经看到相同的验证码。</p>
-				<p class="">这一步骤可以帮助 Sharlayan 确认与这台手机的连接链路是安全可靠的。<a href="#" class="text-cyan-500">了解更多...</a></p>
-				<button
-					class="bg-cyan-500 text-white rounded py-2 active:bg-cyan-600 focus:outline-cyan-500 focus:outline-2 focus:outline-offset-2"
-					onclick={this.codeConfirm}
-				>
-					验证码无误
-				</button>
+				<p class="">这一步骤可以帮助 Sharlayan 确认与这台手机的连接链路是安全可靠的。<a href="#" class="text-emerald-500">了解更多...</a></p>
+				<div class="flex justify-between items-center">
+					<div></div>
+					<button
+						class="
+							text-white text-2xl
+							bg-emerald-500
+							rounded-full w-16 h-16
+							focus:outline-emerald-500 focus:outline-2 focus:outline-offset-4
+							active:bg-emerald-400 active:inset-shadow-xl
+							shadow-md shadow-emerald-500/50 active:shadow-lg
+							transition
+						"
+						onclick={this.codeConfirm}
+					>
+						<i class="ri-check-line" />
+					</button>
+				</div>
 			</div>
 		)
 		applyDiff(this, content)

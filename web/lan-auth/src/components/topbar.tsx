@@ -15,7 +15,7 @@ class TopBarComp extends HTMLElement {
 
 	render = () => {
 		const content = (
-			<div class="p-2 flex items-center justify-between w-full">
+			<div class="p-4 flex items-center justify-between w-full">
 				<img src="https://placehold.co/50" />
 				<div class="color-gray">游戏登录</div>
 			</div>
