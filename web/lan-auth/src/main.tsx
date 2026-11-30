@@ -6,6 +6,7 @@ import "./style.css"
 import "./pages/stageInitialConn"
 import "./pages/stageUsernameInput"
 import "./pages/stageDaoyuOneClick"
+import "./pages/stagePasswordInput"
 import "./components/topbar"
 import "./components/bottombar"
 
@@ -21,7 +22,7 @@ class App extends HTMLElement {
 	private backHost: HTMLDivElement | null = null
 	private stageHost: HTMLDivElement | null = null
 	private username = ""
-	private backAvailable = false
+	private backAvailable = true
 
 	connectedCallback() {
 		const shell = (
@@ -54,7 +55,7 @@ class App extends HTMLElement {
 	// unified stage change method
 	changeStage = (stage_num: number) => {
 		this.stage = stage_num
-		this.backAvailable = stage_num === 2
+		this.backAvailable = stage_num === 2 || stage_num === 3
 		this.renderBackButton()
 		this.renderStage()
 	}
@@ -65,6 +66,11 @@ class App extends HTMLElement {
 		this.username = username
 		// TODO: loading state for sending username to handheld host
 		this.changeStage(2)
+	}
+
+	passwordSubmit = (password: string) => {
+		// TODO: loading state for sending password to handheld host
+		this.changeStage(4)
 	}
 
 	renderBackButton = () => {
@@ -106,6 +112,14 @@ class App extends HTMLElement {
 					/* 3rd stage - daoyu one-click auth */
 					this.stage === 2 ? (
 						<x-stage-daoyu-one-click />
+					) : (
+						<></>
+					)
+				}
+				{
+					/* 4th stage - password input */
+					this.stage === 3 ? (
+						<x-stage-password-input onsubmit-password={(e: CustomEvent<{ password: string }>) => this.passwordSubmit(e.detail.password)} />
 					) : (
 						<></>
 					)

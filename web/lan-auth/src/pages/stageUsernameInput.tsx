@@ -39,7 +39,7 @@ class StageUsernameInput extends HTMLElement {
 							bg-transparent
 							focus:outline-none
 						"
-						placeholder="手机号或邮件地址"
+						placeholder="手机号、邮箱或个性账号"
 						id="username-stage-form-login-name"
 						name="login-name"
 						type="text"
