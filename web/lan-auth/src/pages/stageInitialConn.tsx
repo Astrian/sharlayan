@@ -30,7 +30,7 @@ class StageInitialConn extends HTMLElement {
 					123<span class="text-amber-300">&middot;</span>456
 				</div>
 				<p>请确认在另一台设备上已经看到相同的验证码。</p>
-				<p class="">这一步骤可以帮助 Sharlayan 确认与这台手机的连接链路是安全可靠的。<a href="#" class="text-emerald-500">了解更多...</a></p>
+				<p class="">这一步骤用于确认登录设备，并确保登录过程安全可靠。<a href="#" class="text-emerald-500">了解更多...</a></p>
 				<div class="flex justify-between items-center">
 					<div></div>
 					<button
