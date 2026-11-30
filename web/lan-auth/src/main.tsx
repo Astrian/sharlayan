@@ -5,6 +5,7 @@ import 'remixicon/fonts/remixicon.css'
 import "./style.css"
 import "./pages/stageInitialConn"
 import "./pages/stageUsernameInput"
+import "./pages/stageDaoyuOneClick"
 import "./components/topbar"
 import "./components/bottombar"
 
@@ -16,14 +17,25 @@ class App extends HTMLElement {
 	// 3 = password input
 	// 4 = completed
 	// -1 = error indication
-	private stage = 0
+	private stage = 3 // debugging purpose, reset to 0 before shipping.
+	private backHost: HTMLDivElement | null = null
 	private stageHost: HTMLDivElement | null = null
 	private username = ""
+	private backAvailable = false
 
 	connectedCallback() {
 		const shell = (
 			<div class="min-h-screen w-screen flex flex-col">
 				<x-topbar />
+
+				{/* back button */}
+				<div
+					class="px-4 h-16"
+					ref={(el: Node | null) => {
+						this.backHost = el as HTMLDivElement | null
+					}}
+				/>
+
 				<div
 					class="p-4 pt-0 flex-1"
 					ref={(el: Node | null) => {
@@ -35,12 +47,15 @@ class App extends HTMLElement {
 		)
 
 		applyDiff(this, shell)
+		this.renderBackButton()
 		this.renderStage()
 	}
 
 	// unified stage change method
 	changeStage = (stage_num: number) => {
 		this.stage = stage_num
+		this.backAvailable = stage_num === 2
+		this.renderBackButton()
 		this.renderStage()
 	}
 
@@ -50,6 +65,20 @@ class App extends HTMLElement {
 		this.username = username
 		// TODO: loading state for sending username to handheld host
 		this.changeStage(2)
+	}
+
+	renderBackButton = () => {
+		if (!this.backHost) return
+
+		const backContent = this.backAvailable ? (
+			<button class="flex justify-center items-center">
+				<i class="ri-arrow-left-line text-2xl" />
+			</button>
+		) : (
+			<></>
+		)
+
+		applyDiff(this.backHost, backContent)
 	}
 
 	renderStage = () => {
@@ -69,7 +98,17 @@ class App extends HTMLElement {
 					/* 2nd stage - username input */
 					this.stage === 1 ? (
 						<x-stage-username-input onsubmit-username={(e: CustomEvent<{ username: string }>) => this.usernameSubmit(e.detail.username)} />
-					) : <></>
+					) : (
+						<></>
+					)
+				}
+				{
+					/* 3rd stage - daoyu one-click auth */
+					this.stage === 2 ? (
+						<x-stage-daoyu-one-click />
+					) : (
+						<></>
+					)
 				}
 			</>
 		)
