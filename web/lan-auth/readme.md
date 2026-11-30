@@ -1,47 +1,42 @@
-# Vite + WebJSX Template Repository
+# `lan-auth` — 手机端局域网辅助登录 Web UI
 
-![Screenshot](https://s2.loli.net/2025/10/02/eiYOHwm9E23gRhZ.png)
+Sharlayan 掌机端「局域网手机网页辅助登录（LAN Companion Auth v2）」的移动端前端界面壳。
 
-This is a template repository for creating an initialized front-end project. Clone this template and those libraries are pre-installed and pre-configured without further actions:
+## 技术栈与职责划分
 
-- [Vite](https://vite.dev)
-- [TypeScript](https://www.typescriptlang.org)
-- [WebJSX](https://webjsx.org) with [Web Components](https://developer.mozilla.org/en-US/docs/Web/API/Web_components) support (Shadow DOM not included)
-- [UnoCSS](https://unocss.dev) with Tailwind CSS-reset presets and attributify mode enabled
-- [Biome](https://biomejs.dev) with tab character indentation (instead of spaces) and avoiding semicolons
-- `.gitignore` file with whitelist mode
+- **UI 壳（本目录 `web/lan-auth`）**：`Vite` + `TypeScript` + `Web Components` + `WebJSX`（无 Shadow DOM）+ `UnoCSS` + `RemixIcon` + `Biome`（Tab 缩进、无分号）。
+- **Host 交互与密码学包（`../packages/lan-client`）**：`@sharlayan/lan-client` 负责 URL `#spk` 解析、双向 `X25519 + HKDF-SHA256 + ChaCha20-Poly1305` 加解密、4 位 SAS 派生、防重入轮询与 TTL 倒计时。
+- **解耦约定**：`src/pages/*.tsx` 与 `src/components/*.tsx` 全部保持**纯展示组件**（零协议包依赖），仅通过自定义属性接收展示状态、通过 `CustomEvent` 向上抛出用户操作；只有顶层 `src/main.tsx` 调用 `@sharlayan/lan-client` 驱动 Stage 流转，方便随时手动调整页面排版、样式或拆分合并阶段。
 
-## How to Use
-- Click `Use this template` at the top-right, then `Create a new repository`
-- Fill in the information
-- Clone the new project to your local machine
-- `npm i` then `npm run dev`
-- See the template on your browser
+## 登录阶段（Stage）一览
 
-Don’t forget to:
+| `stage` | 组件文件 | 说明 |
+| :--- | :--- | :--- |
+| `0` | `src/pages/stageInitialConn.tsx` | 握手完成后展示 4 位数字安全确认码（SAS），用户核对与掌机一致后确认 |
+| `1` | `src/pages/stageUsernameInput.tsx` | 输入手机号 / 邮箱 / 盛趣通行证；若账号开通叨鱼推送进入 Stage `2`，否则直达 Stage `3` |
+| `2` | `src/pages/stageDaoyuOneClick.tsx` | 展示叨鱼一键登录确认码 `serialNum` 并自动轮询，支持随时切换为密码输入或超时回落 |
+| `3` | `src/pages/stagePasswordInput.tsx` | 输入 6 位叨鱼动态密码或静态密码（含隐藏 `username` 字段辅助系统密码管理器自动填充） |
+| `4` | `src/pages/stageSecondaryOtp.tsx` | 当静态密码触发盛趣异地/新设备登录保护（`need_secondary_otp`）时，输入 6 位叨鱼动态码完成二次验证 |
+| `5` | `src/pages/stageComplete.tsx` | 登录完成提示页（此时掌机端临时端口已自动销毁） |
+| `-1` | `src/pages/stageErrorIndicate.tsx` | 会话级/致命错误提示页 |
 
-- Modify this `readme.md` file
-- Modify the name in `package.json` config
-- Check the `.gitignore` (since it is in whitelist mode)
-- Check the preset of `biome.json`, and set the git hook
-- Remove unlicense statement and replace it as your own (if necessary)
+## 两级错误分层
 
-## But Why
-The vanilla-flavored (a.k.a. native environment) front-end is more powerful than we expected, especially for people who have a lot of experience with “modern frameworks” like React, Vue, Angular, etc. Web Components is a really powerful technology and you should have a try and consider replacing the bulky frameworks.
+1. **Tier 1 — 页内可重试错误（`recoverable`）**：账号为空、密码错误、动态密码过期（`retry_error`）或局域网偶发抖动时，停留在当前表单 Stage 内展示红色提示条，保留用户已输入上下文。
+2. **Tier 2 — 会话级致命错误（`fatal` → Stage `-1`）**：缺少配对参数、公钥指纹不一致、二维码已被另一台设备锁定（`409`）、会话已过期/掌机窗口关闭（`403`/`410`）或底栏 TTL 倒计时归零时，跳转至 Stage `-1` 并隐藏返回按钮，提示回到掌机重新打开二维码。
 
-I made a lightweight framework (which in learning purpose) based on Web Components technology called [Laterano](https://codeberg.org/Astrian/Laterano) and works fine. However, it doesn’t resolve an issue to traditional Web Components. For example, the editor cannot highlight the syntax of inline HTML strings, also it cannot check the type of the components, etc.
+## 开发与构建命令
 
-That’s why WebJSX was introduced. WebJSX is a JSX/TSX transpiler instead of a fully functional front-end framework. You can enjoy the benefits from JSX/TSX language, such as HTML syntax highlighting, list rendering and conditional rendering, type check and more. I believe it is a great improvement of the development experience of Web Components (although I am actually not a fan of JSX/TSX language).
+在 `web/` 工作区根目录或本目录（`web/lan-auth`）下均可执行：
 
-Since Vite doesn’t provide the project initialize preset of Web Components/WebJSX, I created this template repository to avoid re-configurating when I create a new front-end project.
+```bash
+# 本地开发预览（未带 /pair/<token> 参数时自动启用内存 AEAD 加密模拟器）
+# 可选调试参数：?mock=default | ?mock=push-wait | ?mock=push-fallback | ?mock=nopush | ?mock=2fa | ?mock=locked | ?mock=expired
+pnpm dev
 
-For UnoCSS and Biome, it just my personal preference.
+# 代码检查与格式化
+pnpm check
 
-UnoCSS is a lighter version of Tailwind and give you a larger flexibility of styling and higher performance on CSS generating. Same reason of choosing Biome instead of Prettier.
-
-You may notice I prefer to use tab character and avoid semicolons as indentation. This is a very personal choice, which I believe it can save more storage no matter on local machine or remote hosting. Also I think tab character can let user to choose their indentation length instead of fixed 2 or 4 width.
-
-You can clone and get rid of all my personal quirk anytime.
-
-## (Un)license
-This template is totally in public domain and anyone can use, modify and distribute the template as they wish. See [UNLICENSE](./UNLICENSE)
+# 构建静态产物至 web/lan-auth/dist（sharlayan-lan-auth 会自动探测并挂载该目录）
+pnpm build
+```

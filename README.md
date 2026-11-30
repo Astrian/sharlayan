@@ -19,7 +19,7 @@
 
 3. **无键盘友好的“双二维码”登录体验**
    - **官方叨鱼 App 扫码登录**：掌机屏幕直接展示高清二维码，手机一扫即登。
-   - **局域网手机网页辅助输入（LAN Companion Auth）**：按需开启带一次性配对 Token 的临时内网 HTTP 服务，手机扫码后直接调用手机系统密码管理器填充账号密码或快速输入 30 秒动态码，浏览器端通过 WebCrypto 公钥加密传输，登录完成或超时即刻销毁端口。
+   - **局域网手机网页辅助输入（LAN Companion Auth v2）**：按需开启带一次性配对 Token 与光学公钥指纹锚定（`#spk`）的临时内网 HTTP 服务；手机浏览器与掌机完成双向 `X25519` 密钥协商并核对 4 位安全确认码（SAS）后，在 `ChaCha20-Poly1305` 端到端加密通道内依次支持**叨鱼一键推送确认**、**手机系统密码管理器填充静态密码**、**6 位字母数字动态码**以及**异地登录保护二次动态码验证**，认证完成或 180 秒超时即刻销毁监听端口。
 
 4. **介质感知的高性能更新与资产校验引擎**
    - 原生对接国服盛趣 V3 `NewVersionCenter`（`ver2.dat` + `XDelta3` 差分合并 + `MD5` 校验），预留国际服 `ZiPatch` 扩展接口。
@@ -41,9 +41,12 @@ sharlayan/
 ├── compat/
 │   ├── build-auth-typelib.py # 从本机官方 SdoLoginComServer.exe 只读派生参数方向修复版 .tlb
 │   └── SdoComBridge.cs       # 运行于 Proton 前缀内的极简官方登录/COM 桥接辅助源码
+├── web/                      # 手机端局域网辅助登录前端工作区 (pnpm workspace)
+│   ├── packages/lan-client/  # @sharlayan/lan-client 纯 TS 双向密钥协商、AEAD 加密与会话状态包
+│   └── lan-auth/             # Web Components + WebJSX + UnoCSS 移动端多阶段登录 UI 壳
 └── docs/
     ├── ARCHITECTURE.md       # 整体分层架构与性能优化设计说明
-    └── PROTOCOL_CN_V3.md     # 国服 V3 启动器更新、区服与 COM 认证交接协议实测规范
+    └── PROTOCOL_CN_V3.md     # 国服 V3 启动器更新、CAS 认证、LAN v2 协议与 COM 交接规范
 ```
 
 ## 开源与安全边界

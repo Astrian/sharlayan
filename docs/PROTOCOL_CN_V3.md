@@ -157,3 +157,71 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   - `HKLM\Software\Classes\TypeLib\{D7438F4F-FEA3-444C-967F-7C70F4A2D975}\1.0\0\win32`
   - `HKLM\Software\Classes\TypeLib\{D7438F4F-FEA3-444C-967F-7C70F4A2D975}\1.0\0\win64`
   指向该独立 `.tlb` 文件。
+
+### 4.3 盛趣 CAS (`https://cas.sdo.com/authen/...`) 多通道认证链路
+
+`sharlayan-cn` 原生对接官方 V3 启动器使用的 HTTPS CAS 接口（`appId=100001900`、`areaId=<所选大区>`、`productId=2`、`frameType=3`），支持四类无键盘友好认证及会话续期：
+
+1. **官方叨鱼扫码登录**：
+   - `getCodeKey.json` 获取二维码 PNG 图像与 `codeKey` Cookie；
+   - 轮询 `codeKeyLogin.json`（`nextAction=210` 或 `isScanned=1` 表示已扫码待确认，`return_code=0 && nextAction=0` 换取单次登录 `ticket`、`sndaId` 与持久化 `CASTGC`/`tgt`）。
+2. **叨鱼一键推送登录（Push Login）**：
+   - `getPushMessageStatus.json` 预检目标账号是否安装绑定叨鱼且开启一键登录通知（`appInstallStatus`、`pushMessageSwitchStatus`、`blackListStatus`）；
+   - `sendPushMessage.json` 触发手机推送并返回 `pushMsgSessionKey` 与登录确认码 `pushMsgSerialNum`；
+   - 携带 `Cookie: CAS_PUSHMSG_SESSIONKEY=<key>` 轮询 `pushMessageLogin.json`，若用户手动切换或返回则调用 `cancelPushMessage.json` 取消推送。
+3. **6 位叨鱼动态密码登录**：
+   - 将手机叨鱼 App 展示的 6 位字母/数字动态密码去空白并转为大写，携带申请到的 `guid` 调用 `staticLogin.json`；若返回 `nextAction != 0`，在同一 `guid` 上自动串联 `dynamicLogin.json` (`loginType=2`) 完成校验。
+4. **静态密码 + 异地/设备保护二次动态码验证**：
+   - 提交 `(inputUserId, password, guid)` 至 `staticLogin.json`；
+   - 当账号开启登录保护或触发异地风控返回 `return_code=0 && nextAction != 0` 时，服务端保留该次握手的 `PendingSecondaryOtp { guid, account, area_id }` 上下文，通知前端进入二次验证阶段收集短信验证码，再调用 `dynamicLogin.json` (`loginType=2`) 换取最终票据。
+5. **长效会话续期与跨大区换票**：
+   - 本机以 `0600` 权限保存 `CASTGC` / `tgt` 会话态，下次启动时优先通过 `ssoLogin.json` / `autoLogin.json` 按目标 `AreaID` 静默换取新单次游戏 `ticket`，失败再回落交互式登录。
+
+---
+
+## 5. 局域网辅助登录 v2 传输与加密电文规范 (`sharlayan-lan-auth` <-> `@sharlayan/lan-client`)
+
+### 5.1 配对 URL 与密钥派生
+
+- **配对二维码 URL**：`http://<lan_ipv4>:<ephemeral_port>/pair/<pair_token>#spk=<server_pk_b64url>`
+  - `pair_token`：`16` 字节 CSPRNG 随机值（`32` 位小写十六进制）。
+  - `spk`：服务端临时 `X25519` 公钥（`32` 字节，无填充 `Base64URL`），置于 `#` Fragment 内防止明文出现在 HTTP 请求行。
+- **密钥与 4 位 SAS 派生（双端一致）**：
+  - `shared = X25519(my_sk, peer_pk)`（全零共享密钥必须拒绝）。
+  - `HKDF-SHA256` 盐值 `salt = UTF8(pair_token)`，输入密钥材料 `ikm = shared`：
+    - 会话加密密钥 `K_enc`（`32` 字节）：`info = "sharlayan-lan-v2-enc" || client_pk(32B) || server_pk(32B)`。
+    - 安全确认码 `SAS`（`4` 位十进制 `"0000".."9999"`）：`info = "sharlayan-lan-v2-sas" || client_pk(32B) || server_pk(32B)`，取前 `4` 字节大端无符号整数 `u32_be % 10000` 左侧补零。
+
+### 5.2 HTTP 端点与状态码语义
+
+| 方法与路径 | 请求体 | 响应体 | 状态码说明 |
+| :--- | :--- | :--- | :--- |
+| `GET /pair/<token>` | — | 前端入口 `index.html`（或内置兜底 HTML） | 无效 `token` 统一返回 `403 Forbidden` |
+| `GET /pair/<token>/api/meta` | — | `{"ok":true,"protocol":"v2","ttlSeconds":180,"serverPublicKey":"..."}` | 用于查询剩余有效期及网络断连探活 |
+| `POST /pair/<token>/api/handshake` | `{"clientPublicKey":"<b64url>"}` | `{"ok":true,"serverPublicKey":"<b64url>","ttlSeconds":178}` | 首个客户端锁定会话；其他公钥再次握手返回 `409 Conflict` |
+| `POST /pair/<token>/api/action` | `V2CipherFrame` | `V2CipherFrame` | 未握手或未确认 SAS 返回 `403`；已完成返回 `410 Gone`；Tag 校验失败返回 `400` |
+
+- **`V2CipherFrame` 电文结构**：
+  ```json
+  {
+      "nonce": "<12字节随机Nonce的无填充Base64URL>",
+      "ciphertext": "<ChaCha20密文拼接16字节Poly1305认证标签的无填充Base64URL>"
+  }
+  ```
+
+### 5.3 AEAD 加密载荷状态机 (`LanClientAction` / `LanServerResponse`)
+
+- **客户端请求动作 (`LanClientAction`)**：
+  - `{"type": "confirm_sas"}`：用户在手机端确认 4 位验证码与掌机一致。
+  - `{"type": "submit_account", "account": "..."}`：提交通行证账号，触发后端一键推送预检与下发。
+  - `{"type": "poll_push"}`：轮询叨鱼一键推送结果。
+  - `{"type": "cancel_push"}`：取消一键推送并主动切换至密码/动态码输入。
+  - `{"type": "submit_credential", "channel": "auto" | "daoyu_otp" | "password" | "secondary_otp", "secret": "..."}`：提交静态密码、6 位动态码或短信验证码。
+- **服务端响应状态 (`LanServerResponse`)**：
+  - `{"type": "sas_confirmed"}`
+  - `{"type": "push_sent", "accountMasked": "...", "serialNum": "..."}`
+  - `{"type": "push_pending"}`
+  - `{"type": "fallback_password", "accountMasked": "...", "reason": "..."}`
+  - `{"type": "need_secondary_otp", "accountMasked": "...", "prompt": "..."}`
+  - `{"type": "retry_error", "message": "..."}`（表单级可重试错误）
+  - `{"type": "authenticated", "accountMasked": "..."}`（认证完成，响应刷出后服务端立即关闭临时监听端口）
