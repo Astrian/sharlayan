@@ -1,0 +1,10 @@
+{
+	"name": "sharlayan-web-workspace",
+	"private": true,
+	"scripts": {
+		"dev": "pnpm --filter lan-auth dev",
+		"build": "pnpm --filter lan-auth build",
+		"test": "pnpm --filter @sharlayan/lan-client test",
+		"check": "pnpm -r check"
+	}
+}

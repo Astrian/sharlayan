@@ -1,0 +1,31 @@
+{
+	"name": "@sharlayan/lan-client",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./crypto": "./src/crypto.ts",
+		"./transport": "./src/transport.ts",
+		"./session": "./src/session.ts",
+		"./mock": "./src/mock.ts",
+		"./types": "./src/types.ts"
+	},
+	"scripts": {
+		"test": "node --test test/*.test.ts",
+		"typecheck": "tsc --noEmit",
+		"lint": "biome check .",
+		"format": "biome format --write .",
+		"check": "tsc --noEmit && biome check ."
+	},
+	"dependencies": {
+		"@noble/ciphers": "^1.3.0",
+		"@noble/curves": "^1.9.7",
+		"@noble/hashes": "^1.8.0"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.2.4",
+		"@types/node": "^22.15.0",
+		"typescript": "~5.8.3"
+	}
+}

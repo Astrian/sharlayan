@@ -23,7 +23,9 @@ session-*.json
 
 # Frontend build & dependencies
 node_modules/
+.pnpm-store/
 /web/lan-auth/dist/
+/web/packages/*/dist/
 
 # Editor & OS files
 .DS_Store

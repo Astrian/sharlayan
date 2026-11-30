@@ -1,7 +1,7 @@
 {
-	"name": "webcomponents-initial-template",
+	"name": "lan-auth",
 	"private": true,
-	"version": "0.0.0",
+	"version": "0.1.0",
 	"type": "module",
 	"scripts": {
 		"dev": "vite",
@@ -19,6 +19,7 @@
 		"vite": "^7.0.4"
 	},
 	"dependencies": {
+		"@sharlayan/lan-client": "workspace:*",
 		"@unocss/reset": "^66.5.2",
 		"remixicon": "^4.9.1",
 		"webjsx": "^0.0.73"
