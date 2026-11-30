@@ -7,6 +7,8 @@ import "./pages/stageInitialConn"
 import "./pages/stageUsernameInput"
 import "./pages/stageDaoyuOneClick"
 import "./pages/stagePasswordInput"
+import "./pages/stageComplete"
+import "./pages/stageErrorIndicate"
 import "./components/topbar"
 import "./components/bottombar"
 
@@ -18,7 +20,7 @@ class App extends HTMLElement {
 	// 3 = password input
 	// 4 = completed
 	// -1 = error indication
-	private stage = 3 // debugging purpose, reset to 0 before shipping.
+	private stage = -1 // debugging purpose, reset to 0 before shipping.
 	private backHost: HTMLDivElement | null = null
 	private stageHost: HTMLDivElement | null = null
 	private username = ""
@@ -55,7 +57,7 @@ class App extends HTMLElement {
 	// unified stage change method
 	changeStage = (stage_num: number) => {
 		this.stage = stage_num
-		this.backAvailable = stage_num === 2 || stage_num === 3
+		this.backAvailable = stage_num === 2 || stage_num === 3 || stage_num === -1
 		this.renderBackButton()
 		this.renderStage()
 	}
@@ -120,6 +122,22 @@ class App extends HTMLElement {
 					/* 4th stage - password input */
 					this.stage === 3 ? (
 						<x-stage-password-input onsubmit-password={(e: CustomEvent<{ password: string }>) => this.passwordSubmit(e.detail.password)} />
+					) : (
+						<></>
+					)
+				}
+				{
+					/* 5th stage - completed */
+					this.stage === 4 ? (
+						<x-stage-complete />
+					) : (
+						<></>
+					)
+				}
+				{
+					/* 6th stage - error indicate */
+					this.stage === -1 ? (
+						<x-stage-error-indicate />
 					) : (
 						<></>
 					)
