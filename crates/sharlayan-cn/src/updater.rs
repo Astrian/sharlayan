@@ -1,0 +1,1151 @@
+//! Mainland China `NewVersionCenter` incremental updater & dual-mode integrity verifier.
+//!
+//! End-to-end capabilities:
+//! 1. Reconciles local `game/LocalVersion3.xml` & `game/ffxivgame.ver` with `v2v3Check.json`.
+//! 2. Fetches `ver2.dat` and plans shortest-path `PatchEdge` hops via BFS.
+//! 3. Signs CDN requests via `CdnAuthSigner`, downloads `*_FileList.dat` and `.zip` archives into
+//!    `policy.staging_dir` (`/tmp/sharlayan-staging` on MicroSD to prevent flash contention) with
+//!    HTTP `Range` resume and MD5 validation.
+//! 4. Applies `patch_delta_direct.dat` using the zero-reread "1-Read-3-Compute" `xdelta3` pipeline,
+//!    supporting idempotent crash recovery and committing `ffxivgame.ver` & `LocalVersion3.xml` LAST.
+//! 5. Parses `client_all_files_list.dat` for `< 2s` Fast Verify, Deep Verify, and targeted single-file repair.
+
+use std::collections::HashMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use sharlayan_core::md5::Md5Hasher;
+use sharlayan_core::patch::{
+    apply_xdelta3_file_1read3compute, temp_patch_path_for, write_verified_new_file,
+};
+use sharlayan_core::region::RegionProvider;
+use sharlayan_core::storage::IoSchedulePolicy;
+use sharlayan_core::verify::{
+    compute_file_md5_upper, normalize_rel_path, verify_manifest_files, ManifestFileEntry,
+    VerifyIndex, VerifyMode, VerifyReport,
+};
+
+use crate::cdn_auth::CdnAuthSigner;
+use crate::zip_archive::PatchZipArchive;
+use crate::{
+    plan_shortest_patch_chain, CnSdoProvider, PatchEdge, CN_ALL_FILES_LIST_URL, CN_GAME_APP_ID,
+    CN_GAME_ZONE_CODE, CN_VER2_DAT_URL,
+};
+
+pub const CN_VER2_DAT_BACKUP_URL: &str =
+    "https://v3launchertraffic1.jijiagames.com/v3launcher/build/ver2data/100001900/8847/-1/ver2.dat";
+pub const CN_ALL_FILES_LIST_BACKUP_URL: &str =
+    "https://v3launchertraffic1.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/client_all_files_list.dat";
+pub const CN_V2V3_MAPPING_URL: &str =
+    "https://ff.autopatch.sdo.com/v3launcher/mapping/v2v3Check.json";
+pub const CN_V2V3_MAPPING_BACKUP_URL: &str =
+    "https://fftraffic1.jijiagames.com/v3launcher/mapping/v2v3Check.json";
+
+#[derive(Debug, Clone)]
+pub struct RemoteVer2Manifest {
+    pub base_url: String,
+    pub backup_base_url: String,
+    pub min_version: String,
+    pub must_version: String,
+    pub max_version: String,
+    pub edges: Vec<PatchEdge>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PatchUpdatePlan {
+    pub local_v3_version: String,
+    pub local_display_version: String,
+    pub target_v3_version: String,
+    pub base_url: String,
+    pub backup_base_url: String,
+    pub steps: Vec<PatchEdge>,
+}
+
+impl PatchUpdatePlan {
+    pub fn is_up_to_date(&self) -> bool {
+        self.steps.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteAllFilesManifest {
+    pub apppc_base_url: String,
+    pub app_id: String,
+    pub v3_version: String,
+    pub files: Vec<ManifestFileEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PatchDeltaDirectManifest {
+    /// `target_rel_path -> zip_entry_path`
+    pub new_files: Vec<(String, String)>,
+    pub new_md5: HashMap<String, String>,
+    /// `target_rel_path -> zip_delta_entry_path`
+    pub delta_files: Vec<(String, String)>,
+    pub delta_md5: HashMap<String, String>,
+    pub origin_md5: HashMap<String, String>,
+    pub result_md5: HashMap<String, String>,
+    pub empty_files: Vec<String>,
+    pub delete_files: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PackageApplySummary {
+    pub from_ver: String,
+    pub to_ver: String,
+    pub version_view: String,
+    pub delta_applied: usize,
+    pub idempotent_skipped: usize,
+    pub new_written: usize,
+    pub deleted: usize,
+    pub fallback_seeks_total: usize,
+}
+
+#[derive(Deserialize)]
+struct RawVer2Root {
+    #[serde(rename = "baseUrl", default)]
+    base_url: String,
+    #[serde(rename = "backupBaseUrl", default)]
+    backup_base_url: String,
+    #[serde(default)]
+    areas: Vec<RawVer2Area>,
+    #[serde(default)]
+    packages: Vec<RawVer2Package>,
+}
+
+#[derive(Deserialize)]
+struct RawVer2Area {
+    #[serde(default)]
+    min: String,
+    #[serde(default)]
+    must: String,
+    #[serde(default)]
+    max: String,
+}
+
+#[derive(Deserialize)]
+struct RawVer2Package {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    to: String,
+    #[serde(rename = "versionView", default)]
+    version_view: String,
+    #[serde(rename = "fileListUrl", default)]
+    file_list_url: String,
+    #[serde(default)]
+    md5: String,
+}
+
+#[derive(Deserialize)]
+struct RawFileListDat {
+    #[serde(rename = "baseUrl", default)]
+    base_url: String,
+    #[serde(rename = "backupBaseUrl", default)]
+    backup_base_url: String,
+    #[serde(rename = "fileList", default)]
+    file_list: Vec<RawFileListItem>,
+}
+
+#[derive(Deserialize)]
+struct RawFileListItem {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    md5: String,
+    #[serde(default)]
+    size: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct RawV2V3Entry {
+    #[serde(default)]
+    v: String,
+    #[serde(default)]
+    view: String,
+}
+
+/// Resolves the top-level FF14 client root directory (containing `game/ffxiv_dx11.exe`),
+/// gracefully handling callers who pass either `.../FF14` or `.../FF14/game`.
+pub fn resolve_client_root(input_dir: &Path) -> PathBuf {
+    if input_dir.join("ffxiv_dx11.exe").is_file() {
+        if let Some(parent) = input_dir.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    input_dir.to_path_buf()
+}
+
+pub fn default_verify_index_path(client_root: &Path) -> PathBuf {
+    let key_hash = Md5Hasher::digest_lower_hex(client_root.to_string_lossy().as_bytes());
+    let short = &key_hash[..12];
+    if let Some(xdg) = env::var_os("XDG_CACHE_HOME") {
+        return PathBuf::from(xdg).join(format!("sharlayan/verify-cn-{short}.json"));
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return PathBuf::from(home).join(format!(".cache/sharlayan/verify-cn-{short}.json"));
+    }
+    PathBuf::from(format!("/tmp/sharlayan-verify-cn-{short}.json"))
+}
+
+pub fn build_patch_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent("NewVersionCenter/3.0 Sharlayan/0.1")
+        .build()
+}
+
+/// Parses `ver2.dat` JSON into `RemoteVer2Manifest`.
+pub fn parse_ver2_dat(json_text: &str) -> Result<RemoteVer2Manifest, String> {
+    let raw: RawVer2Root =
+        serde_json::from_str(json_text).map_err(|e| format!("invalid ver2.dat JSON: {e}"))?;
+    let area = raw
+        .areas
+        .first()
+        .ok_or_else(|| "ver2.dat contains empty areas[]".to_string())?;
+    let edges = raw
+        .packages
+        .into_iter()
+        .map(|p| PatchEdge {
+            name: p.name,
+            from: p.from,
+            to: p.to,
+            version_view: p.version_view,
+            file_list_url: p.file_list_url,
+            md5: p.md5,
+        })
+        .collect();
+
+    Ok(RemoteVer2Manifest {
+        base_url: raw.base_url.trim_end_matches('/').to_string(),
+        backup_base_url: raw.backup_base_url.trim_end_matches('/').to_string(),
+        min_version: area.min.clone(),
+        must_version: area.must.clone(),
+        max_version: area.max.clone(),
+        edges,
+    })
+}
+
+/// Parses `client_all_files_list.dat` text into `RemoteAllFilesManifest`.
+pub fn parse_all_files_list(text: &str) -> Result<RemoteAllFilesManifest, String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let header = lines
+        .next()
+        .ok_or_else(|| "client_all_files_list.dat is empty".to_string())?;
+    let mut hdr_parts = header.split('|');
+    let apppc_base_url = hdr_parts
+        .next()
+        .ok_or("missing apppc base url")?
+        .trim_end_matches('/')
+        .to_string();
+    let app_id = hdr_parts.next().unwrap_or(CN_GAME_APP_ID).to_string();
+    let v3_version = hdr_parts.next().unwrap_or("").to_string();
+
+    let mut files = Vec::new();
+    for (idx, line) in lines.enumerate() {
+        let mut parts = line.split('|');
+        let (Some(rel_raw), Some(sz_str), Some(md5_str)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!("malformed line {} in client_all_files_list.dat", idx + 2));
+        };
+        let size = sz_str
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid size `{sz_str}` on `{rel_raw}`"))?;
+        files.push(ManifestFileEntry {
+            rel_path: normalize_rel_path(rel_raw),
+            size,
+            md5_upper: md5_str.trim().to_ascii_uppercase(),
+        });
+    }
+
+    Ok(RemoteAllFilesManifest {
+        apppc_base_url,
+        app_id,
+        v3_version,
+        files,
+    })
+}
+
+/// Parses `patch_delta_direct.dat` XML inside a Shengqu V3 `.zip` patch archive.
+pub fn parse_patch_delta_direct_xml(xml: &str) -> Result<PatchDeltaDirectManifest, String> {
+    let mut out = PatchDeltaDirectManifest::default();
+
+    for (k, v) in extract_subitems(xml, "NewPathInfo", "NewPathSubItem") {
+        validate_safe_rel_path(&k)?;
+        out.new_files.push((normalize_rel_path(&k), v));
+    }
+    for (k, v) in extract_subitems(xml, "NewMD5Info", "NewMD5SubItem") {
+        out.new_md5
+            .insert(normalize_rel_path(&k), v.trim().to_ascii_uppercase());
+    }
+    for (k, v) in extract_subitems(xml, "DeltaPathInfo", "DeltaPathSubItem") {
+        validate_safe_rel_path(&k)?;
+        out.delta_files.push((normalize_rel_path(&k), v));
+    }
+    for (k, v) in extract_subitems(xml, "DeltaMD5Info", "DeltaMD5SubItem") {
+        out.delta_md5
+            .insert(normalize_rel_path(&k), v.trim().to_ascii_uppercase());
+    }
+    for (k, v) in extract_subitems(xml, "OriginMD5Info", "OriginMD5SubItem") {
+        out.origin_md5
+            .insert(normalize_rel_path(&k), v.trim().to_ascii_uppercase());
+    }
+    for (k, v) in extract_subitems(xml, "ResultMD5Info", "ResultMD5SubItem") {
+        out.result_md5
+            .insert(normalize_rel_path(&k), v.trim().to_ascii_uppercase());
+    }
+    for (k, _) in extract_subitems(xml, "EmptyPathInfo", "EmptyPathSubItem") {
+        validate_safe_rel_path(&k)?;
+        out.empty_files.push(normalize_rel_path(&k));
+    }
+    for (k, _) in extract_subitems(xml, "DelPathInfo", "DelPathSubItem") {
+        validate_safe_rel_path(&k)?;
+        out.delete_files.push(normalize_rel_path(&k));
+    }
+
+    Ok(out)
+}
+
+fn validate_safe_rel_path(raw: &str) -> Result<(), String> {
+    let norm = raw.replace('\\', "/");
+    if norm.starts_with('/') || norm.contains(':') {
+        return Err(format!("rejected non-relative path in patch manifest: {raw}"));
+    }
+    for comp in Path::new(&norm).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!("rejected path traversal in patch manifest: {raw}"));
+        }
+    }
+    Ok(())
+}
+
+fn extract_subitems(xml: &str, section_tag: &str, item_tag: &str) -> Vec<(String, String)> {
+    let open = format!("<{section_tag}>");
+    let close = format!("</{section_tag}>");
+    let Some(s) = xml.find(&open).map(|i| i + open.len()) else {
+        return Vec::new();
+    };
+    let Some(e) = xml[s..].find(&close).map(|i| s + i) else {
+        return Vec::new();
+    };
+    let body = &xml[s..e];
+    let pat = format!("<{item_tag}");
+    let mut rest = body;
+    let mut items = Vec::new();
+    while let Some(idx) = rest.find(&pat) {
+        let after = &rest[idx + pat.len()..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let attrs = &after[..gt];
+        if let (Some(k), Some(v)) = (extract_xml_attr(attrs, "Key"), extract_xml_attr(attrs, "Value")) {
+            items.push((k, v));
+        }
+        rest = &after[gt + 1..];
+    }
+    items
+}
+
+fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let s = attrs.find(&needle)? + needle.len();
+    let e = attrs[s..].find('"')? + s;
+    Some(attrs[s..e].to_string())
+}
+
+/// Checks local version (reconciled via `v2v3Check.json`) against remote `ver2.dat` and plans the shortest patch sequence.
+pub fn check_cn_update_plan(
+    agent: &ureq::Agent,
+    client_root: &Path,
+) -> Result<PatchUpdatePlan, String> {
+    let root = resolve_client_root(client_root);
+    let game_dir = root.join("game");
+    let provider = CnSdoProvider;
+
+    let mut local_v3 = String::new();
+    let mut local_view = String::new();
+    if let Ok(ver) = provider.read_local_version(&game_dir) {
+        local_v3 = ver.internal_version;
+        local_view = ver.display_version;
+    }
+
+    let engine_ver = fs::read_to_string(game_dir.join("ffxivgame.ver"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Reconcile against `v2v3Check.json` if `LocalVersion3.xml` is missing or out of sync with `ffxivgame.ver`
+    if let Some(ref eng) = engine_ver {
+        if let Ok(map_json) = fetch_text_with_fallback(agent, CN_V2V3_MAPPING_URL, CN_V2V3_MAPPING_BACKUP_URL) {
+            if let Ok(mapping) = serde_json::from_str::<HashMap<String, RawV2V3Entry>>(&map_json) {
+                if let Some(mapped) = mapping.get(eng) {
+                    if !mapped.v.is_empty() && (local_v3.is_empty() || !local_view.starts_with(eng)) {
+                        local_v3 = mapped.v.clone();
+                        local_view = mapped.view.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    if local_v3.is_empty() {
+        return Err(format!(
+            "无法在 {} 下识别本地客户端版本 (缺少 game/LocalVersion3.xml 与 game/ffxivgame.ver)",
+            root.display()
+        ));
+    }
+
+    let ver2_text = fetch_text_with_fallback(agent, CN_VER2_DAT_URL, CN_VER2_DAT_BACKUP_URL)?;
+    let ver2 = parse_ver2_dat(&ver2_text)?;
+
+    let planned_refs = plan_shortest_patch_chain(&local_v3, &ver2.must_version, &ver2.edges)?;
+    let steps: Vec<PatchEdge> = planned_refs.into_iter().cloned().collect();
+
+    Ok(PatchUpdatePlan {
+        local_v3_version: local_v3,
+        local_display_version: local_view,
+        target_v3_version: ver2.must_version,
+        base_url: ver2.base_url,
+        backup_base_url: ver2.backup_base_url,
+        steps,
+    })
+}
+
+/// Executes all planned patch steps sequentially onto `client_root`, staging `.zip` downloads in
+/// `policy.staging_dir` (`/tmp/sharlayan-staging` on MicroSD) and updating `verify_index`.
+pub fn execute_cn_update_plan<F>(
+    agent: &ureq::Agent,
+    client_root: &Path,
+    plan: &PatchUpdatePlan,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    mut on_progress: F,
+) -> Result<Vec<PackageApplySummary>, String>
+where
+    F: FnMut(&str),
+{
+    if plan.is_up_to_date() {
+        return Ok(Vec::new());
+    }
+
+    let root = resolve_client_root(client_root);
+    fs::create_dir_all(&policy.staging_dir).map_err(|e| {
+        format!(
+            "failed creating staging directory {}: {e}",
+            policy.staging_dir.display()
+        )
+    })?;
+
+    on_progress("正在获取盛趣版本中心 CDN 鉴权参数 (v3ctrl.xml)...");
+    let signer = CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?;
+    let mut summaries = Vec::with_capacity(plan.steps.len());
+
+    for (step_idx, edge) in plan.steps.iter().enumerate() {
+        on_progress(&format!(
+            "[{}/{}] 准备增量补丁 {} ({} -> {}, 展示版本 {})...",
+            step_idx + 1,
+            plan.steps.len(),
+            edge.name,
+            edge.from,
+            edge.to,
+            edge.version_view
+        ));
+
+        let fl_url = join_url_path(&plan.base_url, &edge.file_list_url);
+        let fl_backup = if plan.backup_base_url.is_empty() {
+            fl_url.clone()
+        } else {
+            join_url_path(&plan.backup_base_url, &edge.file_list_url)
+        };
+
+        let fl_bytes = fetch_signed_bytes_with_fallback(agent, &signer, &fl_url, &fl_backup)?;
+        if !edge.md5.trim().is_empty() {
+            let actual_fl_md5 = Md5Hasher::digest_upper_hex(&fl_bytes);
+            if !actual_fl_md5.eq_ignore_ascii_case(edge.md5.trim()) {
+                return Err(format!(
+                    "FileList.dat MD5 校验失败 ({}): 期望 {}, 实际 {}",
+                    edge.name, edge.md5, actual_fl_md5
+                ));
+            }
+        }
+
+        let fl_dat: RawFileListDat = serde_json::from_slice(&fl_bytes)
+            .map_err(|e| format!("failed parsing FileList.dat for {}: {e}", edge.name))?;
+
+        let mut downloaded_zips = Vec::with_capacity(fl_dat.file_list.len());
+        for item in &fl_dat.file_list {
+            let zip_url = join_url_path(&fl_dat.base_url, &item.url);
+            let zip_backup = if fl_dat.backup_base_url.is_empty() {
+                zip_url.clone()
+            } else {
+                join_url_path(&fl_dat.backup_base_url, &item.url)
+            };
+            let expected_size = json_val_to_u64(&item.size);
+            let file_name = item
+                .url
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("patch.zip");
+            let staged_zip = policy.staging_dir.join(file_name);
+
+            on_progress(&format!(
+                "  正在下载补丁包 {file_name} (暂存至 {})...",
+                policy.staging_dir.display()
+            ));
+            download_signed_file_resumable(
+                agent,
+                &signer,
+                &zip_url,
+                &zip_backup,
+                &staged_zip,
+                expected_size,
+                Some(&item.md5),
+                policy.stream_buffer_bytes,
+            )?;
+            downloaded_zips.push(staged_zip);
+        }
+
+        let mut total_summary = PackageApplySummary {
+            from_ver: edge.from.clone(),
+            to_ver: edge.to.clone(),
+            version_view: edge.version_view.clone(),
+            delta_applied: 0,
+            idempotent_skipped: 0,
+            new_written: 0,
+            deleted: 0,
+            fallback_seeks_total: 0,
+        };
+
+        for zip_path in &downloaded_zips {
+            on_progress(&format!(
+                "  正在流式合并差分包 {} (一读三算, concurrency={})...",
+                zip_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("zip"),
+                policy.file_concurrency
+            ));
+            let sub = apply_patch_zip_archive(
+                &root,
+                zip_path,
+                edge,
+                policy,
+                verify_index,
+                &mut on_progress,
+            )?;
+            total_summary.delta_applied += sub.delta_applied;
+            total_summary.idempotent_skipped += sub.idempotent_skipped;
+            total_summary.new_written += sub.new_written;
+            total_summary.deleted += sub.deleted;
+            total_summary.fallback_seeks_total += sub.fallback_seeks_total;
+
+            // Immediately free RAM `/tmp` staging space before moving to next archive!
+            let _ = fs::remove_file(zip_path);
+        }
+
+        commit_local_version3_xml(&root.join("game/LocalVersion3.xml"), &edge.to, &edge.version_view)?;
+        summaries.push(total_summary);
+    }
+
+    Ok(summaries)
+}
+
+/// Applies a single Shengqu `.zip` patch archive onto `client_root`, deferring version marker files
+/// (`game/ffxivgame.ver`, `game/LocalVersion3.xml`) until all data files succeed!
+pub fn apply_patch_zip_archive<F>(
+    client_root: &Path,
+    zip_path: &Path,
+    edge: &PatchEdge,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    on_progress: &mut F,
+) -> Result<PackageApplySummary, String>
+where
+    F: FnMut(&str),
+{
+    let archive = PatchZipArchive::open(zip_path)?;
+    let xml_bytes = archive.read_entry_to_vec("patch_delta_direct.dat")?;
+    let xml_text = String::from_utf8_lossy(&xml_bytes);
+    let manifest = parse_patch_delta_direct_xml(&xml_text)?;
+
+    let is_deferred_marker = |rel: &str| -> bool {
+        let lower = rel.to_ascii_lowercase();
+        lower.ends_with("ffxivgame.ver") || lower.ends_with("localversion3.xml")
+    };
+
+    let mut summary = PackageApplySummary {
+        from_ver: edge.from.clone(),
+        to_ver: edge.to.clone(),
+        version_view: edge.version_view.clone(),
+        delta_applied: 0,
+        idempotent_skipped: 0,
+        new_written: 0,
+        deleted: 0,
+        fallback_seeks_total: 0,
+    };
+
+    // Pass 0: data files first; Pass 1: version marker files LAST!
+    for pass in [false, true] {
+        // 1. Delta files (`1-Read-3-Compute`)
+        for (target_rel, zip_delta_entry) in &manifest.delta_files {
+            if is_deferred_marker(target_rel) != pass {
+                continue;
+            }
+            let target_full = client_root.join(target_rel);
+            let exp_orig = manifest.origin_md5.get(target_rel).map(String::as_str);
+            let exp_res = manifest.result_md5.get(target_rel).map(String::as_str);
+
+            let delta_stream = archive.open_entry_stream(zip_delta_entry)?;
+            match apply_xdelta3_file_1read3compute(
+                &target_full,
+                delta_stream,
+                &target_full,
+                exp_orig,
+                exp_res,
+                policy.stream_buffer_bytes,
+            ) {
+                Ok(stats) => {
+                    summary.delta_applied += 1;
+                    summary.fallback_seeks_total += stats.fallback_seeks;
+                    verify_index.record_known_file(
+                        target_rel,
+                        &target_full,
+                        stats.result_md5_upper,
+                    );
+                }
+                Err(err) => {
+                    // Crash-resume idempotency: if a previous interrupted run already patched this file
+                    // to `ResultMD5`, verify and continue cleanly!
+                    if let Some(res_md5) = exp_res {
+                        let mut chk_buf = vec![0u8; 256 * 1024];
+                        if let Ok(cur_md5) = compute_file_md5_upper(&target_full, &mut chk_buf) {
+                            if cur_md5.eq_ignore_ascii_case(res_md5) {
+                                on_progress(&format!(
+                                    "    ↻ 跳过已完成合并的文件: {target_rel}"
+                                ));
+                                summary.idempotent_skipped += 1;
+                                verify_index.record_known_file(target_rel, &target_full, cur_md5);
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        // 2. Full replacement new files (`NewPathInfo`)
+        for (target_rel, zip_new_entry) in &manifest.new_files {
+            if is_deferred_marker(target_rel) != pass {
+                continue;
+            }
+            let target_full = client_root.join(target_rel);
+            let exp_new = manifest.new_md5.get(target_rel).map(String::as_str);
+            let entry_stream = archive.open_entry_stream(zip_new_entry)?;
+            let (actual_md5, _) = write_verified_new_file(
+                entry_stream,
+                &target_full,
+                exp_new,
+                policy.stream_buffer_bytes,
+            )?;
+            summary.new_written += 1;
+            verify_index.record_known_file(target_rel, &target_full, actual_md5);
+        }
+
+        // 3. Empty placeholder files (`EmptyPathInfo`)
+        if !pass {
+            for empty_rel in &manifest.empty_files {
+                let target_full = client_root.join(empty_rel);
+                if let Some(parent) = target_full.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("failed creating dir {}: {e}", parent.display())
+                    })?;
+                }
+                fs::write(&target_full, b"")
+                    .map_err(|e| format!("failed creating empty file {}: {e}", target_full.display()))?;
+                let empty_md5 = Md5Hasher::digest_upper_hex(b"");
+                verify_index.record_known_file(empty_rel, &target_full, empty_md5);
+            }
+
+            // 4. Obsolete deletions (`DelPathInfo`) before committing version markers
+            for del_rel in &manifest.delete_files {
+                let target_full = client_root.join(del_rel);
+                if target_full.exists() {
+                    let _ = fs::remove_file(&target_full);
+                    summary.deleted += 1;
+                }
+                verify_index.entries.remove(del_rel);
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+pub fn commit_local_version3_xml(
+    xml_path: &Path,
+    new_v3_ver: &str,
+    new_view: &str,
+) -> Result<(), String> {
+    if let Some(parent) = xml_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    let payload = format!(
+        "<?xmlversion=\"1.0\"encoding=\"utf-8\"?><Root><{CN_GAME_ZONE_CODE}>{{\"product_name\":\"{CN_GAME_ZONE_CODE}\",\"version\":{{\"v\":\"{new_v3_ver}\",\"view\":\"{new_view}\"}}}}</{CN_GAME_ZONE_CODE}></Root>"
+    );
+    let tmp = temp_patch_path_for(xml_path);
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| format!("failed creating temp LocalVersion3.xml: {e}"))?;
+    f.write_all(payload.as_bytes())
+        .map_err(|e| format!("failed writing temp LocalVersion3.xml: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("failed syncing temp LocalVersion3.xml: {e}"))?;
+    drop(f);
+    fs::rename(&tmp, xml_path)
+        .map_err(|e| format!("failed committing LocalVersion3.xml: {e}"))
+}
+
+/// Fetches `client_all_files_list.dat` and verifies the local client in `Fast` (`< 2s`) or `Deep` mode.
+pub fn verify_cn_client(
+    agent: &ureq::Agent,
+    client_root: &Path,
+    mode: VerifyMode,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+) -> Result<(RemoteAllFilesManifest, VerifyReport), String> {
+    let root = resolve_client_root(client_root);
+    let text = fetch_text_with_fallback(
+        agent,
+        CN_ALL_FILES_LIST_URL,
+        CN_ALL_FILES_LIST_BACKUP_URL,
+    )?;
+    let remote = parse_all_files_list(&text)?;
+    let report = verify_manifest_files(&root, &remote.files, mode, policy, verify_index);
+    Ok((remote, report))
+}
+
+/// Repairs damaged or missing files identified in `report` directly from `<apppc_base_url>/<rel_path>`!
+pub fn repair_cn_damaged_files<F>(
+    agent: &ureq::Agent,
+    client_root: &Path,
+    remote: &RemoteAllFilesManifest,
+    report: &VerifyReport,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    mut on_progress: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&str),
+{
+    if report.issues.is_empty() {
+        return Ok(0);
+    }
+    let root = resolve_client_root(client_root);
+    let signer = CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?;
+    let lookup: HashMap<&str, &ManifestFileEntry> = remote
+        .files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f))
+        .collect();
+
+    let mut repaired = 0usize;
+    for (idx, issue) in report.issues.iter().enumerate() {
+        let Some(&entry) = lookup.get(issue.rel_path.as_str()) else {
+            continue;
+        };
+        validate_safe_rel_path(&entry.rel_path)?;
+        on_progress(&format!(
+            "[{}/{}] 正在修复文件 {} ({} bytes)...",
+            idx + 1,
+            report.issues.len(),
+            entry.rel_path,
+            entry.size
+        ));
+        let raw_url = join_url_path(&remote.apppc_base_url, &entry.rel_path);
+        let dest = root.join(&entry.rel_path);
+        download_signed_file_resumable(
+            agent,
+            &signer,
+            &raw_url,
+            &raw_url,
+            &dest,
+            Some(entry.size),
+            Some(&entry.md5_upper),
+            policy.stream_buffer_bytes,
+        )?;
+        verify_index.record_known_file(&entry.rel_path, &dest, entry.md5_upper.clone());
+        repaired += 1;
+    }
+    Ok(repaired)
+}
+
+// ============================================================================
+// HTTP Helpers (Backup Host Fallback + Signed Resumable Range Download)
+// ============================================================================
+
+fn fetch_text_with_fallback(
+    agent: &ureq::Agent,
+    primary_url: &str,
+    backup_url: &str,
+) -> Result<String, String> {
+    match agent.get(primary_url).call() {
+        Ok(resp) => resp
+            .into_string()
+            .map_err(|e| format!("failed reading response from {primary_url}: {e}")),
+        Err(primary_err) if !backup_url.is_empty() && backup_url != primary_url => agent
+            .get(backup_url)
+            .call()
+            .map_err(|backup_err| {
+                format!("primary CDN failed ({primary_err}); backup CDN failed ({backup_err})")
+            })?
+            .into_string()
+            .map_err(|e| format!("failed reading backup response: {e}")),
+        Err(err) => Err(format!("HTTP request failed ({primary_url}): {err}")),
+    }
+}
+
+fn fetch_signed_bytes_with_fallback(
+    agent: &ureq::Agent,
+    signer: &CdnAuthSigner,
+    primary_url: &str,
+    backup_url: &str,
+) -> Result<Vec<u8>, String> {
+    let call_once = |raw_u: &str| -> Result<Vec<u8>, String> {
+        let signed = signer.sign_url_now(raw_u)?;
+        let mut req = agent.get(&signed.url);
+        if let Some(ref r) = signed.referer {
+            req = req.set("Referer", r);
+        }
+        let resp = req
+            .call()
+            .map_err(|e| format!("signed CDN GET failed: {e}"))?;
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(16 * 1024 * 1024)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed reading signed CDN body: {e}"))?;
+        Ok(buf)
+    };
+
+    match call_once(primary_url) {
+        Ok(b) => Ok(b),
+        Err(e1) if !backup_url.is_empty() && backup_url != primary_url => {
+            call_once(backup_url).map_err(|e2| format!("primary failed ({e1}); backup failed ({e2})"))
+        }
+        Err(e1) => Err(e1),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_signed_file_resumable(
+    agent: &ureq::Agent,
+    signer: &CdnAuthSigner,
+    primary_url: &str,
+    backup_url: &str,
+    dest_path: &Path,
+    expected_size: Option<u64>,
+    expected_md5: Option<&str>,
+    stream_buf_bytes: usize,
+) -> Result<(), String> {
+    let buf_cap = stream_buf_bytes.clamp(64 * 1024, 4 * 1024 * 1024);
+
+    // Reuse already-downloaded file if size + MD5 already match!
+    if dest_path.is_file() {
+        if let Ok(meta) = fs::metadata(dest_path) {
+            let size_ok = expected_size.map(|sz| meta.len() == sz).unwrap_or(true);
+            if size_ok {
+                if let Some(exp_md5) = expected_md5.map(str::trim).filter(|s| !s.is_empty()) {
+                    let mut buf = vec![0u8; buf_cap];
+                    if let Ok(cur_md5) = compute_file_md5_upper(dest_path, &mut buf) {
+                        if cur_md5.eq_ignore_ascii_case(exp_md5) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating dir {}: {e}", parent.display()))?;
+    }
+
+    let part_path = temp_patch_path_for(dest_path);
+    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+
+    let try_url = |raw_u: &str, resume_from: u64| -> Result<(u16, Box<dyn Read + Send + Sync>), String> {
+        let signed = signer.sign_url_now(raw_u)?;
+        let mut req = agent.get(&signed.url);
+        if let Some(ref r) = signed.referer {
+            req = req.set("Referer", r);
+        }
+        if resume_from > 0 {
+            req = req.set("Range", &format!("bytes={resume_from}-"));
+        }
+        let resp = req
+            .call()
+            .map_err(|e| format!("CDN file download failed: {e}"))?;
+        Ok((resp.status(), resp.into_reader()))
+    };
+
+    let (status, mut net_reader) = match try_url(primary_url, existing_len) {
+        Ok(pair) => pair,
+        Err(e1) if !backup_url.is_empty() && backup_url != primary_url => {
+            try_url(backup_url, existing_len)
+                .map_err(|e2| format!("primary download failed ({e1}); backup failed ({e2})"))?
+        }
+        Err(e1) => return Err(e1),
+    };
+
+    let append_mode = existing_len > 0 && status == 206;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append_mode)
+        .truncate(!append_mode)
+        .open(&part_path)
+        .map_err(|e| format!("failed opening part file {}: {e}", part_path.display()))?;
+
+    let mut io_buf = vec![0u8; buf_cap];
+    loop {
+        let n = net_reader
+            .read(&mut io_buf)
+            .map_err(|e| format!("network read error downloading {}: {e}", dest_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&io_buf[..n])
+            .map_err(|e| format!("disk write error on {}: {e}", part_path.display()))?;
+    }
+    file.sync_all()
+        .map_err(|e| format!("fsync failed on {}: {e}", part_path.display()))?;
+    drop(file);
+
+    if let Some(exp_sz) = expected_size {
+        let actual_sz = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        if actual_sz != exp_sz {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "downloaded size mismatch on {}: expected {exp_sz}, got {actual_sz}",
+                dest_path.display()
+            ));
+        }
+    }
+
+    if let Some(exp_md5) = expected_md5.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual_md5 = compute_file_md5_upper(&part_path, &mut io_buf)?;
+        if !actual_md5.eq_ignore_ascii_case(exp_md5) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "downloaded MD5 mismatch on {}: expected {}, got {actual_md5}",
+                dest_path.display(),
+                exp_md5.to_ascii_uppercase()
+            ));
+        }
+    }
+
+    fs::rename(&part_path, dest_path)
+        .map_err(|e| format!("failed committing downloaded file {}: {e}", dest_path.display()))
+}
+
+fn join_url_path(base: &str, rel: &str) -> String {
+    let b = base.trim_end_matches('/');
+    let r = rel.replace('\\', "/");
+    if r.starts_with('/') {
+        format!("{b}{r}")
+    } else {
+        format!("{b}/{r}")
+    }
+}
+
+fn json_val_to_u64(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crc32fast::Hasher as Crc32Hasher;
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use sharlayan_core::storage::StorageKind;
+
+    fn build_synthetic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let local_off = out.len() as u32;
+            let mut crc_h = Crc32Hasher::new();
+            crc_h.update(data);
+            let crc = crc_h.finalize();
+
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            let comp = enc.finish().unwrap();
+
+            let nb = name.as_bytes();
+            // Local file header
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes()); // Deflate
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(&comp);
+
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+
+        let cd_off = out.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn applies_end_to_end_patch_zip_with_1read3compute_and_idempotent_crash_recovery() {
+        let dir = PathBuf::from("/tmp/sharlayan-cn-updater-e2e");
+        let _ = fs::remove_dir_all(&dir);
+        let client_root = dir.join("FF14");
+        fs::create_dir_all(client_root.join("game")).unwrap();
+
+        let old_ver = b"2026.10.06.0000.0000";
+        let new_ver = b"2026.11.03.0000.0000";
+        // Real 27-byte xdelta3 delta from CN 0.0.0.30 -> 0.0.0.31
+        let real_ver_delta: [u8; 27] = [
+            0xd6, 0xc3, 0xc4, 0x00, 0x00, 0x05, 0x14, 0x00, 0x12, 0x14, 0x00, 0x04, 0x03, 0x02,
+            0x28, 0x0c, 0x03, 0xc8, 0x31, 0x2e, 0x30, 0x33, 0x16, 0x05, 0x1a, 0x00, 0x0a,
+        ];
+        let new_asset = b"brand_new_sqpack_payload";
+
+        fs::write(client_root.join("game/ffxivgame.ver"), old_ver).unwrap();
+        fs::write(client_root.join("game/obsolete.tmp"), b"old").unwrap();
+
+        let xml = format!(
+            r#"<XMLROOT>
+<NewPathInfo><NewPathSubItem Key="game\new_asset.dat" Value="Pkg\game\new_asset.dat"/></NewPathInfo>
+<NewMD5Info><NewMD5SubItem Key="game\new_asset.dat" Value="{}"/></NewMD5Info>
+<DeltaPathInfo><DeltaPathSubItem Key="game\ffxivgame.ver" Value="Pkg\game\ffxivgame.ver.delta"/></DeltaPathInfo>
+<OriginMD5Info><OriginMD5SubItem Key="game\ffxivgame.ver" Value="{}"/></OriginMD5Info>
+<ResultMD5Info><ResultMD5SubItem Key="game\ffxivgame.ver" Value="{}"/></ResultMD5Info>
+<DelPathInfo><DelPathSubItem Key="game\obsolete.tmp" Value="game\obsolete.tmp"/></DelPathInfo>
+</XMLROOT>"#,
+            Md5Hasher::digest_upper_hex(new_asset),
+            Md5Hasher::digest_upper_hex(old_ver),
+            Md5Hasher::digest_upper_hex(new_ver),
+        );
+
+        let zip_bytes = build_synthetic_zip(&[
+            ("patch_delta_direct.dat", xml.as_bytes()),
+            ("Pkg\\game\\ffxivgame.ver.delta", &real_ver_delta),
+            ("Pkg\\game\\new_asset.dat", new_asset),
+        ]);
+        let zip_path = dir.join("100001900_0.0.0.30-0.0.0.31.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let edge = PatchEdge {
+            name: "patch-30-31".into(),
+            from: "0.0.0.30".into(),
+            to: "0.0.0.31".into(),
+            version_view: "2026.11.03.0000.0000_7.58".into(),
+            file_list_url: String::new(),
+            md5: String::new(),
+        };
+        let policy =
+            IoSchedulePolicy::from_storage_kind(StorageKind::RemovableFlash, &client_root, 8);
+        let mut v_idx = VerifyIndex::default();
+
+        let sum1 =
+            apply_patch_zip_archive(&client_root, &zip_path, &edge, &policy, &mut v_idx, &mut |_| {})
+                .unwrap();
+        assert_eq!(sum1.delta_applied, 1);
+        assert_eq!(sum1.new_written, 1);
+        assert_eq!(sum1.deleted, 1);
+        assert_eq!(sum1.fallback_seeks_total, 0);
+        assert_eq!(
+            fs::read(client_root.join("game/ffxivgame.ver")).unwrap(),
+            new_ver
+        );
+        assert!(!client_root.join("game/obsolete.tmp").exists());
+
+        // Simulate interrupted crash-resume by re-applying the same zip onto already-patched files!
+        let sum2 =
+            apply_patch_zip_archive(&client_root, &zip_path, &edge, &policy, &mut v_idx, &mut |_| {})
+                .unwrap();
+        assert_eq!(sum2.idempotent_skipped, 1);
+
+        commit_local_version3_xml(
+            &client_root.join("game/LocalVersion3.xml"),
+            &edge.to,
+            &edge.version_view,
+        )
+        .unwrap();
+        let ver_after = CnSdoProvider
+            .read_local_version(&client_root.join("game"))
+            .unwrap();
+        assert_eq!(ver_after.internal_version, "0.0.0.31");
+        assert_eq!(ver_after.display_version, "2026.11.03.0000.0000_7.58");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_all_files_list_and_blocks_path_traversal() {
+        let sample = "https://ff14.jijiagames.com/v3client/build/100001900/8847/apppc/1179|100001900|0.0.0.31\r\ngame\\ffxiv_dx11.exe|51961600|B5D62F5C56F87CDCE03B875469C0144B\r\n";
+        let parsed = parse_all_files_list(sample).unwrap();
+        assert_eq!(parsed.v3_version, "0.0.0.31");
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].rel_path, "game/ffxiv_dx11.exe");
+
+        let traversal_xml = r#"<XMLROOT><NewPathInfo><NewPathSubItem Key="..\evil.dll" Value="Pkg\evil.dll"/></NewPathInfo></XMLROOT>"#;
+        assert!(parse_patch_delta_direct_xml(traversal_xml).is_err());
+    }
+}

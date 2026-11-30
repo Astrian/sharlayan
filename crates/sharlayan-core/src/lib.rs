@@ -4,6 +4,9 @@
 //! no game process memory injection, no plugin loader, and no binary tampering.
 
 pub mod config;
+pub mod md5;
+pub mod patch;
 pub mod proton;
 pub mod region;
 pub mod storage;
+pub mod verify;

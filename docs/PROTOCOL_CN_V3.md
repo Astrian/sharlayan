@@ -100,8 +100,30 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 
 - **全文件清单 URL**：
   `https://v3launcher.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/client_all_files_list.dat`
+  - 首行头部：`<apppc_base_url>/<build_num>|100001900|<v3_ver>`
+  - 文件条目：`<rel_win_path>|<size_bytes>|<UPPER_HEX_MD5>`（例如 `game\ffxiv_dx11.exe|51961600|...`）
 - **最新 `LocalVersion3.xml` 模板 URL**：
   `https://v3launcher.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/LocalVersion3.xml`
+
+### 3.4 CDN 防盗链鉴权签名 (`v3ctrl.xml` / `CDNAuth`)
+
+直接裸连 `ff14.jijiagames.com/v3client/...` 下载 `FileList.dat`、增量 `.zip` 或单文件修复资源会返回 `HTTP 403`。`NewVersionCenter.dll` 的鉴权流程如下：
+
+1. 拉取控制配置：`https://downloader.dorado.sdo.com/v3launcher/100001900/v3ctrl.xml`（GBK XML 声明，正文为十六进制密文）。
+2. 使用 `NewVersionCenter.dll` 内置的 1024-bit RSA 公钥（`e = 65537`，PKCS#1 v1.5 Type-1 公钥解封）还原 `<game gameid="100001900">` 下的 `<client><md5key>`、`<server-let><md5key>` 与 `<referer><value2>`：
+   - 拼接鉴权盐值：`cdn_key = client_md5key[..16] + server_let_md5key[len-16..]`（严禁写入日志或版本库）。
+3. 按 `<iplist type="...">` 对目标 `<origin><url_path>` 进行网宿 CDN 时间戳签名并附带 `Referer` 请求头：
+   - **Type 2（当前国服启用）**：`hex_ts = lower_hex(unix_epoch_sec)`，`sig = lower_hex(MD5(cdn_key + url_path + hex_ts))`，签名 URL 为 `<origin>/<sig>/<hex_ts><url_path>`。
+   - **Type 1（备用格式）**：`ym_ts = UTC+8 "%Y%m%d%H%M"`，`sig = lower_hex(MD5(cdn_key + ym_ts + url_path))`，签名 URL 为 `<origin>/<ym_ts>/<sig><url_path>`。
+
+### 3.5 增量 `.zip` 包内结构与 `patch_delta_direct.dat`
+
+- `*_FileList.dat` 为 UTF-8 JSON，给出该跳补丁的一个或多个标准 Deflate/Store `.zip` 包路径、字节大小与大写 MD5。
+- `.zip` 根目录包含 `patch_delta_direct.dat`（`<XMLROOT>`），内部子表包括：
+  - `<DeltaPathInfo>` / `<OriginMD5Info>` / `<ResultMD5Info>`：使用 `xdelta3`（RFC 3284 VCDIFF + `VCD_ADLER32 (0x04)` 窗口校验和）对本地旧文件做差分合并，包内路径形如 `Pkg\game\...\*.delta`。
+  - `<NewPathInfo>` / `<NewMD5Info>`：整包新增或替换文件（`Pkg\game\...`）。
+  - `<EmptyPathInfo>` / `<DelPathInfo>`：空文件占位与废弃旧文件清理。
+- **掉电安全提交顺序**：必须先完成所有普通数据文件的“一读三算”流式合并与 `.sharlayan.tmp -> fsync -> rename` 原子替换，**最后**再更新 `game/ffxivgame.ver` 与 `game/LocalVersion3.xml`，并在 `DeltaPathInfo` 合并失败但现有磁盘文件 MD5 已匹配 `ResultMD5` 时支持幂等跳过续传。
 
 ---
 

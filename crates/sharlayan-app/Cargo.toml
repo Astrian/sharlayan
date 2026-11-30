@@ -14,8 +14,5 @@ path = "src/main.rs"
 sharlayan-core = { path = "../sharlayan-core" }
 sharlayan-cn = { path = "../sharlayan-cn" }
 sharlayan-lan-auth = { path = "../sharlayan-lan-auth" }
-qrcode.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 zeroize.workspace = true
 

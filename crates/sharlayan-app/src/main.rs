@@ -7,14 +7,20 @@ use std::time::{Duration, Instant};
 
 use sharlayan_cn::auth::{LoginPollOutcome, SdoCasClient};
 use sharlayan_cn::com_bridge::{launch_cn_game, prepare_prefix_compat};
+use sharlayan_cn::lan_bridge::CnLanAuthBackend;
+use sharlayan_cn::updater::{
+    build_patch_http_agent, check_cn_update_plan, default_verify_index_path,
+    execute_cn_update_plan, repair_cn_damaged_files, resolve_client_root, verify_cn_client,
+};
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::config::{LauncherConfig, SavedAuthSession};
 use sharlayan_core::proton::{discover_default_proton, discover_proton, ProtonInstallation};
 use sharlayan_core::region::{DataCenterRoute, RegionProvider, SensitiveTicket};
 use sharlayan_core::storage::IoSchedulePolicy;
+use sharlayan_core::verify::{FileIssueKind, VerifyIndex, VerifyMode};
 use sharlayan_lan_auth::{
-    detect_lan_ipv4, CompanionAuthMode, CompanionSubmission, EphemeralLanAuthSession,
-    LanSessionResult, DEFAULT_PAIRING_TIMEOUT,
+    detect_lan_ipv4, EphemeralLanAuthV2Session, LanUiEvent, LanV2SessionResult,
+    DEFAULT_PAIRING_TIMEOUT,
 };
 use zeroize::Zeroize;
 
@@ -42,6 +48,8 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             cmd_inspect(&dir)
         }
         Some("servers") => cmd_servers(),
+        Some("update") => cmd_update(&args[1..]),
+        Some("verify") => cmd_verify(&args[1..]),
         Some("prepare-compat") => cmd_prepare_compat(&args[1..]),
         Some("launch") => cmd_launch(&args[1..]),
         Some("logout") => cmd_logout(),
@@ -49,7 +57,9 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             print_help();
             Ok(())
         }
-        Some(other) => Err(format!("未知子命令 `{other}`，请运行 `sharlayan --help` 查看帮助")),
+        Some(other) => Err(format!(
+            "未知子命令 `{other}`，请运行 `sharlayan --help` 查看帮助"
+        )),
     }
 }
 
@@ -62,16 +72,25 @@ fn print_help() {
     println!("用法:");
     println!("  sharlayan inspect [<ff14-dir>]               探测块设备调度策略、本地客户端版本、Proton 与会话状态");
     println!("  sharlayan servers                            实时拉取国服四大区开放状态与启动参数 (server.json)");
+    println!("  sharlayan update [选项]                      检查并执行国服 V3 流式“一读三算”增量补丁更新");
+    println!("  sharlayan verify [选项]                      执行 <2s 快速元数据校验或深度全量 MD5 校验/单文件修复");
     println!("  sharlayan prepare-compat [选项]              只读提取生成兼容 .tlb 并在 Prefix 内编译 SdoComBridge.exe");
     println!("  sharlayan launch [选项]                      完成国服认证、COM 凭据交接并直接拉起 ffxiv_dx11.exe");
     println!("  sharlayan logout                             清除本机 0600 加密权限保存的盛趣登录态");
     println!();
-    println!("launch / prepare-compat 选项:");
+    println!("通用路径选项:");
     println!("  --compat-data <dir>   指定 STEAM_COMPAT_DATA_PATH (如 .../ff14-cn/compatdata)");
     println!("  --game-dir <dir>      指定客户端根目录 (默认 <compat-data>/pfx/drive_c/FF14)");
+    println!();
+    println!("update / verify 选项:");
+    println!("  --check-only          (update) 仅对比远程 ver2.dat 规划最短补丁链路，不下载修改文件");
+    println!("  --deep                (verify) 强制执行全盘流式 MD5 深度校验 (MicroSD 自动限流单并发)");
+    println!("  --repair              (verify) 对校验异常或缺失的文件自动签名拉取单文件修复");
+    println!();
+    println!("launch 选项:");
     println!("  --steam-root <dir>    指定 Steam 根目录 (默认自动探测 ~/.local/share/Steam)");
     println!("  --area <名称或ID>     选择大区 (豆豆柴/8, 莫古力/6, 猫小胖/7, 陆行鸟/1)");
-    println!("  --auth <模式>         认证方式: auto (默认优先复用会话) | qr (叨鱼扫码) | lan (手机网页加密辅助) | otp (本地动态码)");
+    println!("  --auth <模式>         认证方式: auto (默认优先复用会话) | qr (叨鱼扫码) | lan (手机网页双向加密辅助) | otp (本地动态码)");
     println!("  --lan-ip <IPv4>       局域网辅助登录二维码使用的本机局域网 IP (默认自动探测)");
     println!("  --no-wait             确认 COM 凭据交接完成后立即返回，不阻塞等待游戏进程退出");
 }
@@ -90,17 +109,12 @@ fn cmd_inspect(ff14_dir: &Path) -> Result<(), String> {
         policy.staging_dir.display()
     );
     println!(
-        "LAN Companion    : on-demand only (timeout={}s, X25519+ChaCha20-Poly1305 E2EE)",
+        "LAN Companion v2 : on-demand only (timeout={}s, Mutual X25519 + 4-digit SAS + ChaCha20-Poly1305)",
         DEFAULT_PAIRING_TIMEOUT.as_secs()
     );
 
-    let game_dir = if ff14_dir.join("LocalVersion3.xml").is_file()
-        && ff14_dir.join("ffxiv_dx11.exe").is_file()
-    {
-        ff14_dir.to_path_buf()
-    } else {
-        ff14_dir.join("game")
-    };
+    let root = resolve_client_root(ff14_dir);
+    let game_dir = root.join("game");
 
     let provider = CnSdoProvider;
     match provider.read_local_version(&game_dir) {
@@ -164,6 +178,250 @@ fn cmd_servers() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn resolve_client_root_from_flags(
+    compat_data: Option<PathBuf>,
+    game_dir: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let cfg_path = LauncherConfig::default_path();
+    let mut cfg = cfg_path
+        .as_deref()
+        .map(LauncherConfig::load_from)
+        .unwrap_or_default();
+
+    let resolved = if let Some(gd) = game_dir {
+        resolve_client_root(&gd)
+    } else if let Some(cd) = compat_data
+        .or_else(|| env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from))
+        .or_else(|| cfg.compat_data_path.clone())
+    {
+        cfg.compat_data_path = Some(cd.clone());
+        resolve_client_root(&cd.join("pfx/drive_c/FF14"))
+    } else if let Some(saved_gd) = cfg.game_root_path.clone() {
+        resolve_client_root(&saved_gd)
+    } else {
+        return Err(
+            "未指定客户端目录，请传入 `--game-dir <path>` 或 `--compat-data <path>`".to_string(),
+        );
+    };
+
+    cfg.game_root_path = Some(resolved.clone());
+    if let Some(ref p) = cfg_path {
+        let _ = cfg.save_to(p);
+    }
+    Ok(resolved)
+}
+
+fn cmd_update(args: &[String]) -> Result<(), String> {
+    let mut compat_data = None;
+    let mut game_dir = None;
+    let mut check_only = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--compat-data" => {
+                i += 1;
+                compat_data = Some(PathBuf::from(
+                    args.get(i).ok_or("--compat-data 缺少路径参数")?,
+                ));
+            }
+            "--game-dir" => {
+                i += 1;
+                game_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--game-dir 缺少路径参数")?,
+                ));
+            }
+            "--check-only" => check_only = true,
+            other => return Err(format!("未知 update 选项 `{other}`")),
+        }
+        i += 1;
+    }
+
+    let client_root = resolve_client_root_from_flags(compat_data, game_dir)?;
+    let threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let policy = IoSchedulePolicy::for_path(&client_root, threads);
+    let agent = build_patch_http_agent();
+
+    println!(
+        "客户端目录: {} (存储介质: {:?}, 并发度: {}, 暂存区: {})",
+        client_root.display(),
+        policy.storage_kind,
+        policy.file_concurrency,
+        policy.staging_dir.display()
+    );
+
+    let plan = check_cn_update_plan(&agent, &client_root)?;
+    println!(
+        "版本对比  : 本地 {} ({}) -> 远程目标 {}",
+        plan.local_v3_version, plan.local_display_version, plan.target_v3_version
+    );
+
+    if plan.is_up_to_date() {
+        println!("✓ 当前客户端已是最新版本，无需更新。");
+        return Ok(());
+    }
+
+    println!("最短补丁链 (共 {} 步):", plan.steps.len());
+    for (idx, step) in plan.steps.iter().enumerate() {
+        println!(
+            "  [{}] {} : {} -> {} ({})",
+            idx + 1,
+            step.name,
+            step.from,
+            step.to,
+            step.version_view
+        );
+    }
+
+    if check_only {
+        println!("(--check-only 模式：未下载或修改任何文件)");
+        return Ok(());
+    }
+
+    let idx_path = default_verify_index_path(&client_root);
+    let mut verify_index = VerifyIndex::load_from(&idx_path);
+    let t0 = Instant::now();
+    let summaries = execute_cn_update_plan(
+        &agent,
+        &client_root,
+        &plan,
+        &policy,
+        &mut verify_index,
+        |msg| println!("{msg}"),
+    )?;
+    let _ = verify_index.save_to(&idx_path);
+
+    println!(
+        "✓ 增量更新全部完成！共应用 {} 个版本包，总耗时 {:.1}s",
+        summaries.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    for s in &summaries {
+        println!(
+            "  • {} -> {} ({}) : 差分合并={} 项, 整包替换={} 项, 清理旧文件={} 项, 非顺序回退寻道={} 次",
+            s.from_ver,
+            s.to_ver,
+            s.version_view,
+            s.delta_applied,
+            s.new_written,
+            s.deleted,
+            s.fallback_seeks_total
+        );
+    }
+    Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let mut compat_data = None;
+    let mut game_dir = None;
+    let mut deep = false;
+    let mut repair = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--compat-data" => {
+                i += 1;
+                compat_data = Some(PathBuf::from(
+                    args.get(i).ok_or("--compat-data 缺少路径参数")?,
+                ));
+            }
+            "--game-dir" => {
+                i += 1;
+                game_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--game-dir 缺少路径参数")?,
+                ));
+            }
+            "--deep" => deep = true,
+            "--repair" => repair = true,
+            other => return Err(format!("未知 verify 选项 `{other}`")),
+        }
+        i += 1;
+    }
+
+    let client_root = resolve_client_root_from_flags(compat_data, game_dir)?;
+    let threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let policy = IoSchedulePolicy::for_path(&client_root, threads);
+    let mode = if deep {
+        VerifyMode::Deep
+    } else {
+        VerifyMode::Fast
+    };
+    let idx_path = default_verify_index_path(&client_root);
+    let mut verify_index = VerifyIndex::load_from(&idx_path);
+    let agent = build_patch_http_agent();
+
+    println!(
+        "正在执行客户端{}校验 (目录: {}, 存储介质: {:?}, 并发度: {})...",
+        if deep { "深度全量 MD5 " } else { "快速元数据索引" },
+        client_root.display(),
+        policy.storage_kind,
+        policy.file_concurrency
+    );
+
+    let t0 = Instant::now();
+    let (remote, report) = verify_cn_client(&agent, &client_root, mode, &policy, &mut verify_index)?;
+    let elapsed = t0.elapsed();
+    let _ = verify_index.save_to(&idx_path);
+
+    println!(
+        "校验结果 (基准版本 {}): 共 {} 个文件 | 索引秒过={} | 实际流式读取={} ({:.1} MiB) | 耗时 {:.2}s",
+        remote.v3_version,
+        report.total_files,
+        report.matched_via_stat_cache,
+        report.hashed_files,
+        report.bytes_hashed as f64 / (1024.0 * 1024.0),
+        elapsed.as_secs_f64()
+    );
+
+    if report.is_clean() {
+        println!("✓ 所有客户端文件完整性校验通过！");
+        return Ok(());
+    }
+
+    println!("! 发现 {} 个异常或版本待同步文件:", report.issues.len());
+    for issue in report.issues.iter().take(25) {
+        let detail = match &issue.kind {
+            FileIssueKind::Missing => "缺失文件".to_string(),
+            FileIssueKind::SizeMismatch { expected, actual } => {
+                format!("大小不符 (期望 {expected}, 实际 {actual})")
+            }
+            FileIssueKind::Md5Mismatch { expected, actual } => {
+                format!("MD5 不符 (期望 {expected}, 实际 {actual})")
+            }
+            FileIssueKind::IoError(e) => format!("读取错误 ({e})"),
+        };
+        println!("  - {} : {}", issue.rel_path, detail);
+    }
+    if report.issues.len() > 25 {
+        println!("  ... 其余 {} 个条目已省略", report.issues.len() - 25);
+    }
+
+    if repair {
+        let fixed = repair_cn_damaged_files(
+            &agent,
+            &client_root,
+            &remote,
+            &report,
+            &policy,
+            &mut verify_index,
+            |msg| println!("{msg}"),
+        )?;
+        let _ = verify_index.save_to(&idx_path);
+        println!("✓ 已通过 CDN 单文件通道完成 {fixed} 个文件的精确修复！");
+        Ok(())
+    } else {
+        Err(format!(
+            "共有 {} 个文件未通过校验 (若客户端尚未升级至最新补丁可先运行 `sharlayan update`，或附加 `--repair` 修复受损文件)",
+            report.issues.len()
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -244,13 +502,18 @@ fn resolve_environment(
         .or_else(|| cfg.game_root_path.clone())
         .unwrap_or_else(|| compat_data.join("pfx/drive_c/FF14"));
 
-    let proton = if let Some(ref sr) = flags.steam_root.clone().or_else(|| cfg.steam_root_path.clone()) {
-        discover_proton(sr)
-            .ok_or_else(|| format!("在 {} 下未找到可用的 Proton 与 SteamLinuxRuntime", sr.display()))?
-    } else {
-        discover_default_proton()
-            .ok_or_else(|| "未能在默认 Steam 路径探测到 Proton 与 SteamLinuxRuntime".to_string())?
-    };
+    let proton =
+        if let Some(ref sr) = flags.steam_root.clone().or_else(|| cfg.steam_root_path.clone()) {
+            discover_proton(sr).ok_or_else(|| {
+                format!(
+                    "在 {} 下未找到可用的 Proton 与 SteamLinuxRuntime",
+                    sr.display()
+                )
+            })?
+        } else {
+            discover_default_proton()
+                .ok_or_else(|| "未能在默认 Steam 路径探测到 Proton 与 SteamLinuxRuntime".to_string())?
+        };
 
     cfg.compat_data_path = Some(compat_data.clone());
     cfg.game_root_path = Some(game_dir.clone());
@@ -372,7 +635,10 @@ fn cmd_launch(args: &[String]) -> Result<(), String> {
         cfg.selected_area_id.as_deref(),
     )?;
     if !route.is_open {
-        return Err(format!("大区 `{}` 当前处于维护状态 ({})", route.name, route.status_label));
+        return Err(format!(
+            "大区 `{}` 当前处于维护状态 ({})",
+            route.name, route.status_label
+        ));
     }
 
     cfg.selected_area_id = Some(route.effective_area_id().to_string());
@@ -380,7 +646,6 @@ fn cmd_launch(args: &[String]) -> Result<(), String> {
         let _ = cfg.save_to(p);
     }
 
-    // Pre-warm .tlb & SdoComBridge.exe before authentication so QR ticket never expires waiting on csc.exe!
     prepare_prefix_compat(&proton, &compat_data, &game_dir)?;
 
     let cas = SdoCasClient::new();
@@ -460,8 +725,8 @@ fn authenticate_user(
             println!();
             println!("请选择掌机无键盘登录方式:");
             println!("  [1] 官方叨鱼 App 扫码登录 (推荐)");
-            println!("  [2] 局域网手机网页辅助输入 (手机密码管理器填充 / 8位动态码 / 叨鱼推送)");
-            println!("  [3] 本地极简输入叨鱼 8 位动态码");
+            println!("  [2] 局域网手机网页双向加密扫码 (YouTube TV 式 5 步流: 一键推送 -> 自动回落密码/6位动态码)");
+            println!("  [3] 本地极简输入叨鱼 6 位动态密码");
             print!("输入序号 [默认 1]: ");
             let _ = io::stdout().flush();
             let mut buf = String::new();
@@ -475,12 +740,16 @@ fn authenticate_user(
                 t.to_string()
             }
         }
-        other => return Err(format!("不支持的 --auth 模式 `{other}` (可选: auto, qr, lan, otp)")),
+        other => {
+            return Err(format!(
+                "不支持的 --auth 模式 `{other}` (可选: auto, qr, lan, otp)"
+            ))
+        }
     };
 
     match chosen.as_str() {
         "1" => run_qr_flow(cas, area_id),
-        "2" => run_lan_companion_flow(cas, lan_ip_override, area_id),
+        "2" => run_lan_companion_flow(lan_ip_override, area_id),
         "3" => run_local_otp_flow(cas, area_id),
         _ => Err("无效的登录方式序号".to_string()),
     }
@@ -520,7 +789,6 @@ fn run_qr_flow(
 }
 
 fn run_lan_companion_flow(
-    cas: &SdoCasClient,
     lan_ip_override: Option<&str>,
     area_id: &str,
 ) -> Result<(SensitiveTicket, SavedAuthSession), String> {
@@ -531,71 +799,66 @@ fn run_lan_companion_flow(
             .ok_or_else(|| "无法自动探测局域网 IPv4，请使用 --lan-ip 指定".to_string())?,
     };
 
-    let session = EphemeralLanAuthSession::start(
+    let backend = CnLanAuthBackend::new(area_id.to_string());
+    let session = EphemeralLanAuthV2Session::start(
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         &lan_ip,
         DEFAULT_PAIRING_TIMEOUT,
+        backend,
+        None,
+        |ev| match ev {
+            LanUiEvent::HandshakeReady { sas_code } => {
+                println!();
+                println!("  ╔══════════════════════════════════════════════╗");
+                println!("  ║  手机已建立双向 ECDH 握手，请核对 4 位确认码 ║");
+                println!("  ║                【  {sas_code}  】                  ║");
+                println!("  ╚══════════════════════════════════════════════╝");
+            }
+            LanUiEvent::SasConfirmed => {
+                println!("✓ 手机端已确认安全码一致，等待输入盛趣账号...");
+            }
+            LanUiEvent::PushTriggered {
+                account_masked,
+                serial_num,
+            } => {
+                if serial_num.is_empty() {
+                    println!("✓ 已向账号 {account_masked} 发起叨鱼一键登录推送...");
+                } else {
+                    println!(
+                        "✓ 已向账号 {account_masked} 发起叨鱼一键登录推送 (确认码: {serial_num})..."
+                    );
+                }
+            }
+            LanUiEvent::FallbackToPassword {
+                account_masked,
+                reason,
+            } => {
+                println!("↻ 账号 {account_masked} 已切换至密码/动态密码输入 ({reason})");
+            }
+            LanUiEvent::NeedSecondaryOtp { account_masked } => {
+                println!("! 账号 {account_masked} 触发登录保护，等待手机端输入叨鱼 6 位动态密码...");
+            }
+            LanUiEvent::Authenticated { account_masked } => {
+                println!("✓ 手机端已完成账号 {account_masked} 登录，临时端口已立即销毁！");
+            }
+        },
     )?;
 
     let ticket_meta = session.ticket().clone();
     println!();
-    println!("=== 局域网手机网页辅助输入 (按需临时开启，提交或 180s 超时即刻销毁) ===");
-    println!("  配对确认码 : 【 {} 】 (请在手机网页顶部核对此 4 位数字)", ticket_meta.verification_pin);
-    println!("  手机访问地址: {}", ticket_meta.pairing_url);
+    println!("=== 局域网手机网页辅助登录 v2 (双向公钥协商 + 180s 超时自动销毁) ===");
+    println!("  手机扫码地址: {}", ticket_meta.pairing_url);
     if let Ok(qr) = ticket_meta.render_terminal_qr() {
         print!("{qr}");
     }
-    println!("请用同一局域网下的手机相机扫码打开页面并提交...");
+    println!("请使用同一 Wi-Fi 下的手机相机扫描上方二维码，连接后屏幕将显示 4 位双向确认码...");
 
     match session.wait()? {
-        LanSessionResult::Cancelled => Err("已取消局域网辅助登录，临时端口已销毁".to_string()),
-        LanSessionResult::TimedOut => Err("局域网辅助登录已达 180 秒超时，临时端口已销毁".to_string()),
-        LanSessionResult::Submitted(submission) => {
-            println!("✓ 已收到手机端加密凭据，临时 HTTP 端口已立即关闭，正在向盛趣认证服务器验证...");
-            execute_companion_submission(cas, &submission, area_id)
+        LanV2SessionResult::Cancelled => Err("已取消局域网辅助登录，临时端口已销毁".to_string()),
+        LanV2SessionResult::TimedOut => {
+            Err("局域网辅助登录已达 180 秒超时，临时端口已销毁".to_string())
         }
-    }
-}
-
-fn execute_companion_submission(
-    cas: &SdoCasClient,
-    sub: &CompanionSubmission,
-    area_id: &str,
-) -> Result<(SensitiveTicket, SavedAuthSession), String> {
-    match sub.mode {
-        CompanionAuthMode::DaoyuOtp => {
-            let acc_opt = (!sub.account.trim().is_empty()).then_some(sub.account.as_str());
-            cas.login_with_daoyu_dynamic_code(acc_opt, &sub.secret, area_id)
-        }
-        CompanionAuthMode::Password => {
-            let otp_opt = (!sub.otp.trim().is_empty()).then_some(sub.otp.as_str());
-            cas.login_with_static_password(&sub.account, &sub.secret, otp_opt, area_id)
-        }
-        CompanionAuthMode::DaoyuPush => {
-            let challenge = cas.request_daoyu_push(&sub.account, area_id)?;
-            if challenge.serial_num.is_empty() {
-                println!("✓ 已向手机叨鱼 App 发送一键登录推送，请在手机上点击确认...");
-            } else {
-                println!(
-                    "✓ 已向手机叨鱼 App 发送推送 (序列号: {})，请在手机上点击确认...",
-                    challenge.serial_num
-                );
-            }
-            let deadline = Instant::now() + Duration::from_secs(90);
-            while Instant::now() < deadline {
-                thread::sleep(Duration::from_secs(2));
-                match cas.poll_daoyu_push(&challenge, area_id)? {
-                    LoginPollOutcome::WaitingScan | LoginPollOutcome::ScannedPendingConfirm => {}
-                    LoginPollOutcome::Expired(msg) => {
-                        return Err(format!("叨鱼推送已过期或拒绝: {msg}"));
-                    }
-                    LoginPollOutcome::Authenticated { ticket, session } => {
-                        return Ok((ticket, session));
-                    }
-                }
-            }
-            Err("等待叨鱼一键推送确认超时 (90 秒)".to_string())
-        }
+        LanV2SessionResult::Authenticated(pair) => Ok(pair),
     }
 }
 

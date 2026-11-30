@@ -225,6 +225,43 @@ pub enum LoginPollOutcome {
     },
 }
 
+/// Pre-check status for Daoyu 1-tap Push (`getPushMessageStatus.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushMessageStatus {
+    pub can_push: bool,
+    pub reason: Option<String>,
+}
+
+/// Stateful context held in memory when `staticLogin.json` requests secondary Daoyu OTP (`nextAction != 0`).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PendingSecondaryOtp {
+    guid: String,
+    account: String,
+    area_id: String,
+}
+
+impl fmt::Debug for PendingSecondaryOtp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSecondaryOtp")
+            .field("guid", &"[REDACTED]")
+            .field("account_masked", &mask_account(&self.account))
+            .field("area_id", &self.area_id)
+            .finish()
+    }
+}
+
+/// Outcome of submitting a primary static password (`staticLogin.json`).
+pub enum PrimaryCredentialOutcome {
+    Authenticated {
+        ticket: SensitiveTicket,
+        session: SavedAuthSession,
+    },
+    NeedSecondaryOtp {
+        pending: PendingSecondaryOtp,
+        prompt: String,
+    },
+}
+
 #[derive(Debug, Deserialize)]
 struct CasEnvelope {
     #[serde(default)]
@@ -511,6 +548,138 @@ impl SdoCasClient {
             ));
         }
         self.finalize_login_success(&env.data, castgc, &guid, area_id, Some(account))
+    }
+
+    /// Submits primary static password and preserves `guid` if CAS requests secondary Daoyu OTP (`nextAction != 0`).
+    pub fn submit_primary_password_step(
+        &self,
+        account: &str,
+        password: &str,
+        area_id: &str,
+    ) -> Result<PrimaryCredentialOutcome, String> {
+        let trimmed_acc = account.trim();
+        if trimmed_acc.is_empty() {
+            return Err("登录账号不能为空".to_string());
+        }
+        if password.is_empty() {
+            return Err("密码不能为空".to_string());
+        }
+
+        let guid = self.fetch_guid(area_id)?;
+        let url = format!(
+            "{SDO_CAS_BASE}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
+            urlencoding::encode(trimmed_acc),
+            urlencoding::encode(password),
+            urlencoding::encode(&guid),
+            urlencoding::encode(SDO_SERVICE_URL),
+            Self::common_query(area_id)
+        );
+        let (env, castgc) = self.get_cas_json_with_cookie_capture(&url, None)?;
+        if env.return_code != 0 {
+            return Err(extract_cas_error(&env));
+        }
+        let next_action = env
+            .data
+            .get("nextAction")
+            .and_then(json_opt_i64)
+            .unwrap_or(0);
+        if next_action != 0 {
+            return Ok(PrimaryCredentialOutcome::NeedSecondaryOtp {
+                pending: PendingSecondaryOtp {
+                    guid,
+                    account: trimmed_acc.to_string(),
+                    area_id: area_id.to_string(),
+                },
+                prompt: "该账号已开启登录保护，请输入叨鱼 6 位动态密码完成验证".to_string(),
+            });
+        }
+        let (ticket, session) =
+            self.finalize_login_success(&env.data, castgc, &guid, area_id, Some(trimmed_acc))?;
+        Ok(PrimaryCredentialOutcome::Authenticated { ticket, session })
+    }
+
+    /// Completes secondary 6-character Daoyu OTP verification on an existing `PendingSecondaryOtp` session.
+    pub fn complete_secondary_otp_step(
+        &self,
+        pending: &PendingSecondaryOtp,
+        otp_code: &str,
+    ) -> Result<(SensitiveTicket, SavedAuthSession), String> {
+        let mut upper_otp: String = otp_code
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_uppercase();
+        if upper_otp.is_empty() {
+            return Err("叨鱼动态密码不能为空".to_string());
+        }
+        let res = self.submit_secondary_dynamic_code(
+            &pending.guid,
+            &upper_otp,
+            &pending.area_id,
+            Some(&pending.account),
+        );
+        upper_otp.zeroize();
+        res
+    }
+
+    /// Queries `getPushMessageStatus.json` to check whether the account can receive Daoyu 1-tap Push.
+    pub fn get_push_message_status(
+        &self,
+        account: &str,
+        area_id: &str,
+    ) -> Result<PushMessageStatus, String> {
+        let trimmed = account.trim();
+        if trimmed.is_empty() {
+            return Err("登录账号不能为空".to_string());
+        }
+        let url = format!(
+            "{SDO_CAS_BASE}/authen/getPushMessageStatus.json?inputUserId={}&{}",
+            urlencoding::encode(trimmed),
+            Self::common_query(area_id)
+        );
+        let env = self.get_cas_json(&url, None)?;
+        if env.return_code != 0 {
+            return Ok(PushMessageStatus {
+                can_push: false,
+                reason: Some(extract_cas_error(&env)),
+            });
+        }
+
+        if env.data.get("blackListStatus").and_then(json_opt_i64) == Some(1) {
+            return Ok(PushMessageStatus {
+                can_push: false,
+                reason: Some("该账号当前无法使用一键登录推送".to_string()),
+            });
+        }
+        if env.data.get("appInstallStatus").and_then(json_opt_i64) == Some(0) {
+            return Ok(PushMessageStatus {
+                can_push: false,
+                reason: Some("该账号尚未安装或绑定叨鱼 App".to_string()),
+            });
+        }
+        if env.data.get("pushMessageSwitchStatus").and_then(json_opt_i64) == Some(0) {
+            return Ok(PushMessageStatus {
+                can_push: false,
+                reason: Some("叨鱼 App 一键登录通知开关未开启".to_string()),
+            });
+        }
+
+        Ok(PushMessageStatus {
+            can_push: true,
+            reason: None,
+        })
+    }
+
+    /// Best-effort cancellation of an in-flight Daoyu 1-tap Push challenge (`cancelPushMessage.json`).
+    pub fn cancel_daoyu_push(&self, challenge: &PushLoginChallenge, area_id: &str) {
+        let url = format!(
+            "{SDO_CAS_BASE}/authen/cancelPushMessage.json?pushMsgSessionKey={}&guid={}&{}",
+            urlencoding::encode(&challenge.push_session_key),
+            urlencoding::encode(&challenge.guid),
+            Self::common_query(area_id)
+        );
+        let cookie = format!("CAS_PUSHMSG_SESSIONKEY={}", challenge.push_session_key);
+        let _ = self.get_cas_json(&url, Some(&cookie));
     }
 
     /// Initiates a Daoyu 1-tap Push notification (`sendPushMessage.json`).
@@ -826,6 +995,11 @@ fn json_string_or_int(val: Option<&serde_json::Value>) -> String {
         Some(serde_json::Value::Number(n)) => n.to_string(),
         _ => String::new(),
     }
+}
+
+fn json_opt_i64(val: &serde_json::Value) -> Option<i64> {
+    val.as_i64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
 fn extract_cas_error(env: &CasEnvelope) -> String {

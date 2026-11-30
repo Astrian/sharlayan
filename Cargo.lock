@@ -730,9 +730,6 @@ dependencies = [
 name = "sharlayan-app"
 version = "0.1.0"
 dependencies = [
- "qrcode",
- "serde",
- "serde_json",
  "sharlayan-cn",
  "sharlayan-core",
  "sharlayan-lan-auth",
@@ -743,11 +740,15 @@ dependencies = [
 name = "sharlayan-cn"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "crc32fast",
+ "flate2",
  "png",
  "rand",
  "serde",
  "serde_json",
  "sharlayan-core",
+ "sharlayan-lan-auth",
  "ureq",
  "urlencoding",
  "zeroize",
@@ -757,6 +758,8 @@ dependencies = [
 name = "sharlayan-core"
 version = "0.1.0"
 dependencies = [
+ "adler2",
+ "libc",
  "serde",
  "serde_json",
  "zeroize",

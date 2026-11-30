@@ -8,9 +8,13 @@
 //! - `ver2.dat` shortest-path patch graph planning (`0.0.0.x -> 0.0.0.y`)
 
 pub mod auth;
+pub mod cdn_auth;
 pub mod com_bridge;
+pub mod lan_bridge;
 pub mod server;
 pub mod typelib;
+pub mod updater;
+pub mod zip_archive;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;

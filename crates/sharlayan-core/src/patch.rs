@@ -1,0 +1,919 @@
+//! Zero-reread streaming "1-Read-3-Compute" (一读三算) RFC 3284 VCDIFF (`xdelta3`) patch pipeline.
+//!
+//! Architecture:
+//! ```text
+//! Old .dat (POSIX_FADV_SEQUENTIAL, single pass 0..EOF)
+//!     ├──► [1] OldMd5Hasher (verifies OriginMD5)
+//!     └──► [2] Sliding Source Buffer ──► VCDIFF / xdelta3 Decoder (verifies XD3_ADLER32)
+//!                                              ├──► [3] NewMd5Hasher (verifies ResultMD5)
+//!                                              └──► BufWriter(.sharlayan.tmp) ──► fsync ──► atomic rename
+//! ```
+
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::md5::{advise_sequential_file, Md5Hasher};
+
+const VCDIFF_MAGIC: [u8; 4] = [0xD6, 0xC3, 0xC4, 0x00];
+
+const VCD_DECOMPRESS: u8 = 0x01;
+const VCD_CODETABLE: u8 = 0x02;
+const VCD_APPHEADER: u8 = 0x04;
+
+const WIN_VCD_SOURCE: u8 = 0x01;
+const WIN_VCD_TARGET: u8 = 0x02;
+const WIN_VCD_ADLER32: u8 = 0x04;
+
+/// Retain up to 16 MiB of recently streamed source bytes so adjacent overlapping `xdelta3`
+/// source windows never trigger backward seeks on MicroSD or NVMe media.
+const SLIDING_RETENTION_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchApplyStats {
+    pub origin_md5_upper: String,
+    pub result_md5_upper: String,
+    pub target_bytes_written: u64,
+    pub windows_decoded: usize,
+    /// Number of fallback random reads required (`0` when strictly sequential/sliding!).
+    pub fallback_seeks: usize,
+}
+
+/// Applies an `xdelta3` / RFC 3284 delta stream (`delta_reader`) onto `old_file_path`,
+/// verifying `expected_origin_md5` and `expected_result_md5` BEFORE atomically replacing `target_file_path`.
+pub fn apply_xdelta3_file_1read3compute<D: Read>(
+    old_file_path: &Path,
+    delta_reader: D,
+    target_file_path: &Path,
+    expected_origin_md5: Option<&str>,
+    expected_result_md5: Option<&str>,
+    stream_buffer_bytes: usize,
+) -> Result<PatchApplyStats, String> {
+    let buf_cap = stream_buffer_bytes.max(64 * 1024);
+    let old_file = File::open(old_file_path).map_err(|e| {
+        format!(
+            "failed to open origin file {}: {e}",
+            old_file_path.display()
+        )
+    })?;
+    advise_sequential_file(&old_file);
+
+    if let Some(parent) = target_file_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating target directory {}: {e}", parent.display()))?;
+    }
+
+    let tmp_path = temp_patch_path_for(target_file_path);
+    let tmp_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed creating staging file {}: {e}", tmp_path.display()))?;
+
+    let outcome = (|| -> Result<PatchApplyStats, String> {
+        let mut source = SequentialHashingSource::new(old_file, old_file_path, buf_cap);
+        let mut out_writer = HashingTargetWriter::new(BufWriter::with_capacity(buf_cap, tmp_file));
+
+        let windows_decoded = decode_vcdiff_stream(&mut source, delta_reader, &mut out_writer)?;
+        source.drain_remaining_for_hash()?;
+        let (origin_md5_upper, fallback_seeks) = source.finalize();
+
+        if let Some(exp_orig) = expected_origin_md5.map(str::trim).filter(|s| !s.is_empty()) {
+            if !origin_md5_upper.eq_ignore_ascii_case(exp_orig) {
+                return Err(format!(
+                    "Origin MD5 mismatch on {}: expected {}, got {}",
+                    old_file_path.display(),
+                    exp_orig.to_ascii_uppercase(),
+                    origin_md5_upper
+                ));
+            }
+        }
+
+        let (buf_writer, result_md5_upper, target_bytes_written) = out_writer.finalize()?;
+        if let Some(exp_res) = expected_result_md5.map(str::trim).filter(|s| !s.is_empty()) {
+            if !result_md5_upper.eq_ignore_ascii_case(exp_res) {
+                return Err(format!(
+                    "Result MD5 mismatch on {}: expected {}, got {}",
+                    target_file_path.display(),
+                    exp_res.to_ascii_uppercase(),
+                    result_md5_upper
+                ));
+            }
+        }
+
+        let inner_file = buf_writer
+            .into_inner()
+            .map_err(|e| format!("failed flushing staged target {}: {e}", tmp_path.display()))?;
+        inner_file
+            .sync_all()
+            .map_err(|e| format!("failed fsync on staged target {}: {e}", tmp_path.display()))?;
+        drop(inner_file);
+
+        fs::rename(&tmp_path, target_file_path).map_err(|e| {
+            format!(
+                "failed atomic rename {} -> {}: {e}",
+                tmp_path.display(),
+                target_file_path.display()
+            )
+        })?;
+
+        Ok(PatchApplyStats {
+            origin_md5_upper,
+            result_md5_upper,
+            target_bytes_written,
+            windows_decoded,
+            fallback_seeks,
+        })
+    })();
+
+    if outcome.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    outcome
+}
+
+/// Writes a full replacement file (`NewPathInfo`) while computing & verifying its MD5 in flight,
+/// followed by `fsync` + atomic `rename`.
+pub fn write_verified_new_file<R: Read>(
+    mut reader: R,
+    target_file_path: &Path,
+    expected_md5: Option<&str>,
+    stream_buffer_bytes: usize,
+) -> Result<(String, u64), String> {
+    let buf_cap = stream_buffer_bytes.max(64 * 1024);
+    if let Some(parent) = target_file_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating target directory {}: {e}", parent.display()))?;
+    }
+    let tmp_path = temp_patch_path_for(target_file_path);
+    let tmp_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed creating temp file {}: {e}", tmp_path.display()))?;
+
+    let res = (|| -> Result<(String, u64), String> {
+        let mut writer = HashingTargetWriter::new(BufWriter::with_capacity(buf_cap, tmp_file));
+        let mut chunk = vec![0u8; buf_cap.min(1024 * 1024)];
+        loop {
+            let n = reader
+                .read(&mut chunk)
+                .map_err(|e| format!("error reading archive entry: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&chunk[..n])
+                .map_err(|e| format!("error writing {}: {e}", tmp_path.display()))?;
+        }
+        let (buf_writer, actual_md5, written) = writer.finalize()?;
+        if let Some(exp) = expected_md5.map(str::trim).filter(|s| !s.is_empty()) {
+            if !actual_md5.eq_ignore_ascii_case(exp) {
+                return Err(format!(
+                    "New file MD5 mismatch on {}: expected {}, got {}",
+                    target_file_path.display(),
+                    exp.to_ascii_uppercase(),
+                    actual_md5
+                ));
+            }
+        }
+        let inner = buf_writer
+            .into_inner()
+            .map_err(|e| format!("flush error on {}: {e}", tmp_path.display()))?;
+        inner
+            .sync_all()
+            .map_err(|e| format!("fsync error on {}: {e}", tmp_path.display()))?;
+        drop(inner);
+        fs::rename(&tmp_path, target_file_path)
+            .map_err(|e| format!("rename error onto {}: {e}", target_file_path.display()))?;
+        Ok((actual_md5, written))
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+pub fn temp_patch_path_for(target: &Path) -> PathBuf {
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("patch");
+    target.with_file_name(format!(".{fname}.sharlayan.tmp"))
+}
+
+/// Pure in-memory / generic stream VCDIFF decoder exposed for unit tests and embedded deltas.
+pub fn decode_vcdiff_in_memory(origin: &[u8], mut delta: &[u8]) -> Result<Vec<u8>, String> {
+    struct SliceSource<'a>(&'a [u8]);
+    impl SourceWindowProvider for SliceSource<'_> {
+        fn read_source_segment(&mut self, pos: u64, len: usize, out: &mut Vec<u8>) -> Result<(), String> {
+            let start = usize::try_from(pos).map_err(|_| "source offset overflow")?;
+            let end = start.checked_add(len).ok_or("source end overflow")?;
+            if end > self.0.len() {
+                return Err("VCDIFF source window exceeds origin slice".to_string());
+            }
+            out.clear();
+            out.extend_from_slice(&self.0[start..end]);
+            Ok(())
+        }
+    }
+    let mut src = SliceSource(origin);
+    let mut target = Vec::new();
+    decode_vcdiff_stream(&mut src, &mut delta, &mut target)?;
+    Ok(target)
+}
+
+trait SourceWindowProvider {
+    fn read_source_segment(&mut self, pos: u64, len: usize, out: &mut Vec<u8>) -> Result<(), String>;
+}
+
+struct SequentialHashingSource<'a> {
+    seq_file: File,
+    origin_path: &'a Path,
+    hasher: Md5Hasher,
+    stream_cursor: u64,
+    eof_reached: bool,
+    window_start: u64,
+    window_ring: VecDeque<u8>,
+    io_buf: Vec<u8>,
+    fallback_file: Option<File>,
+    fallback_seeks: usize,
+}
+
+impl<'a> SequentialHashingSource<'a> {
+    fn new(seq_file: File, origin_path: &'a Path, stream_buf_bytes: usize) -> Self {
+        Self {
+            seq_file,
+            origin_path,
+            hasher: Md5Hasher::new(),
+            stream_cursor: 0,
+            eof_reached: false,
+            window_start: 0,
+            window_ring: VecDeque::new(),
+            io_buf: vec![0u8; stream_buf_bytes.min(4 * 1024 * 1024)],
+            fallback_file: None,
+            fallback_seeks: 0,
+        }
+    }
+
+    fn advance_until(&mut self, target_end: u64, min_keep_offset: u64) -> Result<(), String> {
+        while !self.eof_reached && self.stream_cursor < target_end {
+            let n = self
+                .seq_file
+                .read(&mut self.io_buf)
+                .map_err(|e| format!("error reading origin {}: {e}", self.origin_path.display()))?;
+            if n == 0 {
+                self.eof_reached = true;
+                break;
+            }
+            let chunk = &self.io_buf[..n];
+            self.hasher.update(chunk);
+
+            // Evict old bytes before `min_keep_offset` (keeping up to SLIDING_RETENTION_BYTES)
+            let retain_floor = min_keep_offset.saturating_sub(SLIDING_RETENTION_BYTES as u64);
+            if self.window_start < retain_floor {
+                let drop_n = ((retain_floor - self.window_start) as usize).min(self.window_ring.len());
+                self.window_ring.drain(..drop_n);
+                self.window_start += drop_n as u64;
+            }
+
+            // If window_ring was completely drained and cursor jumped ahead, align window_start
+            if self.window_ring.is_empty() {
+                self.window_start = self.stream_cursor;
+            }
+
+            let next_cursor = self.stream_cursor + n as u64;
+            if next_cursor <= retain_floor {
+                self.window_ring.clear();
+                self.window_start = next_cursor;
+            } else {
+                self.window_ring.extend(chunk.iter().copied());
+            }
+            self.stream_cursor = next_cursor;
+        }
+        Ok(())
+    }
+
+    fn drain_remaining_for_hash(&mut self) -> Result<(), String> {
+        self.window_ring.clear();
+        while !self.eof_reached {
+            let n = self
+                .seq_file
+                .read(&mut self.io_buf)
+                .map_err(|e| format!("error hashing tail of {}: {e}", self.origin_path.display()))?;
+            if n == 0 {
+                self.eof_reached = true;
+                break;
+            }
+            self.hasher.update(&self.io_buf[..n]);
+            self.stream_cursor += n as u64;
+        }
+        Ok(())
+    }
+
+    fn finalize(self) -> (String, usize) {
+        (self.hasher.finalize_upper_hex(), self.fallback_seeks)
+    }
+}
+
+impl SourceWindowProvider for SequentialHashingSource<'_> {
+    fn read_source_segment(&mut self, pos: u64, len: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        if len == 0 {
+            return Ok(());
+        }
+        let end = pos
+            .checked_add(len as u64)
+            .ok_or_else(|| "source window offset overflow".to_string())?;
+
+        if pos >= self.window_start {
+            self.advance_until(end, pos)?;
+            let ring_end = self.window_start + self.window_ring.len() as u64;
+            if pos >= self.window_start && end <= ring_end {
+                let rel_start = (pos - self.window_start) as usize;
+                out.reserve(len);
+                let (s1, s2) = self.window_ring.as_slices();
+                if rel_start + len <= s1.len() {
+                    out.extend_from_slice(&s1[rel_start..rel_start + len]);
+                } else if rel_start >= s1.len() {
+                    let s2_off = rel_start - s1.len();
+                    out.extend_from_slice(&s2[s2_off..s2_off + len]);
+                } else {
+                    let first_part = s1.len() - rel_start;
+                    out.extend_from_slice(&s1[rel_start..]);
+                    out.extend_from_slice(&s2[..len - first_part]);
+                }
+                return Ok(());
+            }
+            if self.eof_reached && end > self.stream_cursor {
+                return Err(format!(
+                    "VCDIFF source window ({pos}..{end}) exceeds origin file size ({})",
+                    self.stream_cursor
+                ));
+            }
+        }
+
+        // Rare non-monotonic backward jump beyond 16 MiB retention: use secondary read handle
+        // while keeping `self.seq_file` strictly sequential for `OldMd5Hasher`!
+        self.fallback_seeks += 1;
+        if self.fallback_file.is_none() {
+            self.fallback_file = Some(File::open(self.origin_path).map_err(|e| {
+                format!("failed opening fallback handle on {}: {e}", self.origin_path.display())
+            })?);
+        }
+        let fb = self.fallback_file.as_mut().unwrap();
+        fb.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("fallback seek failed on {}: {e}", self.origin_path.display()))?;
+        out.resize(len, 0);
+        fb.read_exact(out)
+            .map_err(|e| format!("fallback read failed on {}: {e}", self.origin_path.display()))
+    }
+}
+
+struct HashingTargetWriter<W: Write> {
+    inner: W,
+    hasher: Md5Hasher,
+    written: u64,
+}
+
+impl<W: Write> HashingTargetWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Md5Hasher::new(),
+            written: 0,
+        }
+    }
+
+    fn finalize(mut self) -> Result<(W, String, u64), String> {
+        self.inner
+            .flush()
+            .map_err(|e| format!("failed flushing target writer: {e}"))?;
+        Ok((self.inner, self.hasher.finalize_upper_hex(), self.written))
+    }
+}
+
+impl<W: Write> Write for HashingTargetWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Compute New MD5 BEFORE writing bytes to disk!
+        self.hasher.update(buf);
+        self.inner.write_all(buf)?;
+        self.written += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+// ============================================================================
+// RFC 3284 + xdelta3 (`VCD_ADLER32`) Streaming Window Decoder
+// ============================================================================
+
+#[derive(Clone, Copy)]
+enum VcdOp {
+    Noop,
+    Add { size: u8 },
+    Run,
+    Copy { size: u8, mode: u8 },
+}
+
+const DEFAULT_CODE_TABLE: [(VcdOp, VcdOp); 256] = build_default_code_table();
+
+const fn build_default_code_table() -> [(VcdOp, VcdOp); 256] {
+    let mut table = [(VcdOp::Noop, VcdOp::Noop); 256];
+    table[0] = (VcdOp::Run, VcdOp::Noop);
+
+    // Entries 1..=18: ADD sizes 0, 1..=17
+    table[1] = (VcdOp::Add { size: 0 }, VcdOp::Noop);
+    let mut idx = 2usize;
+    let mut s = 1u8;
+    while s <= 17 {
+        table[idx] = (VcdOp::Add { size: s }, VcdOp::Noop);
+        idx += 1;
+        s += 1;
+    }
+
+    // Entries 19..=162: COPY modes 0..=8, sizes 0, 4..=18
+    let mut mode = 0u8;
+    while mode <= 8 {
+        table[idx] = (VcdOp::Copy { size: 0, mode }, VcdOp::Noop);
+        idx += 1;
+        let mut cs = 4u8;
+        while cs <= 18 {
+            table[idx] = (VcdOp::Copy { size: cs, mode }, VcdOp::Noop);
+            idx += 1;
+            cs += 1;
+        }
+        mode += 1;
+    }
+
+    // Entries 163..=234: modes 0..=5, ADD(1..=4) + COPY(4..=6)
+    mode = 0;
+    while mode <= 5 {
+        let mut add_s = 1u8;
+        while add_s <= 4 {
+            let mut copy_s = 4u8;
+            while copy_s <= 6 {
+                table[idx] = (
+                    VcdOp::Add { size: add_s },
+                    VcdOp::Copy { size: copy_s, mode },
+                );
+                idx += 1;
+                copy_s += 1;
+            }
+            add_s += 1;
+        }
+        mode += 1;
+    }
+
+    // Entries 235..=246: modes 6..=8, ADD(1..=4) + COPY(4)
+    mode = 6;
+    while mode <= 8 {
+        let mut add_s = 1u8;
+        while add_s <= 4 {
+            table[idx] = (VcdOp::Add { size: add_s }, VcdOp::Copy { size: 4, mode });
+            idx += 1;
+            add_s += 1;
+        }
+        mode += 1;
+    }
+
+    // Entries 247..=255: modes 0..=8, COPY(4) + ADD(1)
+    mode = 0;
+    while mode <= 8 {
+        table[idx] = (VcdOp::Copy { size: 4, mode }, VcdOp::Add { size: 1 });
+        idx += 1;
+        mode += 1;
+    }
+
+    table
+}
+
+struct AddrCache {
+    near: [usize; 4],
+    next_slot: usize,
+    same: [usize; 768],
+}
+
+impl AddrCache {
+    fn new() -> Self {
+        Self {
+            near: [0; 4],
+            next_slot: 0,
+            same: [0; 768],
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.near = [0; 4];
+        self.next_slot = 0;
+        self.same.fill(0);
+    }
+
+    #[inline]
+    fn update(&mut self, addr: usize) {
+        self.near[self.next_slot] = addr;
+        self.next_slot = (self.next_slot + 1) & 3;
+        self.same[addr % 768] = addr;
+    }
+
+    fn decode(&mut self, addr_slice: &mut &[u8], here: usize, mode: u8) -> Result<usize, String> {
+        let addr = match mode {
+            0 => read_varint_usize_slice(addr_slice)?,
+            1 => {
+                let d = read_varint_usize_slice(addr_slice)?;
+                here.checked_sub(d)
+                    .ok_or_else(|| "VCD_HERE address underflow".to_string())?
+            }
+            2..=5 => {
+                let m = (mode - 2) as usize;
+                let d = read_varint_usize_slice(addr_slice)?;
+                self.near[m]
+                    .checked_add(d)
+                    .ok_or_else(|| "VCD_NEAR address overflow".to_string())?
+            }
+            6..=8 => {
+                let m = (mode - 6) as usize;
+                let b = read_u8_slice(addr_slice)? as usize;
+                self.same[m * 256 + b]
+            }
+            _ => return Err(format!("invalid VCDIFF address mode {mode}")),
+        };
+        self.update(addr);
+        Ok(addr)
+    }
+}
+
+fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
+    source: &mut S,
+    mut delta: R,
+    out: &mut W,
+) -> Result<usize, String> {
+    let mut magic = [0u8; 4];
+    delta
+        .read_exact(&mut magic)
+        .map_err(|e| format!("failed reading VCDIFF header: {e}"))?;
+    if magic != VCDIFF_MAGIC {
+        return Err(format!("invalid VCDIFF magic: {magic:02X?}"));
+    }
+
+    let hdr_indicator = read_u8_reader(&mut delta)?
+        .ok_or_else(|| "unexpected EOF in VCDIFF Hdr_Indicator".to_string())?;
+    if hdr_indicator & VCD_DECOMPRESS != 0 {
+        return Err("unsupported VCDIFF secondary compressor (VCD_DECOMPRESS)".to_string());
+    }
+    if hdr_indicator & VCD_CODETABLE != 0 {
+        return Err("unsupported VCDIFF custom code table (VCD_CODETABLE)".to_string());
+    }
+    if hdr_indicator & VCD_APPHEADER != 0 {
+        let app_len = read_varint_u64_reader(&mut delta)?;
+        skip_exact(&mut delta, app_len)?;
+    }
+
+    let mut cache = AddrCache::new();
+    let mut src_buf = Vec::new();
+    let mut delta_win_buf = Vec::new();
+    let mut target_win = Vec::new();
+    let mut recent_targets: Vec<u8> = Vec::new();
+    let mut target_stream_offset: u64 = 0;
+    let mut windows_count = 0usize;
+
+    while let Some(win_indicator) = read_u8_reader(&mut delta)? {
+        src_buf.clear();
+        if win_indicator & (WIN_VCD_SOURCE | WIN_VCD_TARGET) != 0 {
+            let seg_len_u64 = read_varint_u64_reader(&mut delta)?;
+            let seg_pos = read_varint_u64_reader(&mut delta)?;
+            let seg_len = usize::try_from(seg_len_u64)
+                .map_err(|_| "VCDIFF segment length exceeds usize".to_string())?;
+            if seg_len > 256 * 1024 * 1024 {
+                return Err(format!("VCDIFF segment length {seg_len} exceeds 256 MiB safety cap"));
+            }
+
+            if win_indicator & WIN_VCD_SOURCE != 0 {
+                source.read_source_segment(seg_pos, seg_len, &mut src_buf)?;
+            } else {
+                // VCD_TARGET: copy from previously decoded target output
+                let rel_base = target_stream_offset.saturating_sub(recent_targets.len() as u64);
+                let end_pos = seg_pos
+                    .checked_add(seg_len as u64)
+                    .ok_or("VCD_TARGET end overflow")?;
+                if seg_pos < rel_base || end_pos > target_stream_offset {
+                    return Err("VCD_TARGET segment outside retained target window".to_string());
+                }
+                let start = (seg_pos - rel_base) as usize;
+                src_buf.extend_from_slice(&recent_targets[start..start + seg_len]);
+            }
+        }
+
+        let delta_enc_len_u64 = read_varint_u64_reader(&mut delta)?;
+        let delta_enc_len = usize::try_from(delta_enc_len_u64)
+            .map_err(|_| "VCDIFF delta encoding length overflow".to_string())?;
+        if delta_enc_len > 256 * 1024 * 1024 {
+            return Err(format!(
+                "VCDIFF delta encoding length {delta_enc_len} exceeds 256 MiB safety cap"
+            ));
+        }
+
+        delta_win_buf.resize(delta_enc_len, 0);
+        delta
+            .read_exact(&mut delta_win_buf)
+            .map_err(|e| format!("unexpected EOF reading VCDIFF delta window: {e}"))?;
+
+        let mut cursor: &[u8] = &delta_win_buf;
+        let target_win_len = read_varint_usize_slice(&mut cursor)?;
+        if target_win_len > 256 * 1024 * 1024 {
+            return Err(format!(
+                "VCDIFF target window length {target_win_len} exceeds 256 MiB safety cap"
+            ));
+        }
+
+        let delta_indicator = read_u8_slice(&mut cursor)?;
+        if delta_indicator != 0 {
+            return Err(format!(
+                "unsupported VCDIFF Delta_Indicator 0x{delta_indicator:02X}"
+            ));
+        }
+
+        let data_len = read_varint_usize_slice(&mut cursor)?;
+        let inst_len = read_varint_usize_slice(&mut cursor)?;
+        let addr_len = read_varint_usize_slice(&mut cursor)?;
+
+        let expected_adler = if win_indicator & WIN_VCD_ADLER32 != 0 {
+            if cursor.len() < 4 {
+                return Err("truncated VCD_ADLER32 checksum in delta window".to_string());
+            }
+            let chk = u32::from_be_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]);
+            cursor = &cursor[4..];
+            Some(chk)
+        } else {
+            None
+        };
+
+        let sections_total = data_len
+            .checked_add(inst_len)
+            .and_then(|v| v.checked_add(addr_len))
+            .ok_or_else(|| "VCDIFF section lengths overflow".to_string())?;
+        if cursor.len() != sections_total {
+            return Err(format!(
+                "VCDIFF section length mismatch: remaining={} vs data+inst+addr={sections_total}",
+                cursor.len()
+            ));
+        }
+
+        let mut data_sec = &cursor[..data_len];
+        let mut inst_sec = &cursor[data_len..data_len + inst_len];
+        let mut addr_sec = &cursor[data_len + inst_len..];
+
+        cache.reset();
+        target_win.clear();
+        target_win.reserve(target_win_len);
+
+        while !inst_sec.is_empty() {
+            let opcode = read_u8_slice(&mut inst_sec)?;
+            let (op1, op2) = DEFAULT_CODE_TABLE[opcode as usize];
+            execute_vcd_op(
+                op1,
+                &src_buf,
+                &mut target_win,
+                &mut data_sec,
+                &mut inst_sec,
+                &mut addr_sec,
+                &mut cache,
+            )?;
+            execute_vcd_op(
+                op2,
+                &src_buf,
+                &mut target_win,
+                &mut data_sec,
+                &mut inst_sec,
+                &mut addr_sec,
+                &mut cache,
+            )?;
+        }
+
+        if target_win.len() != target_win_len {
+            return Err(format!(
+                "VCDIFF decoded window size {} != declared {target_win_len}",
+                target_win.len()
+            ));
+        }
+
+        if let Some(exp_chk) = expected_adler {
+            let actual_chk = adler2::adler32_slice(&target_win);
+            if actual_chk != exp_chk {
+                return Err(format!(
+                    "xdelta3 window Adler32 mismatch: expected 0x{exp_chk:08x}, got 0x{actual_chk:08x}"
+                ));
+            }
+        }
+
+        out.write_all(&target_win)
+            .map_err(|e| format!("failed writing decoded VCDIFF target window: {e}"))?;
+
+        target_stream_offset += target_win.len() as u64;
+        recent_targets.extend_from_slice(&target_win);
+        if recent_targets.len() > SLIDING_RETENTION_BYTES {
+            let drop_n = recent_targets.len() - SLIDING_RETENTION_BYTES;
+            recent_targets.drain(..drop_n);
+        }
+        windows_count += 1;
+    }
+
+    Ok(windows_count)
+}
+
+#[inline]
+fn execute_vcd_op(
+    op: VcdOp,
+    src_buf: &[u8],
+    target_win: &mut Vec<u8>,
+    data_sec: &mut &[u8],
+    inst_sec: &mut &[u8],
+    addr_sec: &mut &[u8],
+    cache: &mut AddrCache,
+) -> Result<(), String> {
+    match op {
+        VcdOp::Noop => Ok(()),
+        VcdOp::Add { size } => {
+            let len = if size == 0 {
+                read_varint_usize_slice(inst_sec)?
+            } else {
+                size as usize
+            };
+            if data_sec.len() < len {
+                return Err("VCDIFF ADD overran data section".to_string());
+            }
+            target_win.extend_from_slice(&data_sec[..len]);
+            *data_sec = &data_sec[len..];
+            Ok(())
+        }
+        VcdOp::Run => {
+            let len = read_varint_usize_slice(inst_sec)?;
+            let byte = read_u8_slice(data_sec)?;
+            target_win.resize(target_win.len() + len, byte);
+            Ok(())
+        }
+        VcdOp::Copy { size, mode } => {
+            let len = if size == 0 {
+                read_varint_usize_slice(inst_sec)?
+            } else {
+                size as usize
+            };
+            let here = src_buf.len() + target_win.len();
+            let mut addr = cache.decode(addr_sec, here, mode)?;
+            let src_len = src_buf.len();
+
+            if addr
+                .checked_add(len)
+                .map(|end| end <= src_len)
+                .unwrap_or(false)
+            {
+                // Fast slice copy directly from source segment
+                target_win.extend_from_slice(&src_buf[addr..addr + len]);
+            } else {
+                target_win.reserve(len);
+                for _ in 0..len {
+                    let b = if addr < src_len {
+                        src_buf[addr]
+                    } else {
+                        let t_idx = addr - src_len;
+                        *target_win
+                            .get(t_idx)
+                            .ok_or_else(|| "VCDIFF COPY address out of bounds".to_string())?
+                    };
+                    target_win.push(b);
+                    addr += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn read_u8_reader<R: Read>(r: &mut R) -> Result<Option<u8>, String> {
+    let mut b = [0u8; 1];
+    match r.read(&mut b) {
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(b[0])),
+        Err(e) => Err(format!("I/O error reading VCDIFF byte: {e}")),
+    }
+}
+
+fn read_varint_u64_reader<R: Read>(r: &mut R) -> Result<u64, String> {
+    let mut acc = 0u64;
+    for _ in 0..10 {
+        let b = read_u8_reader(r)?
+            .ok_or_else(|| "unexpected EOF in VCDIFF varint".to_string())?;
+        acc = acc
+            .checked_shl(7)
+            .and_then(|v| v.checked_add((b & 0x7F) as u64))
+            .ok_or_else(|| "VCDIFF varint overflow".to_string())?;
+        if b & 0x80 == 0 {
+            return Ok(acc);
+        }
+    }
+    Err("VCDIFF varint too long".to_string())
+}
+
+fn skip_exact<R: Read>(r: &mut R, mut n: u64) -> Result<(), String> {
+    let mut scratch = [0u8; 4096];
+    while n > 0 {
+        let to_read = (n as usize).min(scratch.len());
+        let got = r
+            .read(&mut scratch[..to_read])
+            .map_err(|e| format!("failed skipping VCDIFF app header: {e}"))?;
+        if got == 0 {
+            return Err("unexpected EOF skipping VCDIFF app header".to_string());
+        }
+        n -= got as u64;
+    }
+    Ok(())
+}
+
+#[inline]
+fn read_u8_slice(s: &mut &[u8]) -> Result<u8, String> {
+    let (&first, rest) = s
+        .split_first()
+        .ok_or_else(|| "unexpected EOF in VCDIFF window slice".to_string())?;
+    *s = rest;
+    Ok(first)
+}
+
+#[inline]
+fn read_varint_usize_slice(s: &mut &[u8]) -> Result<usize, String> {
+    let mut acc = 0usize;
+    for _ in 0..10 {
+        let b = read_u8_slice(s)?;
+        acc = acc
+            .checked_shl(7)
+            .and_then(|v| v.checked_add((b & 0x7F) as usize))
+            .ok_or_else(|| "VCDIFF slice varint overflow".to_string())?;
+        if b & 0x80 == 0 {
+            return Ok(acc);
+        }
+    }
+    Err("VCDIFF slice varint too long".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_real_ffxivgame_ver_xdelta3_and_verifies_1read3compute_md5() {
+        // Real 27-byte `Pkg\game\ffxivgame.ver.delta` from CN 0.0.0.30 -> 0.0.0.31 patch!
+        let real_delta: [u8; 27] = [
+            0xd6, 0xc3, 0xc4, 0x00, 0x00, 0x05, 0x14, 0x00, 0x12, 0x14, 0x00, 0x04, 0x03, 0x02,
+            0x28, 0x0c, 0x03, 0xc8, 0x31, 0x2e, 0x30, 0x33, 0x16, 0x05, 0x1a, 0x00, 0x0a,
+        ];
+        let origin = b"2026.10.06.0000.0000";
+        let expected_target = b"2026.11.03.0000.0000";
+
+        let decoded = decode_vcdiff_in_memory(origin, &real_delta).unwrap();
+        assert_eq!(decoded, expected_target);
+
+        let dir = PathBuf::from("/tmp/sharlayan-1read3compute-unit");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ver_file = dir.join("ffxivgame.ver");
+        fs::write(&ver_file, origin).unwrap();
+
+        let orig_md5 = Md5Hasher::digest_upper_hex(origin);
+        let res_md5 = Md5Hasher::digest_upper_hex(expected_target);
+
+        let stats = apply_xdelta3_file_1read3compute(
+            &ver_file,
+            &real_delta[..],
+            &ver_file,
+            Some(&orig_md5),
+            Some(&res_md5),
+            64 * 1024,
+        )
+        .unwrap();
+
+        assert_eq!(stats.fallback_seeks, 0);
+        assert_eq!(stats.windows_decoded, 1);
+        assert_eq!(fs::read(&ver_file).unwrap(), expected_target);
+
+        // Corrupted origin MD5 must abort without modifying target!
+        let bad = apply_xdelta3_file_1read3compute(
+            &ver_file,
+            &real_delta[..],
+            &ver_file,
+            Some("00000000000000000000000000000000"),
+            Some(&res_md5),
+            64 * 1024,
+        );
+        assert!(bad.is_err());
+        assert_eq!(fs::read(&ver_file).unwrap(), expected_target);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

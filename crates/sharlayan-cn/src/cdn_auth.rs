@@ -1,0 +1,411 @@
+//! Shengqu `NewVersionCenter` (`v3ctrl.xml`) CDN anti-leech URL signer.
+//!
+//! Clean-room implementation of `NewVersionCenter.dll` (`CDNAuth.cpp`):
+//! 1. Fetches `v3ctrl.xml` for `gameid="100001900"`.
+//! 2. Verifies/unwraps hex-encoded RSA-1024 PKCS#1 v1.5 Type-1 blocks (`m = c^65537 mod n`)
+//!    using the official public key SPKI embedded in `NewVersionCenter.dll`.
+//! 3. Signs CDN paths using Type-2 (`/<md5>/<hex_ts><path>`) or Type-1 (`/<ym_ts>/<md5><path>`)
+//!    with the companion `Referer` header.
+//!
+//! Security Redline: `CdnAuthSigner` zeroizes derived keys in memory on drop and redacts `Debug`.
+
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use sharlayan_core::md5::Md5Hasher;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+pub const CN_V3CTRL_XML_URL: &str =
+    "https://downloader.dorado.sdo.com/v3launcher/100001900/v3ctrl.xml";
+
+/// Public key SPKI embedded in official `NewVersionCenter.dll` (`0x10313048..0x10313124`).
+const V3CTRL_PUBLIC_SPKI_B64: &str = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCbHyTRH+DWw75sjRijIHobLf2rMNE3ob36WrpZePKU8V9ePQlLXvCVCQq4uFSF2KDtJwm9IBoSHzka36c38yMfYk/+FO/uIjcWOhgyzGbDajHQqtsKSTGqCWuoDdJiBDdb/fAVyvUToTaRFwpc8hYLn62iO8zhpevAa4tWgHDPFwIDAQAB";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignedCdnRequest {
+    pub url: String,
+    pub referer: Option<String>,
+}
+
+impl fmt::Debug for SignedCdnRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedCdnRequest")
+            .field("url", &"[SIGNED_CDN_URL]")
+            .field("has_referer", &self.referer.is_some())
+            .finish()
+    }
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct CdnAuthSigner {
+    auth_type: u8,
+    cdn_key: String,
+    referer: String,
+}
+
+impl fmt::Debug for CdnAuthSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CdnAuthSigner")
+            .field("auth_type", &self.auth_type)
+            .field("cdn_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl CdnAuthSigner {
+    /// Fetches `v3ctrl.xml` and initializes a `CdnAuthSigner` for `game_id` (`"100001900"`).
+    pub fn fetch_for_game(agent: &ureq::Agent, game_id: &str) -> Result<Self, String> {
+        let resp = agent
+            .get(CN_V3CTRL_XML_URL)
+            .timeout(Duration::from_secs(15))
+            .call()
+            .map_err(|e| format!("failed fetching v3ctrl.xml: {e}"))?;
+        let mut raw_bytes = Vec::with_capacity(16384);
+        use std::io::Read as _;
+        resp.into_reader()
+            .take(512 * 1024)
+            .read_to_end(&mut raw_bytes)
+            .map_err(|e| format!("failed reading v3ctrl.xml body: {e}"))?;
+        let text = String::from_utf8_lossy(&raw_bytes);
+        Self::from_v3ctrl_xml(&text, game_id)
+    }
+
+    /// Parses `v3ctrl.xml` (tolerating GBK XML prolog) and extracts signing parameters for `game_id`.
+    pub fn from_v3ctrl_xml(xml: &str, game_id: &str) -> Result<Self, String> {
+        let modulus = extract_rsa1024_modulus_from_spki(V3CTRL_PUBLIC_SPKI_B64)?;
+        let game_block = extract_game_block(xml, game_id)
+            .ok_or_else(|| format!("missing <game gameid=\"{game_id}\"> in v3ctrl.xml"))?;
+
+        let auth_type = extract_tag_attr(game_block, "iplist", "type")
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(2);
+
+        let client_hex = extract_nested_tag_text(game_block, "client", "md5key")
+            .ok_or_else(|| "missing <client><md5key> in v3ctrl.xml".to_string())?;
+        let server_hex = extract_nested_tag_text(game_block, "server-let", "md5key")
+            .ok_or_else(|| "missing <server-let><md5key> in v3ctrl.xml".to_string())?;
+        let referer_hex = extract_nested_tag_text(game_block, "referer", "value2")
+            .unwrap_or("");
+
+        let mut client_plain = rsa1024_pkcs1_type1_open(&modulus, client_hex)?;
+        let mut server_plain = rsa1024_pkcs1_type1_open(&modulus, server_hex)?;
+        let referer = if referer_hex.trim().is_empty() {
+            String::new()
+        } else {
+            rsa1024_pkcs1_type1_open(&modulus, referer_hex)?
+        };
+
+        if client_plain.len() < 16 || server_plain.len() < 16 {
+            client_plain.zeroize();
+            server_plain.zeroize();
+            return Err("decrypted v3ctrl md5key shorter than 16 bytes".to_string());
+        }
+
+        let mut cdn_key = String::with_capacity(32);
+        cdn_key.push_str(&client_plain[..16]);
+        cdn_key.push_str(&server_plain[server_plain.len() - 16..]);
+        client_plain.zeroize();
+        server_plain.zeroize();
+
+        Ok(Self {
+            auth_type,
+            cdn_key,
+            referer,
+        })
+    }
+
+    pub fn sign_url_now(&self, raw_url: &str) -> Result<SignedCdnRequest, String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.sign_url_at(raw_url, now)
+    }
+
+    pub fn sign_url_at(&self, raw_url: &str, unix_secs: u64) -> Result<SignedCdnRequest, String> {
+        let (origin, url_path) = split_origin_and_path(raw_url)?;
+        let referer_opt = (!self.referer.is_empty()).then(|| self.referer.clone());
+
+        let signed_url = match self.auth_type {
+            2 => {
+                let hex_ts = format!("{unix_secs:x}");
+                let mut preimage =
+                    String::with_capacity(self.cdn_key.len() + url_path.len() + hex_ts.len());
+                preimage.push_str(&self.cdn_key);
+                preimage.push_str(url_path);
+                preimage.push_str(&hex_ts);
+                let sig = Md5Hasher::digest_lower_hex(preimage.as_bytes());
+                preimage.zeroize();
+                format!("{origin}/{sig}/{hex_ts}{url_path}")
+            }
+            1 => {
+                let ym_ts = format_utc8_ymdhm(unix_secs);
+                let mut preimage =
+                    String::with_capacity(self.cdn_key.len() + ym_ts.len() + url_path.len());
+                preimage.push_str(&self.cdn_key);
+                preimage.push_str(&ym_ts);
+                preimage.push_str(url_path);
+                let sig = Md5Hasher::digest_lower_hex(preimage.as_bytes());
+                preimage.zeroize();
+                format!("{origin}/{ym_ts}/{sig}{url_path}")
+            }
+            _ => raw_url.to_string(),
+        };
+
+        Ok(SignedCdnRequest {
+            url: signed_url,
+            referer: referer_opt,
+        })
+    }
+}
+
+fn split_origin_and_path(raw_url: &str) -> Result<(&str, &str), String> {
+    let trimmed = raw_url.trim();
+    let scheme_end = trimmed
+        .find("://")
+        .ok_or_else(|| format!("URL missing scheme: {trimmed}"))?
+        + 3;
+    let rel_slash = trimmed[scheme_end..]
+        .find('/')
+        .ok_or_else(|| format!("URL missing path component: {trimmed}"))?;
+    let split_idx = scheme_end + rel_slash;
+    Ok((&trimmed[..split_idx], &trimmed[split_idx..]))
+}
+
+fn extract_game_block<'a>(xml: &'a str, game_id: &str) -> Option<&'a str> {
+    let mut rest = xml;
+    let needle = format!("gameid=\"{game_id}\"");
+    while let Some(pos) = rest.find("<game") {
+        let after_game = &rest[pos..];
+        let tag_close = after_game.find('>')?;
+        let open_tag = &after_game[..=tag_close];
+        let body_after = &after_game[tag_close + 1..];
+        let end_game = body_after.find("</game>")?;
+        if open_tag.contains(&needle) {
+            return Some(&body_after[..end_game]);
+        }
+        rest = &body_after[end_game + 7..];
+    }
+    None
+}
+
+fn extract_nested_tag_text<'a>(block: &'a str, outer: &str, inner: &str) -> Option<&'a str> {
+    let o_open = format!("<{outer}");
+    let o_close = format!("</{outer}>");
+    let s1 = block.find(&o_open)?;
+    let s1_body = &block[s1 + o_open.len()..];
+    let gt1 = s1_body.find('>')?;
+    let inner_region = &s1_body[gt1 + 1..];
+    let e1 = inner_region.find(&o_close)?;
+    let scoped = &inner_region[..e1];
+
+    let i_open = format!("<{inner}>");
+    let i_close = format!("</{inner}>");
+    let is = scoped.find(&i_open)? + i_open.len();
+    let ie = scoped[is..].find(&i_close)? + is;
+    Some(scoped[is..ie].trim())
+}
+
+fn extract_tag_attr<'a>(block: &'a str, tag: &str, attr: &str) -> Option<&'a str> {
+    let t_open = format!("<{tag}");
+    let s = block.find(&t_open)?;
+    let after = &block[s + t_open.len()..];
+    let gt = after.find('>')?;
+    let attrs = &after[..gt];
+    let pat = format!("{attr}=\"");
+    let a_start = attrs.find(&pat)? + pat.len();
+    let a_end = attrs[a_start..].find('"')? + a_start;
+    Some(&attrs[a_start..a_end])
+}
+
+// ============================================================================
+// Pure-Rust 1024-bit RSA Public Key Operation (`m = c^65537 mod n`)
+// ============================================================================
+
+fn extract_rsa1024_modulus_from_spki(spki_b64: &str) -> Result<[u8; 128], String> {
+    let der = B64
+        .decode(spki_b64.trim())
+        .map_err(|_| "invalid SPKI base64".to_string())?;
+    // ASN.1 INTEGER tag for 1024-bit unsigned modulus with leading 0x00 sign byte: `02 81 81 00`
+    let marker = [0x02u8, 0x81, 0x81, 0x00];
+    let pos = der
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .ok_or_else(|| "RSA-1024 modulus ASN.1 marker not found in SPKI".to_string())?
+        + marker.len();
+    if pos + 128 > der.len() {
+        return Err("truncated RSA-1024 SPKI modulus".to_string());
+    }
+    let mut n = [0u8; 128];
+    n.copy_from_slice(&der[pos..pos + 128]);
+    Ok(n)
+}
+
+fn rsa1024_pkcs1_type1_open(modulus: &[u8; 128], hex_cipher: &str) -> Result<String, String> {
+    let clean: String = hex_cipher.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.len() != 256 {
+        return Err(format!(
+            "expected 256 hex chars for RSA-1024 block, got {}",
+            clean.len()
+        ));
+    }
+    let mut c = [0u8; 128];
+    for i in 0..128 {
+        c[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "invalid hex in v3ctrl RSA ciphertext".to_string())?;
+    }
+
+    // e = 65537 = 2^16 + 1 => 16 modular squarings + 1 modular multiplication
+    let mut acc = c;
+    for _ in 0..16 {
+        acc = mod_mul_1024(&acc, &acc, modulus);
+    }
+    let mut m = mod_mul_1024(&acc, &c, modulus);
+
+    let res = (|| -> Result<String, String> {
+        if m[0] != 0x00 || m[1] != 0x01 {
+            return Err("invalid PKCS#1 v1.5 Type-1 block header".to_string());
+        }
+        let mut idx = 2usize;
+        while idx < 128 && m[idx] == 0xFF {
+            idx += 1;
+        }
+        if !(10..128).contains(&idx) || m[idx] != 0x00 {
+            return Err("invalid PKCS#1 v1.5 Type-1 padding separator".to_string());
+        }
+        std::str::from_utf8(&m[idx + 1..])
+            .map(str::to_owned)
+            .map_err(|_| "decrypted v3ctrl block is not valid UTF-8".to_string())
+    })();
+    m.zeroize();
+    res
+}
+
+/// Computes `(a * b) mod n` on 1024-bit big-endian unsigned integers (`a, b < n`, `n` < 2^1024).
+fn mod_mul_1024(a: &[u8; 128], b: &[u8; 128], n: &[u8; 128]) -> [u8; 128] {
+    let mut rem = [0u8; 129];
+    let mut b_ext = [0u8; 129];
+    b_ext[1..129].copy_from_slice(b);
+    let mut n_ext = [0u8; 129];
+    n_ext[1..129].copy_from_slice(n);
+
+    for &byte in a.iter() {
+        for shift in (0..8).rev() {
+            // rem = rem << 1
+            let mut carry = 0u8;
+            for r in rem.iter_mut().rev() {
+                let next = (*r << 1) | carry;
+                carry = *r >> 7;
+                *r = next;
+            }
+            if ge_129(&rem, &n_ext) {
+                sub_assign_129(&mut rem, &n_ext);
+            }
+            if (byte >> shift) & 1 != 0 {
+                add_assign_129(&mut rem, &b_ext);
+                if ge_129(&rem, &n_ext) {
+                    sub_assign_129(&mut rem, &n_ext);
+                }
+            }
+        }
+    }
+
+    let mut out = [0u8; 128];
+    out.copy_from_slice(&rem[1..129]);
+    out
+}
+
+#[inline]
+fn ge_129(lhs: &[u8; 129], rhs: &[u8; 129]) -> bool {
+    for i in 0..129 {
+        if lhs[i] != rhs[i] {
+            return lhs[i] > rhs[i];
+        }
+    }
+    true
+}
+
+#[inline]
+fn add_assign_129(lhs: &mut [u8; 129], rhs: &[u8; 129]) {
+    let mut carry = 0u16;
+    for i in (0..129).rev() {
+        let sum = lhs[i] as u16 + rhs[i] as u16 + carry;
+        lhs[i] = sum as u8;
+        carry = sum >> 8;
+    }
+}
+
+#[inline]
+fn sub_assign_129(lhs: &mut [u8; 129], rhs: &[u8; 129]) {
+    let mut borrow = 0i16;
+    for i in (0..129).rev() {
+        let diff = lhs[i] as i16 - rhs[i] as i16 - borrow;
+        if diff < 0 {
+            lhs[i] = (diff + 256) as u8;
+            borrow = 1;
+        } else {
+            lhs[i] = diff as u8;
+            borrow = 0;
+        }
+    }
+}
+
+/// Formats `unix_secs` in UTC+8 (`Asia/Shanghai`) as `YYYYMMDDHHMM` using Howard Hinnant's civil calendar algorithm.
+fn format_utc8_ymdhm(unix_secs: u64) -> String {
+    let local = unix_secs + 8 * 3600;
+    let days = (local / 86_400) as i64;
+    let rem = local % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}{m:02}{d:02}{hour:02}{minute:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_type2_and_type1_signed_urls_with_redacted_debug() {
+        let signer_t2 = CdnAuthSigner {
+            auth_type: 2,
+            cdn_key: "0123456789abcdefFEDCBA9876543210".into(),
+            referer: "http://example.sdo.com".into(),
+        };
+        let dbg = format!("{signer_t2:?}");
+        assert!(!dbg.contains("0123456789abcdef"));
+
+        let req = signer_t2
+            .sign_url_at(
+                "https://ff14.jijiagames.com/v3client/build/100001900/8847/diff/test.dat",
+                0x674b_0000,
+            )
+            .unwrap();
+        let expected_sig = Md5Hasher::digest_lower_hex(
+            b"0123456789abcdefFEDCBA9876543210/v3client/build/100001900/8847/diff/test.dat674b0000",
+        );
+        assert_eq!(
+            req.url,
+            format!(
+                "https://ff14.jijiagames.com/{expected_sig}/674b0000/v3client/build/100001900/8847/diff/test.dat"
+            )
+        );
+        assert_eq!(req.referer.as_deref(), Some("http://example.sdo.com"));
+
+        // Verify UTC+8 formatting: 2026-11-30 08:00:00 UTC -> 2026-11-30 16:00 UTC+8
+        assert_eq!(format_utc8_ymdhm(1_796_025_600), "202611301600");
+    }
+}

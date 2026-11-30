@@ -8,6 +8,10 @@ description = "FFXIV Mainland China (Shengqu V3) protocol, patch planner, and CO
 
 [dependencies]
 sharlayan-core = { path = "../sharlayan-core" }
+sharlayan-lan-auth = { path = "../sharlayan-lan-auth" }
+base64.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
 png.workspace = true
 rand.workspace = true
 serde.workspace = true
