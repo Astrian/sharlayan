@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Wine / Proton compatibility build outputs
+/compat/build/
+*.exe
+*.dll
+*.tlb
+*.pdb
+
+# Local runtime state, logs, caches, and sensitive tokens (NEVER commit)
+*.log
+*.cookie
+*SessionID*
+*token*
+*ticket*
+.env
+.env.*
+/tmp/
+/.sharlayan-local/
+
+# Editor & OS files
+.DS_Store
+.idea/
+.vscode/
+*~
