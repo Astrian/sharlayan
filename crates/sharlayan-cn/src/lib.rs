@@ -1,15 +1,22 @@
 //! Mainland China (Shengqu V3 / SDO) implementation for Sharlayan.
 //!
 //! Covers:
+//! - `server.json` real-time Data Center discovery (`豆豆柴` / `莫古力` / `猫小胖` / `陆行鸟`)
+//! - Native SDO CAS (`cas.sdo.com`) Daoyu QR, dynamic code, static password, push, and session reuse
+//! - Read-only `SdoLoginComServer.tlb` parameter direction fix & `SdoComBridge` launch handoff
 //! - `LocalVersion3.xml` and `ffxivgame.ver` local version parsing
 //! - `ver2.dat` shortest-path patch graph planning (`0.0.0.x -> 0.0.0.y`)
-//! - Data Center routing constants (`100001900` / branch `8847`)
+
+pub mod auth;
+pub mod com_bridge;
+pub mod server;
+pub mod typelib;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 
-use sharlayan_core::region::{RegionKind, RegionProvider, VersionSummary};
+use sharlayan_core::region::{DataCenterRoute, RegionKind, RegionProvider, VersionSummary};
 
 pub const CN_LAUNCHER_ID: &str = "20";
 pub const CN_PRE_APP_ID: &str = "791000814";
@@ -20,6 +27,8 @@ pub const CN_GAME_ZONE_CODE: &str = "zone100001900_8847_v3";
 
 pub const CN_SERVER_JSON_URL: &str =
     "https://v3launcher.jijiagames.com/v3launcher/server/100001900/8847/server.json";
+pub const CN_SERVER_JSON_BACKUP_URL: &str =
+    "https://v3launchertraffic1.jijiagames.com/v3launcher/server/100001900/8847/server.json";
 pub const CN_VER2_DAT_URL: &str =
     "https://v3launcher.jijiagames.com/v3launcher/build/ver2data/100001900/8847/-1/ver2.dat";
 pub const CN_ALL_FILES_LIST_URL: &str =
@@ -67,6 +76,10 @@ impl RegionProvider for CnSdoProvider {
             display_version,
             engine_version,
         })
+    }
+
+    fn fetch_data_centers(&self) -> Result<Vec<DataCenterRoute>, String> {
+        server::fetch_cn_data_centers()
     }
 }
 

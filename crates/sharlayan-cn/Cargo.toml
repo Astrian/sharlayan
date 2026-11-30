@@ -8,3 +8,11 @@ description = "FFXIV Mainland China (Shengqu V3) protocol, patch planner, and CO
 
 [dependencies]
 sharlayan-core = { path = "../sharlayan-core" }
+png.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+urlencoding.workspace = true
+zeroize.workspace = true
+

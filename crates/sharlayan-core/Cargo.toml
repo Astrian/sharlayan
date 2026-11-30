@@ -5,3 +5,9 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Core traits, storage-aware I/O policy, and Proton lifecycle management for Sharlayan"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+

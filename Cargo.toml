@@ -12,3 +12,19 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Astrian Zheng <happy.wheel6743@astrian.moe>"]
+
+[workspace.dependencies]
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+png = "0.17"
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+ureq = { version = "2.10", default-features = false, features = ["tls", "json", "cookies"] }
+urlencoding = "2.1"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.8", features = ["derive"] }
+

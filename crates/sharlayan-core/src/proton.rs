@@ -1,4 +1,7 @@
+use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Discovered Steam Linux Runtime and Proton executable pair on the Linux host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +25,25 @@ const CANDIDATE_RUNTIMES: &[&str] = &[
     "SteamLinuxRuntime_sniper/run",
 ];
 
+/// Probes default Steam roots on Linux / Bazzite (`$STEAM_COMPAT_CLIENT_INSTALL_PATH`, `~/.local/share/Steam`, Flatpak).
+pub fn discover_default_proton() -> Option<ProtonInstallation> {
+    let mut roots = Vec::new();
+    if let Some(env_root) = env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
+        roots.push(PathBuf::from(env_root));
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        roots.push(home.join(".local/share/Steam"));
+        roots.push(home.join(".steam/root"));
+        roots.push(home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"));
+    }
+    for root in roots {
+        if let Some(found) = discover_proton(&root) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Probes a Steam installation root (e.g., `~/.local/share/Steam`) for usable Runtime + Proton.
 pub fn discover_proton(steam_root: &Path) -> Option<ProtonInstallation> {
     let common = steam_root.join("steamapps").join("common");
@@ -42,4 +64,160 @@ pub fn discover_proton(steam_root: &Path) -> Option<ProtonInstallation> {
         }
     }
     None
+}
+
+/// Converts an absolute Linux host path into `C:\...` if it resides inside `<compat_data>/pfx/drive_c`,
+/// or falls back to Wine's `Z:\...` drive mapping.
+pub fn host_to_prefix_win_path(compat_data_path: &Path, host_path: &Path) -> String {
+    let abs_compat = fs::canonicalize(compat_data_path).unwrap_or_else(|_| compat_data_path.to_path_buf());
+    let abs_target = fs::canonicalize(host_path).unwrap_or_else(|_| host_path.to_path_buf());
+    let drive_c = abs_compat.join("pfx/drive_c");
+    if let Ok(rel) = abs_target.strip_prefix(&drive_c) {
+        let rel_win = rel.to_string_lossy().replace('/', "\\");
+        return format!("C:\\{rel_win}");
+    }
+    host_to_wine_z_path(&abs_target)
+}
+
+/// Converts an absolute Linux host path into Wine's `Z:\...` drive path.
+pub fn host_to_wine_z_path(host_path: &Path) -> String {
+    let abs = fs::canonicalize(host_path).unwrap_or_else(|_| host_path.to_path_buf());
+    let raw = abs.to_string_lossy();
+    let replaced = raw.replace('/', "\\");
+    format!("Z:{replaced}")
+}
+
+impl ProtonInstallation {
+    /// Constructs a `Command` executing `<runtime> -- <proton> run <win_exe> [args...]`
+    /// inside `compat_data_path`, preserving Steam's game tracking environment variables.
+    pub fn command_in_prefix<S: AsRef<str>>(
+        &self,
+        compat_data_path: &Path,
+        win_exe: &str,
+        args: &[S],
+    ) -> Command {
+        let mut cmd = Command::new(&self.runtime_entry);
+        cmd.arg("--")
+            .arg(&self.proton_script)
+            .arg("run")
+            .arg(win_exe);
+        for a in args {
+            cmd.arg(a.as_ref());
+        }
+
+        cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &self.steam_root);
+        cmd.env("STEAM_COMPAT_DATA_PATH", compat_data_path);
+
+        // Ensure SteamLinuxRuntime_4 (pressure-vessel) bind-mounts external /run/media SD cards
+        // even when sharlayan is invoked from $HOME or another mount point.
+        if env::var_os("STEAM_COMPAT_MOUNTS").is_none() {
+            let canon = fs::canonicalize(compat_data_path)
+                .unwrap_or_else(|_| compat_data_path.to_path_buf());
+            if canon.starts_with("/run/media") || canon.starts_with("/var/mnt") {
+                if let Some(mount_root) = canon.ancestors().nth(1) {
+                    cmd.env("STEAM_COMPAT_MOUNTS", mount_root);
+                }
+            }
+        }
+
+        // If invoked from an SSH session without display env vars, attach to the user's active
+        // local graphical session (KDE Wayland / gamescope) including XAUTHORITY.
+        if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
+            for (k, v) in discover_active_graphical_env() {
+                cmd.env(k, v);
+            }
+        }
+
+        if env::var_os("SteamAppId").is_none() {
+            cmd.env("SteamAppId", "0");
+        }
+        if env::var_os("SteamGameId").is_none() {
+            cmd.env("SteamGameId", "sharlayan-ff14");
+        }
+
+        // Respect explicit FONTCONFIG_FILE or task-local fonts.conf if present;
+        // otherwise keep the host/Proton default font configuration untouched.
+        if env::var_os("FONTCONFIG_FILE").is_none() {
+            let sibling_fc = compat_data_path.join("fonts.conf");
+            let parent_fc = compat_data_path
+                .parent()
+                .map(|p| p.join("fonts.conf"));
+            if sibling_fc.is_file() {
+                cmd.env("FONTCONFIG_FILE", sibling_fc);
+            } else if let Some(pfc) = parent_fc.filter(|p| p.is_file()) {
+                cmd.env("FONTCONFIG_FILE", pfc);
+            }
+        }
+
+        cmd
+    }
+}
+
+fn discover_active_graphical_env() -> Vec<(String, String)> {
+    const DISPLAY_KEYS: &[&str] = &[
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ];
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut best_pairs: Vec<(String, String)> = Vec::new();
+    let mut best_score = 0usize;
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let comm_path = entry.path().join("comm");
+        let Ok(comm) = fs::read_to_string(comm_path) else {
+            continue;
+        };
+        let comm = comm.trim();
+        if !matches!(comm, "plasmashell" | "steam" | "gamescope" | "kwin_wayland") {
+            continue;
+        }
+        let Ok(raw_env) = fs::read(entry.path().join("environ")) else {
+            continue;
+        };
+        let mut pairs = Vec::new();
+        for item in raw_env.split(|&b| b == 0) {
+            let Ok(kv) = std::str::from_utf8(item) else {
+                continue;
+            };
+            if let Some((k, v)) = kv.split_once('=') {
+                if DISPLAY_KEYS.contains(&k) && !v.is_empty() {
+                    pairs.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+        let has_display = pairs.iter().any(|(k, _)| k == "DISPLAY");
+        let has_xauth = pairs.iter().any(|(k, _)| k == "XAUTHORITY");
+        let has_wayland = pairs.iter().any(|(k, _)| k == "WAYLAND_DISPLAY");
+        let score = (has_display as usize) * 4 + (has_xauth as usize) * 4 + (has_wayland as usize) * 2;
+        if score > best_score {
+            best_score = score;
+            best_pairs = pairs;
+        }
+    }
+
+    // Fallback: if XAUTHORITY was not in process env, check XDG_RUNTIME_DIR/xauth_*
+    if !best_pairs.iter().any(|(k, _)| k == "XAUTHORITY") {
+        if let Some((_, xdg)) = best_pairs.iter().find(|(k, _)| k == "XDG_RUNTIME_DIR").cloned() {
+            if let Ok(rd) = fs::read_dir(&xdg) {
+                for f in rd.flatten() {
+                    if f.file_name().to_string_lossy().starts_with("xauth_") {
+                        best_pairs.push(("XAUTHORITY".to_string(), f.path().to_string_lossy().to_string()));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    best_pairs
 }
