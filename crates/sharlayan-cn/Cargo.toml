@@ -1,0 +1,10 @@
+[package]
+name = "sharlayan-cn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "FFXIV Mainland China (Shengqu V3) protocol, patch planner, and COM handoff adapter"
+
+[dependencies]
+sharlayan-core = { path = "../sharlayan-core" }

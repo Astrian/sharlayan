@@ -1,0 +1,16 @@
+[package]
+name = "sharlayan-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Sharlayan handheld FFXIV launcher application and CLI"
+
+[[bin]]
+name = "sharlayan"
+path = "src/main.rs"
+
+[dependencies]
+sharlayan-core = { path = "../sharlayan-core" }
+sharlayan-cn = { path = "../sharlayan-cn" }
+sharlayan-lan-auth = { path = "../sharlayan-lan-auth" }
