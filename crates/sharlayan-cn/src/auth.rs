@@ -215,6 +215,7 @@ impl fmt::Debug for PushLoginChallenge {
 }
 
 /// Polling state for QR or Push login flows.
+#[derive(Debug, Clone)]
 pub enum LoginPollOutcome {
     WaitingScan,
     ScannedPendingConfirm,

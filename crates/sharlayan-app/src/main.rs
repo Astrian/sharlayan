@@ -1,10 +1,16 @@
+mod ui;
+
 use std::env;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use sharlayan_cn::auth::{LoginPollOutcome, SdoCasClient};
 use sharlayan_cn::com_bridge::{launch_cn_game, prepare_prefix_compat};
 use sharlayan_cn::lan_bridge::CnLanAuthBackend;
@@ -22,6 +28,7 @@ use sharlayan_lan_auth::{
     detect_lan_ipv4, EphemeralLanAuthV2Session, LanUiEvent, LanV2SessionResult,
     DEFAULT_PAIRING_TIMEOUT,
 };
+use ui::{run_gui_once, GuiExitDecision, GuiLaunchConfig};
 use zeroize::Zeroize;
 
 fn main() {
@@ -40,6 +47,9 @@ fn main() {
 
 fn run_cli(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
+        None => cmd_gui_supervisor(&[]),
+        Some("gui") => cmd_gui_supervisor(&args[1..]),
+        Some("--internal-gui-once") => cmd_internal_gui_once(&args[1..]),
         Some("inspect") => {
             let dir = args
                 .get(1)
@@ -53,10 +63,11 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         Some("prepare-compat") => cmd_prepare_compat(&args[1..]),
         Some("launch") => cmd_launch(&args[1..]),
         Some("logout") => cmd_logout(),
-        Some("--help") | Some("-h") | Some("help") | None => {
+        Some("--help") | Some("-h") | Some("help") => {
             print_help();
             Ok(())
         }
+        Some(flag) if flag.starts_with("--") => cmd_gui_supervisor(args),
         Some(other) => Err(format!(
             "未知子命令 `{other}`，请运行 `sharlayan --help` 查看帮助"
         )),
@@ -70,17 +81,21 @@ fn print_help() {
     );
     println!();
     println!("用法:");
+    println!("  sharlayan [gui] [选项]                       启动原生掌机手柄图形界面 (游戏运行期间零驻留守护)");
     println!("  sharlayan inspect [<ff14-dir>]               探测块设备调度策略、本地客户端版本、Proton 与会话状态");
     println!("  sharlayan servers                            实时拉取国服四大区开放状态与启动参数 (server.json)");
     println!("  sharlayan update [选项]                      检查并执行国服 V3 流式“一读三算”增量补丁更新");
     println!("  sharlayan verify [选项]                      执行 <2s 快速元数据校验或深度全量 MD5 校验/单文件修复");
     println!("  sharlayan prepare-compat [选项]              只读提取生成兼容 .tlb 并在 Prefix 内编译 SdoComBridge.exe");
-    println!("  sharlayan launch [选项]                      完成国服认证、COM 凭据交接并直接拉起 ffxiv_dx11.exe");
-    println!("  sharlayan logout                             清除本机 0600 加密权限保存的盛趣登录态");
+    println!("  sharlayan launch [选项]                      命令行模式：认证、COM 凭据交接并拉起 ffxiv_dx11.exe");
+    println!("  sharlayan logout                             清除本机 0600 权限保存的盛趣登录态");
     println!();
     println!("通用路径选项:");
     println!("  --compat-data <dir>   指定 STEAM_COMPAT_DATA_PATH (如 .../ff14-cn/compatdata)");
     println!("  --game-dir <dir>      指定客户端根目录 (默认 <compat-data>/pfx/drive_c/FF14)");
+    println!("  --steam-root <dir>    指定 Steam 根目录 (默认自动探测 ~/.local/share/Steam)");
+    println!("  --lan-ip <IPv4>       局域网辅助登录二维码使用的本机局域网 IP (默认自动探测)");
+    println!("  --once                (gui) 拉起游戏并退出后不再重新打开启动器界面");
     println!();
     println!("update / verify 选项:");
     println!("  --check-only          (update) 仅对比远程 ver2.dat 规划最短补丁链路，不下载修改文件");
@@ -88,11 +103,279 @@ fn print_help() {
     println!("  --repair              (verify) 对校验异常或缺失的文件自动签名拉取单文件修复");
     println!();
     println!("launch 选项:");
-    println!("  --steam-root <dir>    指定 Steam 根目录 (默认自动探测 ~/.local/share/Steam)");
     println!("  --area <名称或ID>     选择大区 (豆豆柴/8, 莫古力/6, 猫小胖/7, 陆行鸟/1)");
     println!("  --auth <模式>         认证方式: auto (默认优先复用会话) | qr (叨鱼扫码) | lan (手机网页双向加密辅助) | otp (本地动态码)");
-    println!("  --lan-ip <IPv4>       局域网辅助登录二维码使用的本机局域网 IP (默认自动探测)");
     println!("  --no-wait             确认 COM 凭据交接完成后立即返回，不阻塞等待游戏进程退出");
+}
+
+#[derive(Serialize, Deserialize)]
+struct SupervisorHandoffPayload {
+    area_id: String,
+    ticket: String,
+    snda_id: String,
+    account_masked: String,
+}
+
+impl Drop for SupervisorHandoffPayload {
+    fn drop(&mut self) {
+        self.ticket.zeroize();
+        self.snda_id.zeroize();
+    }
+}
+
+fn runtime_handoff_path(seq: u64) -> PathBuf {
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(env::temp_dir);
+    base.join(format!(
+        "sharlayan-handoff-{}-{seq}.json",
+        std::process::id()
+    ))
+}
+
+fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
+    let mut flags = LaunchFlags::default();
+    let mut run_once_only = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--compat-data" => {
+                i += 1;
+                flags.compat_data = Some(PathBuf::from(
+                    args.get(i).ok_or("--compat-data 缺少路径参数")?,
+                ));
+            }
+            "--game-dir" => {
+                i += 1;
+                flags.game_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--game-dir 缺少路径参数")?,
+                ));
+            }
+            "--steam-root" => {
+                i += 1;
+                flags.steam_root = Some(PathBuf::from(
+                    args.get(i).ok_or("--steam-root 缺少路径参数")?,
+                ));
+            }
+            "--lan-ip" => {
+                i += 1;
+                flags.lan_ip = Some(args.get(i).ok_or("--lan-ip 缺少 IPv4 参数")?.clone());
+            }
+            "--once" => {
+                run_once_only = true;
+            }
+            other => return Err(format!("未知 GUI 选项 `{other}`")),
+        }
+        i += 1;
+    }
+
+    // Persist explicit path flags upfront so child GUI & future runs inherit them seamlessly
+    let cfg_path = LauncherConfig::default_path();
+    let mut cfg = cfg_path
+        .as_deref()
+        .map(LauncherConfig::load_from)
+        .unwrap_or_default();
+    let mut cfg_dirty = false;
+
+    if let Some(cd) = flags
+        .compat_data
+        .clone()
+        .or_else(|| env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from))
+    {
+        if cfg.compat_data_path.as_ref() != Some(&cd) {
+            cfg.compat_data_path = Some(cd.clone());
+            cfg_dirty = true;
+        }
+        if flags.game_dir.is_none() && cfg.game_root_path.is_none() {
+            cfg.game_root_path = Some(resolve_client_root(&cd.join("pfx/drive_c/FF14")));
+            cfg_dirty = true;
+        }
+    }
+    if let Some(ref gd) = flags.game_dir {
+        cfg.game_root_path = Some(resolve_client_root(gd));
+        cfg_dirty = true;
+    }
+    if let Some(ref sr) = flags.steam_root {
+        cfg.steam_root_path = Some(sr.clone());
+        cfg_dirty = true;
+    }
+    if cfg_dirty {
+        if let Some(ref cp) = cfg_path {
+            let _ = cfg.save_to(cp);
+        }
+    }
+
+    let exe_path = env::current_exe().map_err(|e| format!("无法解析当前可执行文件路径: {e}"))?;
+    let mut seq = 0u64;
+
+    loop {
+        seq += 1;
+        let handoff_file = runtime_handoff_path(seq);
+        let _ = fs::remove_file(&handoff_file);
+
+        let mut child_cmd = Command::new(&exe_path);
+        child_cmd.arg("--internal-gui-once").arg(&handoff_file);
+        if let Some(ref gd) = flags.game_dir {
+            child_cmd.arg("--game-dir").arg(gd);
+        }
+        if let Some(ref cd) = flags.compat_data {
+            child_cmd.arg("--compat-data").arg(cd);
+        }
+        if let Some(ref lip) = flags.lan_ip {
+            child_cmd.arg("--lan-ip").arg(lip);
+        }
+
+        let status = child_cmd
+            .status()
+            .map_err(|e| format!("启动 GUI 子进程失败: {e}"))?;
+
+        let handoff_opt = read_and_shred_handoff(&handoff_file)?;
+        if !status.success() && handoff_opt.is_none() {
+            return Err(format!("GUI 窗口进程异常退出 (状态码: {status})"));
+        }
+
+        let Some((area_id, ticket)) = handoff_opt else {
+            // User closed the launcher window normally -> exit back to Steam / Desktop!
+            return Ok(());
+        };
+
+        // At this point the GUI process has 100% exited:
+        // 0 MB wgpu VRAM, 0 X11/Wayland windows, 0 /dev/input gamepad fds held!
+        if let Err(err) = supervisor_launch_game_blocking(&flags, &area_id, &ticket) {
+            eprintln!("启动游戏遇到错误: {err}");
+        }
+        drop(ticket);
+
+        if run_once_only {
+            return Ok(());
+        }
+    }
+}
+
+fn read_and_shred_handoff(path: &Path) -> Result<Option<(String, SensitiveTicket)>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut raw_bytes = fs::read(path).unwrap_or_default();
+    let _ = fs::remove_file(path);
+    if raw_bytes.is_empty() {
+        return Ok(None);
+    }
+
+    let parsed_res = serde_json::from_slice::<SupervisorHandoffPayload>(&raw_bytes);
+    raw_bytes.zeroize();
+
+    let payload = parsed_res.map_err(|_| "解析 GUI 启动交接凭据失败".to_string())?;
+    let area_id = payload.area_id.clone();
+    let ticket = SensitiveTicket::new(
+        payload.ticket.clone(),
+        payload.snda_id.clone(),
+        payload.area_id.clone(),
+        payload.account_masked.clone(),
+    );
+    Ok(Some((area_id, ticket)))
+}
+
+fn supervisor_launch_game_blocking(
+    flags: &LaunchFlags,
+    area_id: &str,
+    ticket: &SensitiveTicket,
+) -> Result<(), String> {
+    let cfg_path = LauncherConfig::default_path();
+    let mut cfg = cfg_path
+        .as_deref()
+        .map(LauncherConfig::load_from)
+        .unwrap_or_default();
+
+    let (proton, compat_data, game_dir) = resolve_environment(flags, &mut cfg)?;
+    let provider = CnSdoProvider;
+    let routes = provider.fetch_data_centers()?;
+    let route = select_data_center(&routes, Some(area_id), None)?;
+    if !route.is_open {
+        return Err(format!("大区 `{}` 当前处于维护状态", route.name));
+    }
+
+    cfg.selected_area_id = Some(route.effective_area_id().to_string());
+    if let Some(ref cp) = cfg_path {
+        let _ = cfg.save_to(cp);
+    }
+
+    prepare_prefix_compat(&proton, &compat_data, &game_dir)?;
+    let _outcome = launch_cn_game(&proton, &compat_data, &game_dir, &route, ticket, true)?;
+    Ok(())
+}
+
+fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
+    let handoff_path = PathBuf::from(
+        args.first()
+            .ok_or("--internal-gui-once 缺少交接路径参数")?,
+    );
+
+    let mut compat_data: Option<PathBuf> = None;
+    let mut game_dir: Option<PathBuf> = None;
+    let mut lan_ip: Option<String> = None;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--compat-data" => {
+                i += 1;
+                compat_data = Some(PathBuf::from(
+                    args.get(i).ok_or("--compat-data 缺少路径参数")?,
+                ));
+            }
+            "--game-dir" => {
+                i += 1;
+                game_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--game-dir 缺少路径参数")?,
+                ));
+            }
+            "--lan-ip" => {
+                i += 1;
+                lan_ip = Some(args.get(i).ok_or("--lan-ip 缺少 IPv4 参数")?.clone());
+            }
+            other => return Err(format!("未知内部 GUI 选项 `{other}`")),
+        }
+        i += 1;
+    }
+
+    let client_root = game_dir.or_else(|| {
+        compat_data
+            .or_else(|| env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from))
+            .map(|cd| cd.join("pfx/drive_c/FF14"))
+    });
+
+    let decision = run_gui_once(GuiLaunchConfig {
+        client_root,
+        lan_ip_override: lan_ip,
+    })?;
+
+    if let GuiExitDecision::LaunchGame { area_id, ticket } = decision {
+        let payload = SupervisorHandoffPayload {
+            area_id,
+            ticket: ticket.ticket().to_string(),
+            snda_id: ticket.snda_id().to_string(),
+            account_masked: ticket.account_masked().to_string(),
+        };
+        let mut serialized =
+            serde_json::to_vec(&payload).map_err(|_| "序列化交接数据失败".to_string())?;
+        drop(payload);
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&handoff_path)
+            .map_err(|e| format!("写入 0600 内存交接文件失败: {e}"))?;
+        let write_res = file.write_all(&serialized);
+        serialized.zeroize();
+        write_res.map_err(|e| format!("写入交接数据失败: {e}"))?;
+    }
+
+    Ok(())
 }
 
 fn cmd_inspect(ff14_dir: &Path) -> Result<(), String> {

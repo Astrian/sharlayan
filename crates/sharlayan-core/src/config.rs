@@ -15,6 +15,8 @@ pub struct LauncherConfig {
     pub game_root_path: Option<PathBuf>,
     pub steam_root_path: Option<PathBuf>,
     pub selected_area_id: Option<String>,
+    #[serde(default)]
+    pub dark_mode: bool,
 }
 
 impl LauncherConfig {

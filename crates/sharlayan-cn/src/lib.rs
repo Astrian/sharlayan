@@ -11,6 +11,7 @@ pub mod auth;
 pub mod cdn_auth;
 pub mod com_bridge;
 pub mod lan_bridge;
+pub mod news;
 pub mod server;
 pub mod typelib;
 pub mod updater;
