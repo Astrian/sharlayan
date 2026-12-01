@@ -1,4 +1,4 @@
-import { applyDiff } from "webjsx"
+import { renderLightDom } from "../render"
 
 declare global {
 	namespace JSX {
@@ -20,7 +20,7 @@ class TopBarComp extends HTMLElement {
 				<div class="color-gray">游戏登录</div>
 			</div>
 		)
-		applyDiff(this, content)
+		renderLightDom(this, content)
 	}
 }
 

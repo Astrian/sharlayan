@@ -527,10 +527,22 @@ fn discover_default_web_dist() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let candidates = [
-        PathBuf::from("web/lan-auth/dist"),
-        PathBuf::from("/usr/share/sharlayan/lan-auth"),
-    ];
+
+    let mut candidates = Vec::with_capacity(6);
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("lan-auth-dist"));
+            candidates.push(exe_dir.join("web/lan-auth/dist"));
+        }
+    }
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME") {
+        candidates.push(PathBuf::from(xdg_data).join("sharlayan/lan-auth"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/sharlayan/lan-auth"));
+    }
+    candidates.push(PathBuf::from("web/lan-auth/dist"));
+    candidates.push(PathBuf::from("/usr/share/sharlayan/lan-auth"));
+
     candidates
         .into_iter()
         .find(|p| p.join("index.html").is_file())
@@ -1032,6 +1044,9 @@ fn read_safe_static_asset(dist_root: &Path, rel_path: &str) -> Option<(&'static 
         "png" => "image/png",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "eot" => "application/vnd.ms-fontobject",
         _ => "application/octet-stream",
     };
     Some((mime, bytes))

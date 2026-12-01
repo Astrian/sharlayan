@@ -164,7 +164,7 @@ impl PatchZipArchive {
         f.seek(SeekFrom::Start(data_start))
             .map_err(|e| format!("failed seeking compressed payload for `{name}`: {e}"))?;
 
-        let bounded = f.take(meta.compressed_size);
+        let bounded = io::BufReader::with_capacity(256 * 1024, f.take(meta.compressed_size));
         let inner: Box<dyn Read> = match meta.method {
             0 => Box::new(bounded),
             8 => Box::new(DeflateDecoder::new(bounded)),

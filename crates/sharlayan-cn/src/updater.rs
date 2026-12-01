@@ -594,6 +594,9 @@ where
         fallback_seeks_total: 0,
     };
 
+    let total_delta = manifest.delta_files.len();
+    let mut delta_seq = 0usize;
+
     // Pass 0: data files first; Pass 1: version marker files LAST!
     for pass in [false, true] {
         // 1. Delta files (`1-Read-3-Compute`)
@@ -601,7 +604,14 @@ where
             if is_deferred_marker(target_rel) != pass {
                 continue;
             }
+            delta_seq += 1;
             let target_full = client_root.join(target_rel);
+            let orig_mb = fs::metadata(&target_full)
+                .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                .unwrap_or(0.0);
+            on_progress(&format!(
+                "    [{delta_seq}/{total_delta}] 合并 {target_rel} ({orig_mb:.1} MiB)..."
+            ));
             let exp_orig = manifest.origin_md5.get(target_rel).map(String::as_str);
             let exp_res = manifest.result_md5.get(target_rel).map(String::as_str);
 

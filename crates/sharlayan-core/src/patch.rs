@@ -553,9 +553,10 @@ impl AddrCache {
 
 fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
     source: &mut S,
-    mut delta: R,
+    raw_delta: R,
     out: &mut W,
 ) -> Result<usize, String> {
+    let mut delta = io::BufReader::with_capacity(256 * 1024, raw_delta);
     let mut magic = [0u8; 4];
     delta
         .read_exact(&mut magic)
@@ -581,7 +582,7 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
     let mut src_buf = Vec::new();
     let mut delta_win_buf = Vec::new();
     let mut target_win = Vec::new();
-    let mut recent_targets: Vec<u8> = Vec::new();
+    let mut recent_targets: VecDeque<u8> = VecDeque::with_capacity(SLIDING_RETENTION_BYTES + 65536);
     let mut target_stream_offset: u64 = 0;
     let mut windows_count = 0usize;
 
@@ -599,7 +600,7 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
             if win_indicator & WIN_VCD_SOURCE != 0 {
                 source.read_source_segment(seg_pos, seg_len, &mut src_buf)?;
             } else {
-                // VCD_TARGET: copy from previously decoded target output
+                // VCD_TARGET: copy from previously decoded target output ring buffer
                 let rel_base = target_stream_offset.saturating_sub(recent_targets.len() as u64);
                 let end_pos = seg_pos
                     .checked_add(seg_len as u64)
@@ -608,7 +609,18 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
                     return Err("VCD_TARGET segment outside retained target window".to_string());
                 }
                 let start = (seg_pos - rel_base) as usize;
-                src_buf.extend_from_slice(&recent_targets[start..start + seg_len]);
+                src_buf.reserve(seg_len);
+                let (s1, s2) = recent_targets.as_slices();
+                if start + seg_len <= s1.len() {
+                    src_buf.extend_from_slice(&s1[start..start + seg_len]);
+                } else if start >= s1.len() {
+                    let s2_off = start - s1.len();
+                    src_buf.extend_from_slice(&s2[s2_off..s2_off + seg_len]);
+                } else {
+                    let first_part = s1.len() - start;
+                    src_buf.extend_from_slice(&s1[start..]);
+                    src_buf.extend_from_slice(&s2[..seg_len - first_part]);
+                }
             }
         }
 
@@ -718,10 +730,20 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
             .map_err(|e| format!("failed writing decoded VCDIFF target window: {e}"))?;
 
         target_stream_offset += target_win.len() as u64;
-        recent_targets.extend_from_slice(&target_win);
-        if recent_targets.len() > SLIDING_RETENTION_BYTES {
-            let drop_n = recent_targets.len() - SLIDING_RETENTION_BYTES;
-            recent_targets.drain(..drop_n);
+        if target_win.len() >= SLIDING_RETENTION_BYTES {
+            recent_targets.clear();
+            recent_targets.extend(
+                target_win[target_win.len() - SLIDING_RETENTION_BYTES..]
+                    .iter()
+                    .copied(),
+            );
+        } else {
+            let needed_free = (recent_targets.len() + target_win.len())
+                .saturating_sub(SLIDING_RETENTION_BYTES);
+            if needed_free > 0 {
+                recent_targets.drain(..needed_free);
+            }
+            recent_targets.extend(target_win.iter().copied());
         }
         windows_count += 1;
     }

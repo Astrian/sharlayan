@@ -291,7 +291,10 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
         &plan,
         &policy,
         &mut verify_index,
-        |msg| println!("{msg}"),
+        |msg| {
+            println!("{msg}");
+            let _ = io::stdout().flush();
+        },
     )?;
     let _ = verify_index.save_to(&idx_path);
 

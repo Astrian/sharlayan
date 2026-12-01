@@ -1,4 +1,4 @@
-import { applyDiff } from "webjsx"
+import { renderLightDom } from "../render"
 
 declare global {
 	namespace JSX {
@@ -82,9 +82,7 @@ class StageSecondaryOtp extends HTMLElement {
 	}
 
 	render = () => {
-		const description =
-			this._prompt ||
-			"服务器要求当前登录进行短信验证。"
+		const description = this._prompt || "服务器要求当前登录进行短信验证。"
 
 		const content = (
 			<form class="flex flex-col gap-8" onsubmit={this.formSubmit}>
@@ -160,7 +158,7 @@ class StageSecondaryOtp extends HTMLElement {
 				</div>
 			</form>
 		)
-		applyDiff(this, content)
+		renderLightDom(this, content)
 	}
 }
 

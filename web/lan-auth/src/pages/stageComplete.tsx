@@ -1,4 +1,4 @@
-import { applyDiff } from "webjsx"
+import { renderLightDom } from "../render"
 
 declare global {
 	namespace JSX {
@@ -22,7 +22,7 @@ class StageCompleteComp extends HTMLElement {
 				<p>你现在已经可以安全地关闭当前页面。</p>
 			</div>
 		)
-		applyDiff(this, content)
+		renderLightDom(this, content)
 	}
 }
 

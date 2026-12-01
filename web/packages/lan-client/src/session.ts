@@ -1,5 +1,8 @@
+import { x25519 } from "@noble/curves/ed25519.js"
 import {
 	base64FlexibleToBytes,
+	bytesToBase64Url,
+	type ClientKeyPair,
 	classifyCredentialChannel,
 	constantTimeEqual,
 	deriveV2SessionKeys,
@@ -130,7 +133,7 @@ export class LanAuthSession {
 			})
 		}
 
-		const clientKeys = generateClientKeyPair()
+		const clientKeys = this.loadOrCreateTabKeyPair()
 		this.clientSecretKey = clientKeys.secretKey
 
 		const derived = deriveV2SessionKeys({
@@ -425,8 +428,50 @@ export class LanAuthSession {
 		this.completed = true
 		this.stopPushPolling()
 		this.stopTtlCountdown()
+		this.clearTabKeyPair()
 		zeroizeBytes(this.sessionKey)
 		this.sessionKey = null
+	}
+
+	private loadOrCreateTabKeyPair(): ClientKeyPair {
+		const storageKey = `sharlayan_ephem_sk_${this.pairing.pairToken}`
+		try {
+			const cached = globalThis.sessionStorage?.getItem(storageKey)
+			if (cached) {
+				const secretKey = base64FlexibleToBytes(cached)
+				if (secretKey.length === 32) {
+					const publicKey = x25519.getPublicKey(secretKey)
+					return {
+						secretKey,
+						publicKey,
+						publicKeyB64Url: bytesToBase64Url(publicKey),
+					}
+				}
+			}
+		} catch {
+			// Ignore storage unavailability
+		}
+
+		const fresh = generateClientKeyPair()
+		try {
+			globalThis.sessionStorage?.setItem(
+				storageKey,
+				bytesToBase64Url(fresh.secretKey),
+			)
+		} catch {
+			// Ignore storage unavailability
+		}
+		return fresh
+	}
+
+	private clearTabKeyPair(): void {
+		try {
+			globalThis.sessionStorage?.removeItem(
+				`sharlayan_ephem_sk_${this.pairing.pairToken}`,
+			)
+		} catch {
+			// Ignore storage unavailability
+		}
 	}
 
 	private startTtlCountdown(initialSeconds: number): void {

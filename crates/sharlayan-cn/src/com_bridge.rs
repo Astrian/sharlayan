@@ -171,8 +171,9 @@ pub fn launch_cn_game(
             format!("failed to spawn SdoComBridge.exe: {e}")
         })?;
 
-    // Wait for SdoComBridge to register CoRegisterClassObject and delete handoff file.
-    let ready_deadline = Instant::now() + Duration::from_secs(30);
+    // Wait for SdoComBridge to register CoRegisterClassObject and delete handoff file
+    // (allow 90s for cold SteamLinuxRuntime pressure-vessel + Proton wineserver spin-up on MicroSD).
+    let ready_deadline = Instant::now() + Duration::from_secs(90);
     let mut is_ready = false;
     while Instant::now() < ready_deadline {
         if let Ok(st) = fs::read_to_string(&host_status) {

@@ -120,11 +120,16 @@ impl ProtonInstallation {
             }
         }
 
-        // If invoked from an SSH session without display env vars, attach to the user's active
-        // local graphical session (KDE Wayland / gamescope) including XAUTHORITY.
-        if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
+        // If invoked from an SSH session missing display / Xauthority env vars, fill any missing
+        // graphical session variables (KDE Wayland / gamescope) automatically.
+        if env::var_os("DISPLAY").is_none()
+            || env::var_os("WAYLAND_DISPLAY").is_none()
+            || env::var_os("XAUTHORITY").is_none()
+        {
             for (k, v) in discover_active_graphical_env() {
-                cmd.env(k, v);
+                if env::var_os(&k).is_none() {
+                    cmd.env(k, v);
+                }
             }
         }
 

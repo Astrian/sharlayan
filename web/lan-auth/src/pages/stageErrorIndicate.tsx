@@ -1,4 +1,4 @@
-import { applyDiff } from "webjsx"
+import { renderLightDom } from "../render"
 
 declare global {
 	namespace JSX {
@@ -58,7 +58,7 @@ class StageErrorIndicateComp extends HTMLElement {
 				</p>
 			</div>
 		)
-		applyDiff(this, content)
+		renderLightDom(this, content)
 	}
 }
 

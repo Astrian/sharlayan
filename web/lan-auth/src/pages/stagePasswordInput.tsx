@@ -1,4 +1,4 @@
-import { applyDiff } from "webjsx"
+import { renderLightDom } from "../render"
 
 declare global {
 	namespace JSX {
@@ -166,7 +166,7 @@ class StagePasswordInput extends HTMLElement {
 				</div>
 			</form>
 		)
-		applyDiff(this, content)
+		renderLightDom(this, content)
 	}
 }
 

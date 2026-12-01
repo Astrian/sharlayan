@@ -1,4 +1,4 @@
-import { applyDiff } from "webjsx"
+import { renderLightDom } from "../render"
 
 declare global {
 	namespace JSX {
@@ -96,7 +96,7 @@ class StageDaoyuOneClickComp extends HTMLElement {
 				</div>
 			</div>
 		)
-		applyDiff(this, content)
+		renderLightDom(this, content)
 	}
 }
 

@@ -1,4 +1,4 @@
-import { applyDiff } from "webjsx"
+import { renderLightDom } from "../render"
 
 declare global {
 	namespace JSX {
@@ -60,7 +60,7 @@ class BottomBarComp extends HTMLElement {
 				{text}
 			</div>
 		)
-		applyDiff(this, content)
+		renderLightDom(this, content)
 	}
 }
 
