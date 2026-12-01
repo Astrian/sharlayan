@@ -45,9 +45,15 @@ sharlayan/
 │   ├── packages/lan-client/  # @sharlayan/lan-client 纯 TS 双向密钥协商、AEAD 加密与会话状态包
 │   └── lan-auth/             # Web Components + WebJSX + UnoCSS 移动端多阶段登录 UI 壳
 └── docs/
-    ├── ARCHITECTURE.md       # 整体分层架构与性能优化设计说明
-    └── PROTOCOL_CN_V3.md     # 国服 V3 启动器更新、CAS 认证、LAN v2 协议与 COM 交接规范
+    ├── ARCHITECTURE.md       # 整体分层架构、守护进程、手柄导航与性能优化设计
+    ├── PROTOCOL_CN_V3.md     # 国服 V3 更新、CAS 认证、LAN v2、COM 交接与资讯状态接口规范
+    └── DEVELOPMENT.md        # Bazzite 离线构建、UI 手改指南、掌机无损部署与真机排障手册
 ```
+
+## 快速上手与开发文档
+
+- **启动掌机原生界面**：直接运行 `sharlayan`（无子命令）即可进入零开销守护 + 原生手柄 GUI 模式；常用排障命令（`inspect`、`servers`、`update`、`verify`、`prepare-compat`、`launch`、`logout`）及掌机远程部署流程详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+- **架构与协议细节**：参见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/PROTOCOL_CN_V3.md](docs/PROTOCOL_CN_V3.md)；手机端辅助登录前端说明参见 [web/lan-auth/readme.md](web/lan-auth/readme.md)。
 
 ## 开源与安全边界
 

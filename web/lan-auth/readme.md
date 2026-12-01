@@ -7,6 +7,7 @@ Sharlayan 掌机端「局域网手机网页辅助登录（LAN Companion Auth v2�
 - **UI 壳（本目录 `web/lan-auth`）**：`Vite` + `TypeScript` + `Web Components` + `WebJSX`（无 Shadow DOM）+ `UnoCSS` + `RemixIcon` + `Biome`（Tab 缩进、无分号）。
 - **Host 交互与密码学包（`../packages/lan-client`）**：`@sharlayan/lan-client` 负责 URL `#spk` 解析、双向 `X25519 + HKDF-SHA256 + ChaCha20-Poly1305` 加解密、4 位 SAS 派生、防重入轮询与 TTL 倒计时。
 - **解耦约定**：`src/pages/*.tsx` 与 `src/components/*.tsx` 全部保持**纯展示组件**（零协议包依赖），仅通过自定义属性接收展示状态、通过 `CustomEvent` 向上抛出用户操作；只有顶层 `src/main.tsx` 调用 `@sharlayan/lan-client` 驱动 Stage 流转，方便随时手动调整页面排版、样式或拆分合并阶段。
+- **渲染注意（无 Shadow DOM）**：自定义元素内部统一通过 `src/render.ts` 的 `renderLightDom(this, ...)` 渲染到独立子容器，切勿直接调用 `applyDiff(this, ...)`，否则父级更新属性时会与 WebJSX 内部缓存冲突并清空节点。
 
 ## 登录阶段（Stage）一览
 

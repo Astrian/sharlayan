@@ -21,29 +21,31 @@
                 ▼
 ┌───────────────────────────────┐ ┌─────────────────────────────────┐
 │      sharlayan-lan-auth       │ │      sharlayan-app (掌机端)     │
-│  - 按需绑定随机高端口         │ │  - 7" 1080p 高缩放比手柄交互    │
-│  - 一次性 Token + #spk 锚定   │◄┤  - 双二维码登录与 4 位 SAS 核对 │
-│  - 单客户端握手锁 (409 拦截)  │ │  - CLI / 原生 GUI 统一状态驱动  │
-│  - 多轮 AEAD 加密会话路由     │ └─────────────────┬───────────────┘
-└───────────────┬───────────────┘                   │
+│  - 按需绑定随机高端口         │ │  - 零开销 Supervisor 守护父进程 │
+│  - 一次性 Token + #spk 锚定   │◄┤  - iced 0.13 (wgpu) 掌机原生 UI │
+│  - 单客户端握手锁 (409 拦截)  │ │  - 纯 Rust evdev 手柄焦点图导航 │
+│  - 多轮 AEAD 加密会话路由     │ │  - CLI / 原生 GUI 统一状态驱动  │
+└───────────────┬───────────────┘ └─────────────────┬───────────────┘
                 │                 ┌─────────────────▼───────────────┐
                 │                 │         sharlayan-core          │
                 │                 │  - RegionProvider / Auth / Patch│
                 │                 │  - 存储介质探测 (NVMe / MicroSD)│
-                │                 │  - Proton & Runtime 自动探测器  │
+                │                 │  - Proton 环境与显示会话自愈    │
+                │                 │  - Steam Overlay / OSK 路由     │
                 │                 └─────────────────┬───────────────┘
                 └─────────────────┬─────────────────┘
                                   ▼
 ┌───────────────────────────────────────────────────────────────────┐
 │                    sharlayan-cn (国服盛趣实现)                    │
-│  - 区服获取：解析 server.json，实时展示四大区状态并生成启动参数   │
+│  - 区服与全服状态：融合 server.json 与 getServerStatus 维护态对齐 │
+│  - 官方资讯流：解析 LauncherSkin3.0 横幅、公告、活动与可选壁纸    │
 │  - 版本规划：解析 LocalVersion3.xml / ffxivgame.ver / ver2.dat    │
 │              使用最短路径算法规划跳版本更新链                     │
-│  - 流式更新引擎：HTTP 分片断点续传 -> 内存流式一读三算管道        │
-│                  (Old MD5 + XDelta3 Decode + New MD5 同步完成)    │
+│  - 流式更新引擎：HTTP 分片 + CDN 鉴权 -> 内存流式一读三算管道     │
+│                  (Old MD5 + XDelta3 RingBuf + New MD5 同步完成)   │
 │  - 快速校验索引：维护 (inode, size, mtime_nsec, md5) 秒级排障     │
 │  - CAS 认证与 LAN 桥接：扫码、叨鱼一键推送、动态码、二次验证保护  │
-│  - 登录与 COM 交接：管理独立 .tlb 注册 + Proton Prefix 内桥接工具 │
+│  - 登录与 COM 交接：管理独立 .tlb 注册 + Proton Prefix 瞬态桥接器 │
 └───────────────────────────────────────────────────────────────────┘
 ```
 
@@ -58,7 +60,7 @@
 1. 打开旧文件顺序读取流（配置 8MB Buffer，Linux 下调用 `posix_fadvise(..., POSIX_FADV_SEQUENTIAL)` 提示内核预读）。
 2. 读取块在内存中分流（Tee）：
    - 一路进入 `OldFileMd5Hasher`；
-   - 一路作为 Source Window 喂给流式 `XDelta3` 解码器。
+   - 一路作为 Source Window 喂给流式 `XDelta3` 解码器（内部滑动目标字典采用预分配容量的 `VecDeque<u8>` 环形缓冲，搭配 Zip 内 `256 KiB BufReader`，彻底消除数万个 VCDIFF 窗口合并大体积 `.dat` 文件时的 `Vec::drain` 线性搬移开销）。
 3. 解码器产出的新文件数据块在写入临时文件 `.sharlayan.tmp` 前，同步喂给 `NewFileMd5Hasher`。
 4. 流结束时立即比对 `OldFileMd5` 与 `NewFileMd5`：
    - 校验全部通过 -> `fsync` 临时文件 -> 原子 `rename` 替换目标文件 -> 同步写入本地快速校验元数据缓存；
@@ -112,4 +114,49 @@
   - **Stage `4`（异地/新设备保护二次验证）**：当静态密码触发盛趣安全保护（`need_secondary_otp`）时，收集 6 位叨鱼动态密码完成二阶段校验。
   - **Stage `5`（登录完成）**：提示安全关闭网页，掌机端同步销毁临时端口并交接游戏启动。
   - **两级错误分流**：表单校验、密码/动态码输错（`retry_error`）与瞬时抖动归为 `recoverable` 页内错误，在当前表单内联提示且保留输入上下文；二维码过期/端口已关闭（`403`/`410`）、单设备锁冲突（`409`）、公钥指纹异常与倒计时归零归为 `fatal` 会话级错误，切入 Stage `-1` 错误页并隐藏返回按钮引导重新扫码。
-- **静态产物挂载**：`sharlayan-lan-auth` 按 `SHARLAYAN_LAN_WEB_DIST` -> `web/lan-auth/dist` -> `/usr/share/sharlayan/lan-auth` 顺序加载静态资源（含严格路径穿越拦截与大小限制），缺省时回退至内置单文件兜底页。
+  - **关键前端实现约束**：
+    - **Light-DOM 双层 Diff 隔离（`src/render.ts`）**：无 Shadow DOM 的自定义元素若直接在 `this` 节点上调用 `applyDiff(this, ...)`，当父容器 `main.tsx` 再次执行 `applyDiff(stageHost, <x-stage-... prop={updated} />)` 时，WebJSX 会将外层标签的空 `children` 与内部 `__webjsx_props` 缓存冲突比对并清空整个 `innerHTML`（导致首次属性到达时白屏）。所有页面组件必须通过 `renderLightDom` 挂载到组件内部独立的 `display: contents` 容器节点。
+    - **标签页临时密钥续持**：手机浏览器偶发下拉刷新时，若重新生成临时密钥对会触发服务端单设备锁 `409 Conflict`；`LanAuthSession` 将客户端临时私钥仅在当前标签页生命周期内暂存于 `sessionStorage`（键名绑定 `pair_token`），登录完成或标签页关闭即刻擦除。
+- **静态产物挂载**：`sharlayan-lan-auth` 按 `SHARLAYAN_LAN_WEB_DIST` -> `<可执行文件同级>/lan-auth-dist` -> `<可执行文件同级>/web/lan-auth/dist` -> `$XDG_DATA_HOME/sharlayan/lan-auth` -> `web/lan-auth/dist` -> `/usr/share/sharlayan/lan-auth` 顺序探测静态资源（支持 RemixIcon `.woff2`/`.woff`/`.ttf` 字体 MIME，含严格路径穿越拦截与大小限制），缺省时回退至内置单文件兜底页。
+
+---
+
+## 5. 7 吋掌机原生 GUI、手柄焦点图与零开销守护架构
+
+### 5.1 零开销父子进程交接（Zero-Overhead Process Supervisor）
+
+在掌机上运行《最终幻想 XIV》期间，如果启动器 GUI 窗口驻留在后台，其 `wgpu` Vulkan 交换链与纹理缓存不仅白占 `80~150 MB` 显存/内存，还可能在 `gamescope` 下引发多窗口焦点抢占。Sharlayan 采用双阶段进程模型（`crates/sharlayan-app/src/main.rs`）：
+
+1. **轻量守护父进程（`sharlayan [gui]`）**：仅持有标准库栈内存（游戏运行期间实测常驻内存 **`~6.4 MB` RSS**、`0.0%` CPU），以 `--internal-gui-once <0600-handoff-path>` 拉起 GUI 子进程并阻塞等待。
+2. **GUI 子进程（`iced 0.13` + `wgpu`）**：负责登录、资讯浏览、大区选择与补丁更新。当玩家按下 `[A] 启动游戏` 时，先用本地持久化会话向盛趣 CAS 换取**全新单次登录 `ticket`**，将启动参数写入 `0600` 权限临时交接文件后**进程 100% 退出**，彻底释放 GPU/Wayland/evdev 资源。
+3. **交接与闭环回收**：父进程读取交接文件后**第一时间 `unlink` 删除磁盘文件**并擦除内存敏感凭据，拉起 Proton 内的瞬态 `SdoComBridge.exe` 与 `ffxiv_dx11.exe`；当玩家退出游戏后，父进程自动重新拉起 GUI 子进程（若玩家主动关闭启动器窗口则父进程直接退出）。
+
+### 5.2 面向手工微调的模块化 UI 分层与异步铁律
+
+为适应 Bazzite 不可变系统（宿主机默认无 `systemd-devel`/`libudev.h` 及 GTK `.pc` 开发头文件）并保持极低耦合的可手改体验，GUI 选用纯 Rust 可离线编译的 `iced 0.13`：
+
+- **职责切分（`crates/sharlayan-app/src/ui/`）**：
+  - `theme.rs`：集中管理语义化 `PaletteTokens`（浅色/深色）、`1200 × 675` 逻辑视口尺寸（`gamescope` 下按 `1.6x` 映射至 `1920 × 1080`）、字号阶梯与 Focus Ring 组件样式；
+  - `focus.rs`：纯函数实现的 2D 十字键/摇杆焦点状态转移图（登录左栏、顶栏、Banner/资讯列表、全服状态 Tab、底栏与三类浮层抽屉各自独立闭环）；
+  - `views/{login,dashboard,bottom_bar,modals}.rs`：零网络/磁盘副作用的纯视图渲染函数；
+  - `app.rs`：状态机编排、异步任务与防抖调度。
+- **阻塞 I/O 线程隔离铁律（`perform_blocking`）**：未启用 `tokio` 时 `iced` 默认使用 `futures-executor` 线程池；若在 `Task::perform(async move { ... })` 内直接执行 `ureq` 同步 HTTP 请求或大文件校验，会占满执行器工作线程并饿死并发任务（例如首屏 Bootstrap 阻塞叨鱼二维码拉取）。所有同步网络/磁盘操作必须通过 `std::thread::spawn` + `oneshot::channel` 桥接，确保 UI 帧率与并发请求零阻塞。
+
+### 5.3 纯 Rust Linux `evdev` 手柄导航与掌机多设备去重
+
+掌机环境（如搭载 `InputPlumber` 的 ROG Ally X）同时暴露物理 MCU、虚拟 Xbox 360 手柄、键鼠模拟与陀螺仪等多个 `/dev/input/event*` 节点。`ui/gamepad.rs` 通过纯 `libc` `ioctl` 直读 `evdev` 并实施四重防护：
+
+1. **精准设备指纹过滤**：仅挂载同时具备 `BTN_SOUTH`、`BTN_EAST`、有效 `ABS_X`/`ABS_Y` 量程且**不含键盘按键 `KEY_Q`** 的真实/虚拟手柄节点，排除键鼠复合模拟设备干扰。
+2. **初始轴位置播种（`EVIOCGABS`）**：打开设备时立即读取摇杆当前静态偏移并初始化方向状态，防止摇杆非零微偏在启动首帧误触发幽灵焦点跳变。
+3. **跨节点 `45ms` 去重窗**：当物理设备与 `InputPlumber` 虚拟设备对同一按键先后上报事件时，在 `45ms` 窗口内自动合并，避免按一次十字键跳两格。
+4. **登录栏 `250ms` 焦点跟随防抖与端口即刻回收**：在 YouTube TV 式左栏快速上下扫过时，延迟 `250ms` 再触发叨鱼二维码刷新或局域网 HTTP 监听；一旦焦点离开「手机浏览器登录」，立即销毁 `LanAuthServer` 释放端口。
+
+---
+
+## 6. Proton / SteamLinuxRuntime 容器挂载与显示环境自愈
+
+在 Bazzite 掌机真机运行与远程 SSH / `systemd --user` 调测场景下，`sharlayan-core/src/proton.rs` 与 `browser.rs` 自动处理三类宿主环境差异：
+
+1. **外置 MicroSD 卡容器挂载（`STEAM_COMPAT_MOUNTS`）**：当 `sharlayan` 安装于内置 SSD（如 `~/.local/opt/sharlayan`）而客户端与 Prefix 位于外置存储（`/run/media/<user>/<uuid>/...` 或 `/var/mnt/...`）时，自动向 `SteamLinuxRuntime_4`（`pressure-vessel`）注入外置挂载根路径，防止容器内找不到游戏目录。
+2. **图形会话环境变量自愈**：当通过无头终端或用户级服务启动且缺失 `DISPLAY`、`WAYLAND_DISPLAY` 或 KDE Wayland 动态生成的 `XAUTHORITY`（`/run/user/1000/xauth_*`）时，自动从活跃的 `gamescope` / `plasmashell` / `steam` 进程环境中补齐，避免 Wine X11/Wayland 静默建窗失败。
+3. **Steam Gaming Mode 与桌面模式双态外链路由**：自动检测 `SteamDeck=1` / `SteamTenfoot=1` / `GAMESCOPE_WAYLAND_DISPLAY`；在大屏幕游戏模式下通过 `steam steam://openurl/<url>` 唤起内嵌 Steam WebView、通过 `steam steam://open/keyboard` 弹出掌机屏幕键盘；在桌面模式下则自动回退至 `xdg-open`。

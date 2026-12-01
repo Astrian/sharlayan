@@ -1,6 +1,6 @@
 # 国服《最终幻想 XIV》盛趣 V3 启动与更新协议规范
 
-> 本文档基于真机（Bazzite 桌面端与 ROG Ally X 掌机端）已安装的盛趣官方 V3 客户端（`7.57` / `2026.10.06.0000.0000`）公开配置与前端脚本（`LauncherSkin3.0/js/`、`Launcher3Configs/`）只读勘探整理，不含任何用户私有凭据。
+> 本文档基于真机（Bazzite 桌面端与 ROG Ally X 掌机端）已安装的盛趣官方 V3 客户端（`7.57` -> `7.58` 实测升级验证）公开配置与前端脚本（`LauncherSkin3.0/js/`、`Launcher3Configs/`）只读勘探整理，不含任何用户私有凭据。
 
 ---
 
@@ -145,6 +145,10 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 
 在拉起 `ffxiv_dx11.exe` 前，启动器需完成会话准备（对应官方 `LoginGame("100001900", "", "sdo\\sdologin", metaAreaId)`），确保 COM 服务端持有当前账号针对目标 `AreaID` 的有效 `token` 与 `sndaID`。
 
+- **瞬态桥接生命周期与冷启动超时（真机实测约束）**：
+  - `SdoComBridge.exe` 通过 `0600` 权限临时文件接收 `(ticket, snda_id, area_id)`，完成 `CoRegisterClassObject` 注册后**立即删除交接文件**并写入就绪状态，待游戏读取完凭据或空闲超时后自动退出，不在后台常驻。
+  - 在外置 MicroSD 卡首次冷启动 `SteamLinuxRuntime_4`（`pressure-vessel` 容器解压挂载）+ Proton `wineserver` 时，初始化耗时可能超过 30 秒，因此宿主等待 `SdoComBridge.exe` 就绪的超时阈值需设为 **`90` 秒**。
+
 ### 4.2 Wine / Proton 跨位数 COM 编组缺陷（5003 错误根因与无侵入修复）
 
 - **缺陷根因**：官方 `SdoLoginComServer.exe` 内嵌的 `MSFT` 类型库中，`ISdoLoginServer` 接口的 4 个输出指针参数方向标记被写成了 `PARAMFLAG_NONE (0)`：
@@ -174,8 +178,8 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 4. **静态密码 + 异地/设备保护二次动态码验证**：
    - 提交 `(inputUserId, password, guid)` 至 `staticLogin.json`；
    - 当账号开启登录保护或触发异地风控返回 `return_code=0 && nextAction != 0` 时，服务端保留该次握手的 `PendingSecondaryOtp { guid, account, area_id }` 上下文，通知前端进入二次验证阶段收集短信验证码，再调用 `dynamicLogin.json` (`loginType=2`) 换取最终票据。
-5. **长效会话续期与跨大区换票**：
-   - 本机以 `0600` 权限保存 `CASTGC` / `tgt` 会话态，下次启动时优先通过 `ssoLogin.json` / `autoLogin.json` 按目标 `AreaID` 静默换取新单次游戏 `ticket`，失败再回落交互式登录。
+5. **长效会话续期与单次票据（Single-Use Ticket）换票规则**：
+   - 本机以 `0600` 权限保存 `CASTGC` / `tgt` 会话态，下次启动或每次点击「启动游戏」时，必须通过 `ssoLogin.json` / `autoLogin.json` 按当前目标 `AreaID` **实时换取全新的单次游戏 `ticket`**（已交接给游戏消耗过的 `ticket` 不可二次复用），失败再回落交互式登录。
 
 ---
 
@@ -225,3 +229,42 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   - `{"type": "need_secondary_otp", "accountMasked": "...", "prompt": "..."}`
   - `{"type": "retry_error", "message": "..."}`（表单级可重试错误）
   - `{"type": "authenticated", "accountMasked": "..."}`（认证完成，响应刷出后服务端立即关闭临时监听端口）
+
+---
+
+## 6. 官方 `LauncherSkin3.0` 资讯、全服实时状态与皮肤资源规范
+
+### 6.1 资讯、活动轮播与可选壁纸接口 (`cqnews.web.sdo.com`)
+
+官方启动器前端（`LauncherSkin3.0/js/swp.js`）统一通过盛趣公开新闻接口拉取内容（支持直接返回 JSON，无需 JSONP 包装）：
+
+`https://cqnews.web.sdo.com/api/news/newsList?gameCode=ff&CategoryCode=<codes>&pageIndex=0&pageSize=<n>`
+
+| 内容模块 | `CategoryCode` | 关键字段与过滤规则 |
+| :--- | :--- | :--- |
+| **顶部活动轮播横幅** | `8319` | `HomeImagePath` 为横幅图片 URL；跳转链接优先取非空 `OutLink`，否则拼接 `https://ff.web.sdo.com/web7/news/news.html?id=<Id>` |
+| **新闻公告 (`NEWS`)** | `8324,8325,8326,8327` | `8324`=普通、`8325`=`[维护]`、`8326`=`[故障]`、`8327`=`[修复]`；若 `TitleClass == "Strong"` 则标记 `[重要]`。**必须过滤掉 `Summary == "333"` 的内部隐藏占位条目** |
+| **活动话题 (`TOPICS`)** | `5310,5311,5312,5313,5316` | 同上，**必须过滤掉 `Summary == "333"` 的条目** |
+| **启动器可选背景壁纸** | `8322` | `HomeImagePath` 为 `1200×674` 高清背景原图 URL，`OutLink` 为 `128×72` 预览缩略图 URL |
+
+- **本地内置皮肤资源（只读按需加载，禁止提交入库）**：
+  - 默认 7.0 银雾海岸背景：`LauncherSkin3.0/images/m_def.jpg`（原生尺寸 `1200 × 674`，与 Sharlayan `1200 × 675` 逻辑视口 1:1 契合）；
+  - 顶栏透明底标志：`LauncherSkin3.0/images/logo.png`（`123 × 35`）。
+
+### 6.2 全区全服实时状态与全服维护态对齐 (`getServerStatus`)
+
+- **请求 URL**（见 `LauncherSkin3.0/js/rtnav.js`）：
+  `https://ff14act.web.sdo.com/api/serverStatus/getServerStatus`
+- **返回结构与字段拼写注意**：
+  顶层数组按四大区（`AreaName`：`陆行鸟`、`莫古力`、`猫小胖`、`豆豆柴`）分组，子项 `Group[]` 包含各服务器实时状态：
+  - `name`：服务器名称（如 `红玉海`、`旅人栈桥`）；
+  - `runing`：**注意官方字段名少一个 `n`（拼写即为 `runing`）**，`true` 表示运行中，`false` 表示维护/关闭；
+  - `isnew` / `isint`：新服 / 优待服标识；
+  - `iscreate`：是否允许创建新角色（`true`=可建角，`false`=限制建角）。
+- **`server.json` 与 `getServerStatus` 的维护状态偏差对齐（重要）**：
+  实测在国服例行全区全服维护期间（如版本更新停机窗口），CDN 上的 `server.json` 仍可能对四大区返回 `state: 1`（`is_open = true`），仅 `getServerStatus` 会将所有小服的 `runing` 置为 `false`。因此启动器拉取到 `getServerStatus` 后**必须与大区路由表做交叉对齐**：当某一 `AreaName` 下全部非占位服务器的 `runing` 均为 `false` 时，强制将该大区状态修正为 `维护中`（`is_open = false`），并禁用「启动游戏」按钮防止玩家误入报错。
+
+### 6.3 常用外链入口与「超域传送」取舍说明
+
+- **主导航与社区入口**：官方网站（`https://ff.web.sdo.com/`）、购卡充值（`https://pay.sdo.com/item/GWPAY-100001900`）、商城中心（`https://qu.sdo.com/game/1`）、活动中心、石之家社区（`https://ff14risingstones.web.sdo.com/`）、萌新招待、后勤补给站与客服中心均通过 `sharlayan-core::browser::open_external_url` 按运行环境分流打开。
+- **不内置启动器端「超域传送」**：随着国服 `7.58`（2026 年 12 月维护后）将跨大区旅行（超域传送）原生合入游戏客户端二进制，Sharlayan 有意省去旧版网页端 `datacentertravel.html` 入口，保持启动器界面精简。
