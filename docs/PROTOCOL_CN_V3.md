@@ -99,9 +99,10 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 ### 3.3 全量文件校验与首次下载清单
 
 - **全文件清单 URL**：
-  `https://v3launcher.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/client_all_files_list.dat`
-  - 首行头部：`<apppc_base_url>/<build_num>|100001900|<v3_ver>`
-  - 文件条目：`<rel_win_path>|<size_bytes>|<UPPER_HEX_MD5>`（例如 `game\ffxiv_dx11.exe|51961600|...`）
+  `https://v3launcher.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/client_all_files_list.dat`（前置壳分支对应 `https://ff.autopatch.sdo.com/v3launcher/build/791000814/8821/client-all-files-list/client_all_files_list.dat`）
+  - 首行头部：`<apppc_base_url>/<build_num>|<app_id>|<v3_ver>`
+  - 文件条目：`<rel_win_path>|<size_bytes>|<UPPER_HEX_MD5>`（例如 `game\ffxiv_dx11.exe|51961600|...` 或 `Launcher3Update\LauncherSkin3.0\images\m_def.jpg|119260|...`）
+  - **`apppc` 单文件 CDN 地址映射规则**（对照 `ClientAllFilesCheck.dll`）：将 `"{app_id}_{v3_ver}_{rel_win_path}"`（保留反斜杠 `\`）编码为 **UTF-16LE** 字节流并计算 **32 位大写十六进制 MD5** 作为远端文件名，拼接为 `<apppc_base_url>/<parent_dir_slash><UPPER_MD5_UTF16LE>`（其中 `791000814` 分支运行于 `No Auth` 直连模式，`100001900` 分支叠加下方 `v3ctrl.xml` 防盗链签名）。
 - **最新 `LocalVersion3.xml` 模板 URL**：
   `https://v3launcher.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/LocalVersion3.xml`
 
@@ -247,9 +248,9 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 | **活动话题 (`TOPICS`)** | `5310,5311,5312,5313,5316` | 同上，**必须过滤掉 `Summary == "333"` 的条目** |
 | **启动器可选背景壁纸** | `8322` | `HomeImagePath` 为 `1200×674` 高清背景原图 URL，`OutLink` 为 `128×72` 预览缩略图 URL |
 
-- **本地内置皮肤资源（只读按需加载，禁止提交入库）**：
-  - 默认 7.0 银雾海岸背景：`LauncherSkin3.0/images/m_def.jpg`（原生尺寸 `1200 × 674`，与 Sharlayan `1200 × 675` 逻辑视口 1:1 契合）；
-  - 顶栏透明底标志：`LauncherSkin3.0/images/logo.png`（`123 × 35`）。
+- **官方皮肤背景资源（运行时按需拉取缓存，禁止提交入库）**：
+  - 默认 7.0 画师视觉背景：`Launcher3Update/LauncherSkin3.0/images/m_def.jpg`（原生尺寸 `1200 × 674`，`119,260` 字节）。
+  - **无官方壳独立自动拉取机制**（`sharlayan-cn/src/news.rs`）：当玩家仅保留裸 `game/` 客户端或尚未运行过官方前置壳时，启动器按 `本地客户端目录 -> Proton Prefix -> $XDG_CACHE_HOME/sharlayan/m_def.jpg` 顺序查找；若均不存在，自动请求 `791000814/8821` 的 `client_all_files_list.dat`，按 3.3 节 `UTF-16LE MD5` 规则拼出 `apppc` 地址拉取原图，校验字节长度与大写 MD5 通过后原子写入用户缓存目录。
 
 ### 6.2 全区全服实时状态与全服维护态对齐 (`getServerStatus`)
 

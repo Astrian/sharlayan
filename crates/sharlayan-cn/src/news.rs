@@ -6,10 +6,17 @@
 //! - Topics (`CategoryCode=5310,5311,5312,5313,5316`)
 //! - Per-World status (`https://ff14act.web.sdo.com/api/serverStatus/getServerStatus`)
 
-use std::io::Read;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
+use sharlayan_core::md5::Md5Hasher;
+
+use crate::cdn_auth::CdnAuthSigner;
+use crate::updater::{build_apppc_file_url, parse_all_files_list};
 
 pub const CN_BANNER_LIST_URL: &str =
     "https://cqnews.web.sdo.com/api/news/newsList?gameCode=ff&CategoryCode=8319&pageIndex=0&pageSize=6";
@@ -19,6 +26,10 @@ pub const CN_TOPICS_LIST_URL: &str =
     "https://cqnews.web.sdo.com/api/news/newsList?gameCode=ff&CategoryCode=5310,5311,5312,5313,5316&pageIndex=0&pageSize=8";
 pub const CN_WORLD_STATUS_URL: &str =
     "https://ff14act.web.sdo.com/api/serverStatus/getServerStatus";
+pub const CN_PRE_ALL_FILES_LIST_URL: &str =
+    "https://ff.autopatch.sdo.com/v3launcher/build/791000814/8821/client-all-files-list/client_all_files_list.dat";
+pub const CN_PRE_ALL_FILES_LIST_BACKUP_URL: &str =
+    "https://fftraffic1.jijiagames.com/v3launcher/build/791000814/8821/client-all-files-list/client_all_files_list.dat";
 
 /// Primary official portal links shown in the handheld Top Bar.
 pub const PRIMARY_PORTAL_LINKS: &[(&str, &str)] = &[
@@ -363,6 +374,204 @@ fn fetch_json_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
         .map_err(|e| format!("reading {url} failed: {e}"))
 }
 
+pub fn default_m_def_cache_path() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("sharlayan/m_def.jpg"));
+    }
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/sharlayan/m_def.jpg"))
+}
+
+/// Discovers and reads the official high-key silver-mist launcher background (`LauncherSkin3.0/images/m_def.jpg`)
+/// read-only from the user's local FFXIV CN installation or XDG cache without bundling copyrighted assets in Git.
+pub fn load_local_m_def_background(
+    client_root: Option<&Path>,
+    compat_data: Option<&Path>,
+) -> Option<Vec<u8>> {
+    const REL_SKIN: &str = "LauncherSkin3.0/images/m_def.jpg";
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(root) = client_root {
+        candidates.push(root.join(REL_SKIN));
+        if let Some(parent) = root.parent() {
+            candidates.push(parent.join(REL_SKIN));
+        }
+    }
+    if let Some(cd) = compat_data {
+        let drive_c = if cd.ends_with("pfx") {
+            cd.join("drive_c")
+        } else {
+            cd.join("pfx/drive_c")
+        };
+        candidates.push(drive_c.join("FF14").join(REL_SKIN));
+        candidates.push(
+            drive_c
+                .join("Program Files/上海数龙科技有限公司/最终幻想XIV")
+                .join(REL_SKIN),
+        );
+        candidates.push(
+            drive_c
+                .join("Program Files (x86)/上海数龙科技有限公司/最终幻想XIV")
+                .join(REL_SKIN),
+        );
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(
+            home.join(".local/share/ff14-cn/pfx/drive_c/Program Files/上海数龙科技有限公司/最终幻想XIV")
+                .join(REL_SKIN),
+        );
+    }
+    if let Some(cache_path) = default_m_def_cache_path() {
+        candidates.push(cache_path);
+    }
+
+    for path in candidates {
+        if let Ok(bytes) = fs::read(&path) {
+            if bytes.len() > 512 {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Loads `m_def.jpg` locally (`< 1ms`), or automatically downloads, MD5-verifies, and caches it
+/// from Shengqu's `791000814/8821` launcher manifest when no official launcher shell is installed.
+pub fn load_or_fetch_m_def_background(
+    client_root: Option<&Path>,
+    compat_data: Option<&Path>,
+) -> Option<Vec<u8>> {
+    if let Some(local) = load_local_m_def_background(client_root, compat_data) {
+        return Some(local);
+    }
+
+    let bytes = fetch_remote_m_def_background().ok()?;
+    if let Some(cache_path) = default_m_def_cache_path() {
+        let _ = write_atomic_cache_file(&cache_path, &bytes);
+    }
+    Some(bytes)
+}
+
+/// Fetches and MD5-verifies `LauncherSkin3.0/images/m_def.jpg` directly from Shengqu's `791000814/8821` CDN.
+pub fn fetch_remote_m_def_background() -> Result<Vec<u8>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(12))
+        .build();
+
+    let manifest_text = fetch_json_text(&agent, CN_PRE_ALL_FILES_LIST_URL)
+        .or_else(|_| fetch_json_text(&agent, CN_PRE_ALL_FILES_LIST_BACKUP_URL))?;
+    let manifest = parse_all_files_list(&manifest_text)?;
+
+    let entry = manifest
+        .files
+        .iter()
+        .find(|f| f.rel_path.ends_with("LauncherSkin3.0/images/m_def.jpg"))
+        .ok_or_else(|| "m_def.jpg entry not found in 791000814 manifest".to_string())?;
+
+    let primary_url = build_apppc_file_url(
+        &manifest.apppc_base_url,
+        &manifest.app_id,
+        &manifest.v3_version,
+        &entry.rel_path,
+    );
+    let backup_url = primary_url.replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
+    let mut url_candidates = vec![primary_url.clone()];
+    if backup_url != primary_url {
+        url_candidates.push(backup_url);
+    }
+
+    // 1. `791000814` on `ff.autopatch.sdo.com` runs in `No Auth` mode (direct GET without Wangsu prefix)
+    let mut last_err = String::from("no candidate URLs attempted");
+    for raw_url in &url_candidates {
+        match download_and_verify_asset(&agent, None, raw_url, entry.size, &entry.md5_upper) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => last_err = err,
+        }
+    }
+
+    // 2. Fallback to `v3ctrl.xml` signed GET if CDN ever enables Wangsu anti-leech on `791000814`
+    if let Ok(signers) = CdnAuthSigner::fetch_launcher_shell_signers(&agent) {
+        for signer in &signers {
+            for raw_url in &url_candidates {
+                match download_and_verify_asset(
+                    &agent,
+                    Some(signer),
+                    raw_url,
+                    entry.size,
+                    &entry.md5_upper,
+                ) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(err) => last_err = err,
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn download_and_verify_asset(
+    agent: &ureq::Agent,
+    signer: Option<&CdnAuthSigner>,
+    raw_url: &str,
+    expected_size: u64,
+    expected_md5_upper: &str,
+) -> Result<Vec<u8>, String> {
+    let resp = if let Some(s) = signer {
+        let signed = s.sign_url_now(raw_url)?;
+        let mut req = agent.get(&signed.url);
+        if let Some(ref referer) = signed.referer {
+            req = req.set("Referer", referer);
+        }
+        req.call()
+    } else {
+        agent.get(raw_url).call()
+    }
+    .map_err(|e| match e {
+        ureq::Error::Status(code, _) => format!("m_def.jpg GET returned HTTP {code}"),
+        ureq::Error::Transport(t) => format!("m_def.jpg transport error: {:?}", t.kind()),
+    })?;
+
+    let mut bytes = Vec::with_capacity((expected_size as usize).min(2 * 1024 * 1024));
+    resp.into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading m_def.jpg stream failed: {e}"))?;
+
+    if bytes.len() as u64 != expected_size {
+        return Err(format!(
+            "m_def.jpg size mismatch: expected {expected_size}, got {}",
+            bytes.len()
+        ));
+    }
+    let actual_md5 = Md5Hasher::digest_upper_hex(&bytes);
+    if !actual_md5.eq_ignore_ascii_case(expected_md5_upper.trim()) {
+        return Err(format!(
+            "m_def.jpg MD5 mismatch: expected {expected_md5_upper}, got {actual_md5}"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write_atomic_cache_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating cache dir {}: {e}", parent.display()))?;
+    }
+    let tmp = dest.with_extension(format!("jpg.tmp.{}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| format!("failed creating temp cache file: {e}"))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("failed writing temp cache file: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("failed syncing temp cache file: {e}"))?;
+    drop(f);
+    fs::rename(&tmp, dest).map_err(|e| format!("failed committing cached m_def.jpg: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +594,14 @@ mod tests {
         assert_eq!(groups[0].area_name, "陆行鸟");
         assert_eq!(groups[0].worlds[0].name, "拉诺西亚");
         assert_eq!(groups[0].worlds[0].tier_label(), "优待");
+    }
+
+    #[test]
+    #[ignore = "requires live Shengqu CDN network access"]
+    fn live_fetches_official_m_def_background_and_verifies_md5() {
+        let bytes = fetch_remote_m_def_background().expect("live m_def.jpg fetch should succeed");
+        assert!(bytes.len() > 50_000, "unexpectedly small m_def.jpg: {}", bytes.len());
+        // Verify JPEG SOI (`FF D8 FF`)
+        assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
     }
 }

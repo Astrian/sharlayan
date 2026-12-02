@@ -15,6 +15,7 @@ sharlayan-core = { path = "../sharlayan-core" }
 sharlayan-cn = { path = "../sharlayan-cn" }
 sharlayan-lan-auth = { path = "../sharlayan-lan-auth" }
 iced.workspace = true
+image.workspace = true
 libc.workspace = true
 qrcode.workspace = true
 serde.workspace = true

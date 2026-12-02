@@ -43,13 +43,13 @@ Bazzite 根分区只读且默认未安装 `systemd-devel`（无 `libudev.h`）�
 
 | 文件路径 | 修改场景 | 注意事项 |
 | :--- | :--- | :--- |
-| `ui/theme.rs` | 修改色板（`PaletteTokens::light` / `dark`）、圆角、字号阶梯、顶底栏高度、手柄 Focus Ring 描边与阴影 | 逻辑画布基准为 `1200 × 675`（`gamescope` 下按 `1.6x` 渲染为 `1920 × 1080`；KDE 桌面窗口模式下需扣除系统标题栏与任务栏高度，控件纵向尺寸不宜过度撑满） |
-| `ui/focus.rs` | 调整十字键 / 左摇杆在各区域的上下左右跳转路径 | 全文件均为无副作用纯函数（`next_login_focus`、`next_dashboard_focus` 等），可直接按网格直觉增删 `FocusId` 分支 |
-| `ui/views/login.rs` | 调整类 YouTube TV 双栏登录页（叨鱼扫码、手机浏览器 SAS 配对、掌机表单） | 仅接收只读 Props 并返回 `Element<UiMessage>`，严禁在视图函数内发起 I/O |
-| `ui/views/dashboard.rs` | 调整顶栏外链入口、左侧活动轮播与 `NEWS / TOPICS` 列表、右侧四大区及小服状态列表 | 横幅图片建议使用 `ContentFit::Contain` 搭配深色底衬，避免裁切官方活动文字 |
-| `ui/views/bottom_bar.rs` | 调整底部通栏（左侧账号胶囊、右侧更新进度、大区选择器与右下角满高直角「启动游戏」主按钮） | 主按钮圆角固定传 `0.0` 以贴合屏幕最右下角 |
-| `ui/views/modals.rs` | 调整账号退出气泡、大区切换浮层与「设置与校验」抽屉 | 新建浮层时同步在 `focus.rs` 中为其建立独立焦点闭环，按 `B` 键关闭并归还焦点 |
-| `ui/app.rs` | 编排异步状态机、自动更新流水线与进程退出交接 | **所有同步网络/磁盘调用必须经由 `perform_blocking` 在独立 OS 线程执行**，切勿直接放进 `Task::perform(async move { ... })` 阻塞 `futures-executor` |
+| `ui/theme.rs` | 修改色板（`PaletteTokens::light` / `dark`）、圆角、字号阶梯、底栏宽高与 `with_focus_outline` 描边 | 逻辑画布基准为 `960 × 540`（`gamescope` 下按 `@2x` 整数缩放至 `1920 × 1080`）；`with_focus_outline` 恒定占用 `4px` 外扩边距，外层间距需同步扣除 `FOCUS_OUTLINE_BLEED` |
+| `ui/focus.rs` | 调整十字键 / 左摇杆在登录页、三栏内容区与悬浮底栏的漫游路径及 `LT / RT` 快捷跳转 | 全文件均为无副作用纯函数（`next_login_focus`、`next_dashboard_focus`、`bottom_bar_trigger_jump`），可直接按网格直觉增删 `FocusId` 分支 |
+| `ui/qr_render.rs` | 调整二维码像素倍率或主界面 `944 × 60` 悬浮底栏的壁纸预模糊毛玻璃参数 | 底栏毛玻璃目前按 `1920 × 1080`（`16:9`）坐标预裁切并自带抗锯齿圆角 Alpha，无需运行时 GPU 多通道渲染 |
+| `ui/views/login.rs` | 调整《使用前须知》及三模登录页（叨鱼扫码、手机浏览器 4 位 SAS 配对、虚拟键盘向导与底部手柄提示栏） | 仅接收只读 Props 并返回 `Element<UiMessage>`，严禁在视图函数内发起 I/O |
+| `ui/views/dashboard.rs` | 调整主界面 `news`（资讯轮播）、`systemstat`（全服状态与进入大区切换）、`pref`（快速/深度校验与外观设置）三栏视图 | 上方内容区控制在 `y < 468` 且左置留白，避免遮挡右侧立绘或穿入底栏毛玻璃区域 |
+| `ui/views/bottom_bar.rs` | 调整 `944 × 60` 悬浮圆角底栏（左侧脱敏账号+登出、中间 `L1/R1` 三栏切换与大区绿黄红状态条、右侧主按钮与实时字节下载进度） | 新增 `Noto Serif SC Bold` 衬线字形时，需同步更新 `assets/fonts/NotoSerifSC-Bold-Subset.ttf` 静态 `glyf` 子集 |
+| `ui/app.rs` | 编排异步状态机、实时字节进度更新流水线、输入框编辑态解耦与进程退出交接 | **所有同步网络/磁盘调用必须经由 `perform_blocking` 在独立 OS 线程执行**，切勿直接放进 `Task::perform(async move { ... })` 阻塞 `futures-executor` |
 
 ---
 
@@ -136,6 +136,11 @@ ssh <user>@<handheld-ip> "rm -f /tmp/sharlayan_check.png"
    - 确认可执行文件同级存在 `lan-auth-dist/index.html`（或已设置 `SHARLAYAN_LAN_WEB_DIST`）；自定义元素内部渲染务必使用 `src/render.ts` 的 `renderLightDom` 隔离父子 `applyDiff`。
 4. **例行维护期间 `server.json` 仍显示大区开放**：
    - 国服停机维护时 `server.json` 的 `state` 常保持 `1`，需依赖 `getServerStatus` 小服全灭状态自动将大区修正为 `维护中`。
+5. **Figma 导出 SVG 渲染成实心灰块或衬线标题显示豆腐块（`[][]`）**：
+   - Figma 组件集导出的 SVG 若带画板/组件框背板 `<rect>`，在 `iced` 设置单色着色（`svg::Style { color: Some(...) }`）时会将整张矩形染成实心色块；入库前务必确认 `assets/icons/*.svg` 仅含纯 `<path>` 轮廓。
+   - `iced 0.13`（`swash 0.1`）无法光栅化系统 `NotoSerifCJK-VF.ttc` 的 `CFF2` 轮廓；若界面新增了 `FONT_SERIF_BOLD` 或 `FONT_SANS_ITALIC` 中文字符，必须重新生成对应的静态 `glyf` TrueType 子集字体。
+6. **非 `16:9` 屏幕或缩放窗口下的潜在错位（已知待办）**：
+   - 当前 `960 × 540` 画布及底栏毛玻璃预裁剪切片面向 `16:9` 全屏掌机环境（如 ROG Ally X `1920 × 1080`）；在 `16:10` 屏幕（如 Steam Deck `1280 × 800`）或高度被系统栏压缩的窗口化环境中可能出现纵向偏移或毛玻璃背景错位，待主界面三栏定稿后统一做等比视口适配。
 
 ---
 

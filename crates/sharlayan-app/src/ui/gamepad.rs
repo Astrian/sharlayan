@@ -14,13 +14,15 @@ use crate::ui::focus::FocusDir;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GamepadAction {
     Move(FocusDir),
-    Confirm,     // Xbox A (South)
-    Back,        // Xbox B (East)
-    ShortcutX,   // Xbox X (West)
-    ShortcutY,   // Xbox Y (North)
-    BumperLeft,  // LB
-    BumperRight, // RB
-    Menu,        // Start / Menu (≡)
+    Confirm,      // Xbox A (South)
+    Back,         // Xbox B (East)
+    ShortcutX,    // Xbox X (West)
+    ShortcutY,    // Xbox Y (North)
+    BumperLeft,   // LB (L1)
+    BumperRight,  // RB (R1)
+    TriggerLeft,  // LT (L2)
+    TriggerRight, // RT (R2)
+    Menu,         // Start / Menu (≡)
 }
 
 #[cfg(target_os = "linux")]
@@ -36,6 +38,8 @@ mod linux_evdev {
     const BTN_WEST: u16 = 0x133;  // X
     const BTN_TL: u16 = 0x136;    // LB
     const BTN_TR: u16 = 0x137;    // RB
+    const BTN_TL2: u16 = 0x138;   // Digital LT
+    const BTN_TR2: u16 = 0x139;   // Digital RT
     const BTN_START: u16 = 0x13b; // Menu
 
     const BTN_DPAD_UP: u16 = 0x220;
@@ -45,6 +49,10 @@ mod linux_evdev {
 
     const ABS_X: u16 = 0x00;
     const ABS_Y: u16 = 0x01;
+    const ABS_Z: u16 = 0x02;     // Analog LT (`xpad` / InputPlumber)
+    const ABS_RZ: u16 = 0x05;    // Analog RT (`xpad` / InputPlumber)
+    const ABS_GAS: u16 = 0x09;   // Analog RT (HID / Bluetooth)
+    const ABS_BRAKE: u16 = 0x0a; // Analog LT (HID / Bluetooth)
     const ABS_HAT0X: u16 = 0x10;
     const ABS_HAT0Y: u16 = 0x11;
 
@@ -83,10 +91,16 @@ mod linux_evdev {
         fd: RawFd,
         abs_x: InputAbsInfo,
         abs_y: InputAbsInfo,
+        abs_z: InputAbsInfo,
+        abs_rz: InputAbsInfo,
+        abs_brake: InputAbsInfo,
+        abs_gas: InputAbsInfo,
         stick_dir_x: i8,
         stick_dir_y: i8,
         hat_dir_x: i8,
         hat_dir_y: i8,
+        lt_pressed: bool,
+        rt_pressed: bool,
     }
 
     impl Drop for PadDevice {
@@ -253,9 +267,17 @@ mod linux_evdev {
 
         let mut abs_x = InputAbsInfo::default();
         let mut abs_y = InputAbsInfo::default();
+        let mut abs_z = InputAbsInfo::default();
+        let mut abs_rz = InputAbsInfo::default();
+        let mut abs_brake = InputAbsInfo::default();
+        let mut abs_gas = InputAbsInfo::default();
         unsafe {
             let _ = libc::ioctl(fd, eviocgabs(ABS_X as u32), &mut abs_x);
             let _ = libc::ioctl(fd, eviocgabs(ABS_Y as u32), &mut abs_y);
+            let _ = libc::ioctl(fd, eviocgabs(ABS_Z as u32), &mut abs_z);
+            let _ = libc::ioctl(fd, eviocgabs(ABS_RZ as u32), &mut abs_rz);
+            let _ = libc::ioctl(fd, eviocgabs(ABS_BRAKE as u32), &mut abs_brake);
+            let _ = libc::ioctl(fd, eviocgabs(ABS_GAS as u32), &mut abs_gas);
         }
         if abs_x.maximum <= abs_x.minimum || abs_y.maximum <= abs_y.minimum {
             unsafe {
@@ -264,7 +286,7 @@ mod linux_evdev {
             return None;
         }
 
-        // Seed initial stick state so a resting stick offset at startup never triggers a phantom move
+        // Seed initial stick & trigger state so resting offsets never trigger phantom actions
         let init_sx = {
             let d = normalize_axis(abs_x.value, &abs_x);
             if d == 99 { 0 } else { d }
@@ -273,16 +295,43 @@ mod linux_evdev {
             let d = normalize_axis(abs_y.value, &abs_y);
             if d == 99 { 0 } else { d }
         };
+        let init_lt = normalize_trigger(abs_z.value, &abs_z)
+            .or_else(|| normalize_trigger(abs_brake.value, &abs_brake))
+            .unwrap_or(false);
+        let init_rt = normalize_trigger(abs_rz.value, &abs_rz)
+            .or_else(|| normalize_trigger(abs_gas.value, &abs_gas))
+            .unwrap_or(false);
 
         Some(PadDevice {
             fd,
             abs_x,
             abs_y,
+            abs_z,
+            abs_rz,
+            abs_brake,
+            abs_gas,
             stick_dir_x: init_sx,
             stick_dir_y: init_sy,
             hat_dir_x: 0,
             hat_dir_y: 0,
+            lt_pressed: init_lt,
+            rt_pressed: init_rt,
         })
+    }
+
+    fn normalize_trigger(val: i32, info: &InputAbsInfo) -> Option<bool> {
+        if info.maximum <= info.minimum {
+            return None;
+        }
+        let span = (info.maximum as i64 - info.minimum as i64).max(1);
+        let pct = ((val as i64 - info.minimum as i64) * 100) / span;
+        if pct >= 45 {
+            Some(true)
+        } else if pct <= 20 {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     fn normalize_axis(val: i32, info: &InputAbsInfo) -> i8 {
@@ -337,6 +386,8 @@ mod linux_evdev {
                     BTN_NORTH => Some(GamepadAction::ShortcutY),
                     BTN_TL => Some(GamepadAction::BumperLeft),
                     BTN_TR => Some(GamepadAction::BumperRight),
+                    BTN_TL2 => Some(GamepadAction::TriggerLeft),
+                    BTN_TR2 => Some(GamepadAction::TriggerRight),
                     BTN_START => Some(GamepadAction::Menu),
                     BTN_DPAD_UP => {
                         *held_dir = Some((FocusDir::Up, now, now));
@@ -449,6 +500,32 @@ mod linux_evdev {
                             None
                         }
                     }
+                }
+                ABS_Z | ABS_BRAKE => {
+                    let info = if ev.code == ABS_Z {
+                        &dev.abs_z
+                    } else {
+                        &dev.abs_brake
+                    };
+                    let state = normalize_trigger(ev.value, info)?;
+                    if state == dev.lt_pressed {
+                        return None;
+                    }
+                    dev.lt_pressed = state;
+                    state.then_some(GamepadAction::TriggerLeft)
+                }
+                ABS_RZ | ABS_GAS => {
+                    let info = if ev.code == ABS_RZ {
+                        &dev.abs_rz
+                    } else {
+                        &dev.abs_gas
+                    };
+                    let state = normalize_trigger(ev.value, info)?;
+                    if state == dev.rt_pressed {
+                        return None;
+                    }
+                    dev.rt_pressed = state;
+                    state.then_some(GamepadAction::TriggerRight)
                 }
                 _ => None,
             },

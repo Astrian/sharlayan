@@ -6,12 +6,11 @@
 pub mod bottom_bar;
 pub mod dashboard;
 pub mod login;
-pub mod modals;
 
-use iced::widget::{container, text};
-use iced::{Background, Border, Color, Element, Padding};
+use iced::widget::{container, svg, text};
+use iced::{Background, Border, Color, Element, Length, Padding};
 
-use crate::ui::focus::{FocusId, LoginRailItem};
+use crate::ui::focus::{DashboardTab, LoginRailItem};
 use crate::ui::gamepad::GamepadAction;
 use crate::ui::theme::{gamepad_badge_style, PaletteTokens, FONT_XS, RADIUS_PILL};
 
@@ -21,40 +20,47 @@ pub enum UiMessage {
     Tick250ms,
     Gamepad(GamepadAction),
 
+    // --- First-Run Disclaimer (`Good-to-know`) ---
+    AcceptDisclaimer,
+
     // --- Login Screen ---
     SelectLoginRail(LoginRailItem),
+    SkipLoginForNow,
     RefreshDaoyuQr,
     RefreshLanQr,
     LocalAccountChanged(String),
     LocalSecretChanged(String),
-    FocusLocalInput(FocusId),
+    FocusLocalInput,
+    PointerFocusedInput,
+    PointerClickedOutsideInput,
+    QuickTypeIntoInput(String),
+    CapturedArrowLeftInInput,
+    ExitInputEditingOrBack,
     SubmitLocalForm,
-    BackFromSecondaryOtp,
+    SwitchPushToPassword,
+    BackLoginStep,
 
-    // --- Main Dashboard: Top Bar & Links ---
+    // --- Main Dashboard: Links, News & Worlds ---
     OpenExternalUrl(String),
-    ToggleSettingsModal,
-    CloseActiveModal,
-
-    // --- Main Dashboard: News & Worlds ---
-    PrevBanner,
     NextBanner,
     SelectNewsTab(usize),
     SelectWorldAreaTab(usize),
+    SelectDataCenter(String),
     RefreshDashboardData,
 
-    // --- Main Dashboard: Bottom Bar ---
-    ToggleAccountPopover,
+    // --- Main Dashboard: Floating Bottom Bar (`58:3045`) ---
+    SelectDashboardTab(DashboardTab),
+    PrevDashboardTab,
+    NextDashboardTab,
     ConfirmLogout,
-    ToggleAreaPopover,
-    SelectDataCenter(String),
     StartGamePressed,
 
-    // --- Settings & Client Integrity ---
+    // --- Settings & Client Integrity (`pref` tab) ---
     StartVerify { deep_and_repair: bool },
     ToggleDarkMode,
 
     // --- Background Async Completions ---
+    MDefBackgroundLoaded(Option<(Vec<u8>, Option<iced::widget::image::Handle>)>),
     BootstrapLoaded {
         routes: Result<Vec<sharlayan_core::region::DataCenterRoute>, String>,
         feed: Result<sharlayan_cn::news::CnLauncherFeed, String>,
@@ -66,8 +72,10 @@ pub enum UiMessage {
     },
     DaoyuQrReady(Result<sharlayan_cn::auth::QrLoginChallenge, String>),
     DaoyuQrPolled(Result<sharlayan_cn::auth::LoginPollOutcome, String>),
-    LocalLoginFinished(Result<LocalAuthStepResult, String>),
-    AutoPatchProgress(String),
+    LocalAccountStepFinished(Result<LocalAccountStepOutcome, String>),
+    LocalPushPolled(Result<sharlayan_cn::auth::LoginPollOutcome, String>),
+    LocalPasswordStepFinished(Result<LocalPasswordStepOutcome, String>),
+    AutoPatchStage(sharlayan_cn::updater::PatchStageProgress),
     AutoPatchFinished(Result<(String, String), String>),
     VerifyFinished(Result<String, String>),
     MintTicketAndExitFinished(
@@ -82,12 +90,91 @@ pub enum UiMessage {
 }
 
 #[derive(Debug, Clone)]
-pub enum LocalAuthStepResult {
+pub enum LocalAccountStepOutcome {
+    PushSent(sharlayan_cn::auth::PushLoginChallenge),
+    ProceedToPassword,
+}
+
+#[derive(Debug, Clone)]
+pub enum LocalPasswordStepOutcome {
     Authenticated(sharlayan_core::config::SavedAuthSession),
-    NeedSecondaryOtp {
-        pending: sharlayan_cn::auth::PendingSecondaryOtp,
-        prompt: String,
-    },
+    BlockedRiskControl,
+}
+
+/// Embedded SVG icon assets exported from the Figma `components` library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgIcon {
+    PhoneLockLine,
+    QrScanLine,
+    KeyboardBoxLine,
+    DaoyuConfirmPhone,
+    LanAwaitHourglass,
+    LogoutBoxRLine,
+    FileList3Line,
+    PulseLine,
+    Settings3Line,
+    ControllerAOutline,
+    ControllerBOutline,
+    ControllerOptionsOutline,
+    ControllerDpadVerticalOutline,
+    ControllerDpadLeftOutline,
+    ControllerL1Outline,
+    ControllerR1Outline,
+}
+
+impl SvgIcon {
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::PhoneLockLine => include_bytes!("../../../assets/icons/phone_lock_line.svg"),
+            Self::QrScanLine => include_bytes!("../../../assets/icons/qr_scan_line.svg"),
+            Self::KeyboardBoxLine => include_bytes!("../../../assets/icons/keyboard_box_line.svg"),
+            Self::DaoyuConfirmPhone => {
+                include_bytes!("../../../assets/icons/daoyu_confirm_phone.svg")
+            }
+            Self::LanAwaitHourglass => {
+                include_bytes!("../../../assets/icons/lan_await_hourglass.svg")
+            }
+            Self::LogoutBoxRLine => include_bytes!("../../../assets/icons/logout_box_r_line.svg"),
+            Self::FileList3Line => include_bytes!("../../../assets/icons/file_list_3_line.svg"),
+            Self::PulseLine => include_bytes!("../../../assets/icons/pulse_line.svg"),
+            Self::Settings3Line => include_bytes!("../../../assets/icons/settings_3_line.svg"),
+            Self::ControllerAOutline => {
+                include_bytes!("../../../assets/icons/controller_a_outline.svg")
+            }
+            Self::ControllerBOutline => {
+                include_bytes!("../../../assets/icons/controller_b_outline.svg")
+            }
+            Self::ControllerOptionsOutline => {
+                include_bytes!("../../../assets/icons/controller_options_outline.svg")
+            }
+            Self::ControllerDpadVerticalOutline => {
+                include_bytes!("../../../assets/icons/controller_dpad_vertical_outline.svg")
+            }
+            Self::ControllerDpadLeftOutline => {
+                include_bytes!("../../../assets/icons/controller_dpad_left_outline.svg")
+            }
+            Self::ControllerL1Outline => {
+                include_bytes!("../../../assets/icons/controller_l1_outline.svg")
+            }
+            Self::ControllerR1Outline => {
+                include_bytes!("../../../assets/icons/controller_r1_outline.svg")
+            }
+        }
+    }
+}
+
+/// Renders an embedded [`SvgIcon`] at fixed logical pixel dimensions with optional monochrome tinting.
+pub fn svg_icon<'a>(
+    icon: SvgIcon,
+    width: f32,
+    height: f32,
+    tint: Option<Color>,
+) -> Element<'a, UiMessage> {
+    svg(svg::Handle::from_memory(icon.bytes()))
+        .width(Length::Fixed(width))
+        .height(Length::Fixed(height))
+        .style(move |_theme, _status| svg::Style { color: tint })
+        .into()
 }
 
 /// Renders a compact controller glyph pill such as `A`, `B`, `X`, `LB`, `RB`, or `≡`.

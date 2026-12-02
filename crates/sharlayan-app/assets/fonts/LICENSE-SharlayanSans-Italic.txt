@@ -1,0 +1,10 @@
+SharlayanSans-Italic-Subset.ttf
+Derived from Droid Sans Fallback (`DroidSansFallbackFull.ttf`), Copyright (C) 2008 The Android Open Source Project.
+Licensed under the Apache License, Version 2.0 (matching the Sharlayan workspace `MIT OR Apache-2.0` license).
+https://www.apache.org/licenses/LICENSE-2.0
+
+Note: Linux CJK system fonts (`MiSans`, `Noto Sans CJK SC`) do not ship dedicated
+Italic font faces, and `iced 0.13` (`cosmic-text 0.12`) does not automatically
+enable `FAKE_ITALIC` skew for CJK fallback faces. This tiny static TrueType (`glyf`)
+subset shears the required UI glyphs by 14 degrees so italic Chinese UI copy renders
+crisply across all Linux handhelds.

@@ -19,6 +19,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const CN_V3CTRL_XML_URL: &str =
     "https://downloader.dorado.sdo.com/v3launcher/100001900/v3ctrl.xml";
+/// Shared Shengqu V3 launcher-shell CDN auth block ID inside `100001900/v3ctrl.xml` (from `ClientAllFilesCheck.dll`).
+pub const CN_LAUNCHER_SHELL_AUTH_ID: &str = "791000827";
 
 /// Public key SPKI embedded in official `NewVersionCenter.dll` (`0x10313048..0x10313124`).
 const V3CTRL_PUBLIC_SPKI_B64: &str = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCbHyTRH+DWw75sjRijIHobLf2rMNE3ob36WrpZePKU8V9ePQlLXvCVCQq4uFSF2KDtJwm9IBoSHzka36c38yMfYk/+FO/uIjcWOhgyzGbDajHQqtsKSTGqCWuoDdJiBDdb/fAVyvUToTaRFwpc8hYLn62iO8zhpevAa4tWgHDPFwIDAQAB";
@@ -38,7 +40,7 @@ impl fmt::Debug for SignedCdnRequest {
     }
 }
 
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct CdnAuthSigner {
     auth_type: u8,
     cdn_key: String,
@@ -57,6 +59,30 @@ impl fmt::Debug for CdnAuthSigner {
 impl CdnAuthSigner {
     /// Fetches `v3ctrl.xml` and initializes a `CdnAuthSigner` for `game_id` (`"100001900"`).
     pub fn fetch_for_game(agent: &ureq::Agent, game_id: &str) -> Result<Self, String> {
+        let text = Self::fetch_v3ctrl_xml_text(agent)?;
+        Self::from_v3ctrl_xml(&text, game_id)
+    }
+
+    /// Fetches `100001900/v3ctrl.xml` and returns candidate signers (`791000827` launcher shell + `100001900` game)
+    /// for standalone `791000814/8821` launcher assets such as `m_def.jpg`.
+    pub fn fetch_launcher_shell_signers(agent: &ureq::Agent) -> Result<Vec<Self>, String> {
+        let text = Self::fetch_v3ctrl_xml_text(agent)?;
+        let mut signers = Vec::with_capacity(2);
+        if let Ok(s) = Self::from_v3ctrl_xml(&text, CN_LAUNCHER_SHELL_AUTH_ID) {
+            signers.push(s);
+        }
+        if let Ok(s) = Self::from_v3ctrl_xml(&text, crate::CN_GAME_APP_ID) {
+            if !signers.contains(&s) {
+                signers.push(s);
+            }
+        }
+        if signers.is_empty() {
+            return Err("no usable <game> auth block found in v3ctrl.xml".to_string());
+        }
+        Ok(signers)
+    }
+
+    fn fetch_v3ctrl_xml_text(agent: &ureq::Agent) -> Result<String, String> {
         let resp = agent
             .get(CN_V3CTRL_XML_URL)
             .timeout(Duration::from_secs(15))
@@ -68,8 +94,7 @@ impl CdnAuthSigner {
             .take(512 * 1024)
             .read_to_end(&mut raw_bytes)
             .map_err(|e| format!("failed reading v3ctrl.xml body: {e}"))?;
-        let text = String::from_utf8_lossy(&raw_bytes);
-        Self::from_v3ctrl_xml(&text, game_id)
+        Ok(String::from_utf8_lossy(&raw_bytes).into_owned())
     }
 
     /// Parses `v3ctrl.xml` (tolerating GBK XML prolog) and extracts signing parameters for `game_id`.

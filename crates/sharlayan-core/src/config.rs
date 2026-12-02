@@ -17,6 +17,8 @@ pub struct LauncherConfig {
     pub selected_area_id: Option<String>,
     #[serde(default)]
     pub dark_mode: bool,
+    #[serde(default)]
+    pub disclaimer_accepted: bool,
 }
 
 impl LauncherConfig {

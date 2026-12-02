@@ -1,0 +1,9 @@
+Noto Serif SC (Bold UI Subset)
+Copyright 2014-2026 Adobe (http://www.adobe.com/), Google LLC.
+Licensed under the SIL Open Font License, Version 1.1.
+https://openfontlicense.org/open-font-license-official-text/
+
+Note: Fedora / Bazzite ships NotoSerifCJK-VF.ttc as an OpenType CFF2 variable
+font, which swash 0.1.x (used by iced 0.13 / cosmic-text 0.12) does not yet
+rasterize. This static TrueType (`glyf`) subset provides crisp serif display
+headings across all Linux handhelds without CFF2 tofu fallback.

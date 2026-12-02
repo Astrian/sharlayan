@@ -131,25 +131,35 @@
 2. **GUI 子进程（`iced 0.13` + `wgpu`）**：负责登录、资讯浏览、大区选择与补丁更新。当玩家按下 `[A] 启动游戏` 时，先用本地持久化会话向盛趣 CAS 换取**全新单次登录 `ticket`**，将启动参数写入 `0600` 权限临时交接文件后**进程 100% 退出**，彻底释放 GPU/Wayland/evdev 资源。
 3. **交接与闭环回收**：父进程读取交接文件后**第一时间 `unlink` 删除磁盘文件**并擦除内存敏感凭据，拉起 Proton 内的瞬态 `SdoComBridge.exe` 与 `ffxiv_dx11.exe`；当玩家退出游戏后，父进程自动重新拉起 GUI 子进程（若玩家主动关闭启动器窗口则父进程直接退出）。
 
-### 5.2 面向手工微调的模块化 UI 分层与异步铁律
+### 5.2 面向手工微调的模块化 UI 分层、静态字体子集与异步铁律
 
 为适应 Bazzite 不可变系统（宿主机默认无 `systemd-devel`/`libudev.h` 及 GTK `.pc` 开发头文件）并保持极低耦合的可手改体验，GUI 选用纯 Rust 可离线编译的 `iced 0.13`：
 
 - **职责切分（`crates/sharlayan-app/src/ui/`）**：
-  - `theme.rs`：集中管理语义化 `PaletteTokens`（浅色/深色）、`1200 × 675` 逻辑视口尺寸（`gamescope` 下按 `1.6x` 映射至 `1920 × 1080`）、字号阶梯与 Focus Ring 组件样式；
-  - `focus.rs`：纯函数实现的 2D 十字键/摇杆焦点状态转移图（登录左栏、顶栏、Banner/资讯列表、全服状态 Tab、底栏与三类浮层抽屉各自独立闭环）；
-  - `views/{login,dashboard,bottom_bar,modals}.rs`：零网络/磁盘副作用的纯视图渲染函数；
-  - `app.rs`：状态机编排、异步任务与防抖调度。
+  - `theme.rs`：集中管理语义化 `PaletteTokens`（浅色/深色）、`960 × 540` 逻辑画布（在 `1920 × 1080` `gamescope` 下按 `@2x` 整数倍率映射）、字号阶梯、悬浮磨砂底栏样式，以及零布局位移 `outline-2 outline-offset-2 outline-accent` 包装器（`with_focus_outline`，恒定预留 `4px` 外扩边距防止焦点切换抖动）；
+  - `focus.rs`：纯函数实现的 2D 十字键/摇杆焦点状态转移图（首次运行须知页、三模登录左栏与向导表单、主界面三栏内容区及悬浮底栏全可点击元素漫游、底栏 `LT / RT` 扳机隐藏跳转）；
+  - `qr_render.rs`：高清无白边整数倍 RGBA 二维码渲染，以及基于 `m_def.jpg` 底部切片预模糊合成的 `944 × 60`（`1888 × 120 @2x`）抗锯齿圆角磨砂玻璃贴图生成；
+  - `views/{login,dashboard,bottom_bar}.rs`：零网络/磁盘副作用的纯视图渲染函数，覆盖首次运行《使用前须知》、10 状态登录流程、主界面 `news / systemstat / pref` 三栏视图（进入大区切换内聚于服务器状态页）与悬浮磨砂底栏（`启动游戏 / 前往登录 / 还没开门 / 请稍等 / 实时字节与 ETA 进度条`）；
+  - `app.rs`：状态机编排、预汇总 `FileList.dat` 总字节数的实时流式下载进度管道（`execute_cn_update_plan_with_stats`）、输入框焦点解耦与进程交接。
+- **内嵌静态 TrueType（`glyf`）字体子集**：
+  - Bazzite / Fedora 系统自带的 `NotoSerifCJK-VF.ttc` 采用 OpenType `CFF2` 可变轮廓，`iced 0.13` 底层 `swash 0.1` 尚不支持光栅化 `CFF2`（会回退成豆腐块）；同时 Linux 中文字体普遍缺失独立斜体字重。
+  - 项目内嵌两份轻量静态 `glyf` 字体子集：`NotoSerifSC-Bold-Subset.ttf`（SIL OFL 1.1，用于标题与底栏主按钮衬线粗体）与 `SharlayanSans-Italic-Subset.ttf`（Apache 2.0，由 `DroidSansFallbackFull.ttf` 经 14° 几何斜切生成，用于中文斜体排版）。
 - **阻塞 I/O 线程隔离铁律（`perform_blocking`）**：未启用 `tokio` 时 `iced` 默认使用 `futures-executor` 线程池；若在 `Task::perform(async move { ... })` 内直接执行 `ureq` 同步 HTTP 请求或大文件校验，会占满执行器工作线程并饿死并发任务（例如首屏 Bootstrap 阻塞叨鱼二维码拉取）。所有同步网络/磁盘操作必须通过 `std::thread::spawn` + `oneshot::channel` 桥接，确保 UI 帧率与并发请求零阻塞。
 
-### 5.3 纯 Rust Linux `evdev` 手柄导航与掌机多设备去重
+### 5.3 纯 Rust Linux `evdev` 手柄导航、扳机防抖与输入框解耦
 
-掌机环境（如搭载 `InputPlumber` 的 ROG Ally X）同时暴露物理 MCU、虚拟 Xbox 360 手柄、键鼠模拟与陀螺仪等多个 `/dev/input/event*` 节点。`ui/gamepad.rs` 通过纯 `libc` `ioctl` 直读 `evdev` 并实施四重防护：
+掌机环境（如搭载 `InputPlumber` 的 ROG Ally X）同时暴露物理 MCU、虚拟 Xbox 360 手柄、键鼠模拟（Lizard Mode）与陀螺仪等多个 `/dev/input/event*` 节点。`ui/gamepad.rs` 与 `ui/app.rs` 实施五重保障：
 
 1. **精准设备指纹过滤**：仅挂载同时具备 `BTN_SOUTH`、`BTN_EAST`、有效 `ABS_X`/`ABS_Y` 量程且**不含键盘按键 `KEY_Q`** 的真实/虚拟手柄节点，排除键鼠复合模拟设备干扰。
-2. **初始轴位置播种（`EVIOCGABS`）**：打开设备时立即读取摇杆当前静态偏移并初始化方向状态，防止摇杆非零微偏在启动首帧误触发幽灵焦点跳变。
+2. **摇杆与模拟扳机初始位置播种（`EVIOCGABS`）**：打开设备时立即读取摇杆（`ABS_X/Y`）及左右模拟扳机（`ABS_Z/ABS_BRAKE`、`ABS_RZ/ABS_GAS`，兼容数字 `BTN_TL2/TR2`）当前静态值并施加重入迟滞带（`45%` 触发、`20%` 释放），防止静态微偏误触发动作。
 3. **跨节点 `45ms` 去重窗**：当物理设备与 `InputPlumber` 虚拟设备对同一按键先后上报事件时，在 `45ms` 窗口内自动合并，避免按一次十字键跳两格。
-4. **登录栏 `250ms` 焦点跟随防抖与端口即刻回收**：在 YouTube TV 式左栏快速上下扫过时，延迟 `250ms` 再触发叨鱼二维码刷新或局域网 HTTP 监听；一旦焦点离开「手机浏览器登录」，立即销毁 `LanAuthServer` 释放端口。
+4. **`0ms` 即时切栏与端口即刻回收**：登录左栏上下切换零延迟即时生效，一旦离开「手机浏览器登录」或「虚拟键盘登录」的一键推送阶段，立即销毁 `LanAuthServer` 监听端口或取消远端推送。
+5. **网格焦点与文本编辑态（`input_editing`）解耦**：虚拟键盘表单中，方向键漫游到输入框仅高亮外部 `outline` 而不锁定内部文本光标（通过聚焦隐藏哨兵释放 `text_input` 键盘捕获），直至按下 `A` 键或触屏点按输入框才进入编辑态，彻底避免桌面模式 Lizard Mode 映射的左方向键被空输入框吞掉导致无法退回左栏。
+
+### 5.4 已知局限与后续演进（非 `16:9` 屏幕比例适配）
+
+- 当前 `960 × 540` 逻辑画布、登录页安全区固定坐标以及主界面底栏的 `@2x`（`1920 × 1080`）壁纸预模糊裁剪均围绕标准 **`16:9`** 掌机视口（如 ROG Ally / Ally X）设计。
+- 在 **非 `16:9` 屏幕或非等比窗口**（例如 `16:10` 的 Steam Deck `1280 × 800`、Legion Go `2560 × 1600`，或桌面模式下受窗口标题栏挤压的实际客户区）中，绝对定位偏移与预裁剪磨砂切片可能与底层 `ContentFit::Cover` 背景图产生错位。后续完成主界面上方三栏定稿后，将统一引入等比视口居中（Letterbox / Safe-Viewport）或基于实时视口尺寸的弹性坐标换算消除该偏差。
 
 ---
 

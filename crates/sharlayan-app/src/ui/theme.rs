@@ -5,36 +5,62 @@
 //!   or [`PaletteTokens::dark`].
 //! - Tweak layout spacing, corner radii, and font sizes in the constants at the top of this file.
 
+use iced::border::Radius;
+use iced::font::{Family, Stretch, Style as FontStyle, Weight};
+use iced::gradient::Linear;
 use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Element, Font, Gradient, Radians, Shadow, Theme, Vector};
 
 // ============================================================================
-// Layout & Typography Constants (Logical px @ 1200x675 16:9 handheld canvas)
-// At 1.6x scale on 1920x1080, 14px logical = 22.4px physical (> 18px floor).
+// Layout & Typography Constants (Logical px @ 960x540 16:9 @2x handheld canvas)
+// At 2.0x integer Retina scale on 1920x1080, 12px logical = 24px physical,
+// 16px logical = 32px physical.
 // ============================================================================
 
-pub const LOGICAL_WIDTH: f32 = 1200.0;
-pub const LOGICAL_HEIGHT: f32 = 675.0;
-pub const GAMESCOPE_SCALE_FACTOR: f64 = 1.6;
+pub const LOGICAL_WIDTH: f32 = 960.0;
+pub const LOGICAL_HEIGHT: f32 = 540.0;
+pub const GAMESCOPE_SCALE_FACTOR: f64 = 2.0;
 
-pub const TOP_BAR_HEIGHT: f32 = 58.0;
-pub const BOTTOM_BAR_HEIGHT: f32 = 84.0;
-pub const START_BTN_WIDTH: f32 = 248.0;
+pub const BOTTOM_BAR_WIDTH: f32 = 944.0;
+pub const BOTTOM_BAR_HEIGHT: f32 = 60.0;
+pub const BOTTOM_BAR_MARGIN: f32 = 8.0;
+pub const START_BTN_WIDTH: f32 = 174.0;
+pub const LOADING_BOX_WIDTH: f32 = 250.0;
 
 pub const RADIUS_SM: f32 = 8.0;
-pub const RADIUS_MD: f32 = 12.0;
-pub const RADIUS_LG: f32 = 16.0;
+pub const RADIUS_MD: f32 = 8.0;
+pub const RADIUS_LG: f32 = 12.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
-pub const FOCUS_RING_WIDTH: f32 = 2.5;
+pub const FOCUS_RING_WIDTH: f32 = 2.0;
+/// `outline-2` (`2px` stroke) + `outline-offset-2` (`2px` gap) = `4px` constant outer bleed.
+pub const FOCUS_OUTLINE_WIDTH: f32 = 2.0;
+pub const FOCUS_OUTLINE_OFFSET: f32 = 2.0;
+pub const FOCUS_OUTLINE_BLEED: f32 = FOCUS_OUTLINE_WIDTH + FOCUS_OUTLINE_OFFSET;
 
-pub const FONT_XS: f32 = 12.5;
-pub const FONT_SM: f32 = 14.0;
-pub const FONT_BODY: f32 = 15.5;
-pub const FONT_MD: f32 = 17.5;
-pub const FONT_LG: f32 = 21.0;
-pub const FONT_XL: f32 = 26.0;
-pub const FONT_SAS: f32 = 44.0;
+/// Display serif bold font (`Noto Serif SC Bold`, static TrueType `glyf` subset avoiding `swash 0.1` `CFF2` tofu).
+pub const FONT_SERIF_BOLD: Font = Font {
+    family: Family::Name("Noto Serif SC"),
+    weight: Weight::Bold,
+    stretch: Stretch::Normal,
+    style: FontStyle::Normal,
+};
+
+/// 14-degree true-sheared CJK sans italic subset (`Sharlayan Sans Italic`, static TrueType `glyf`).
+pub const FONT_SANS_ITALIC: Font = Font {
+    family: Family::Name("Sharlayan Sans"),
+    weight: Weight::Normal,
+    stretch: Stretch::Normal,
+    style: FontStyle::Italic,
+};
+
+pub const FONT_XS: f32 = 12.0;
+pub const FONT_SM: f32 = 13.5;
+pub const FONT_BODY: f32 = 16.0;
+pub const FONT_MD: f32 = 16.0;
+pub const FONT_LG: f32 = 24.0;
+pub const FONT_XL: f32 = 32.0;
+pub const FONT_SAS: f32 = 64.0;
 
 const fn rgb_hex(hex: u32) -> Color {
     Color::from_rgb(
@@ -54,6 +80,7 @@ const fn rgba_hex(hex: u32, alpha: f32) -> Color {
 }
 
 /// Complete semantic color palette shared across all pure presentation views.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct PaletteTokens {
     pub is_dark: bool,
@@ -177,6 +204,7 @@ pub fn card_style(p: PaletteTokens, radius: f32) -> impl Fn(&Theme) -> container
     }
 }
 
+#[allow(dead_code)]
 pub fn bar_surface_style(p: PaletteTokens, top_border: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(Background::Color(p.bg_surface)),
@@ -189,18 +217,6 @@ pub fn bar_surface_style(p: PaletteTokens, top_border: bool) -> impl Fn(&Theme) 
             color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark { 0.30 } else { 0.06 }),
             offset: Vector::new(0.0, if top_border { -2.0 } else { 2.0 }),
             blur_radius: 10.0,
-        },
-        ..Default::default()
-    }
-}
-
-pub fn sas_box_style(p: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
-    move |_theme| container::Style {
-        background: Some(Background::Color(p.warning_soft_bg)),
-        border: Border {
-            color: p.warning_border,
-            width: 2.0,
-            radius: RADIUS_MD.into(),
         },
         ..Default::default()
     }
@@ -306,7 +322,8 @@ pub fn focusable_outline_button(
     }
 }
 
-/// Primary `emerald-500` CTA button (supports square `0.0` radius for the full-height bottom-right Start Game button!).
+/// Primary `emerald-500` CTA button (kept available for future upper-tab widgets).
+#[allow(dead_code)]
 pub fn primary_cta_button(
     p: PaletteTokens,
     focused: bool,
@@ -368,23 +385,362 @@ pub fn primary_cta_button(
     }
 }
 
-pub fn styled_text_input(
+// ============================================================================
+// Figma 960x540 Login & Good-to-know Component Styles
+// ============================================================================
+
+/// Wraps any element in a zero-layout-shift `outline-2 outline-offset-2 outline-accent` ring.
+///
+/// Always reserves `FOCUS_OUTLINE_BLEED` (`4px`) padding so toggling `focused` never shifts geometry;
+/// compensate parent left/top or item spacing by `4px` to match exact Figma inner coordinates.
+pub fn with_focus_outline<'a, M: 'a>(
+    element: impl Into<Element<'a, M>>,
     p: PaletteTokens,
     focused: bool,
+    inner_radius: f32,
+) -> Element<'a, M> {
+    container(element)
+        .padding(FOCUS_OUTLINE_BLEED)
+        .style(move |_theme| container::Style {
+            background: None,
+            border: Border {
+                color: if focused {
+                    p.accent
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: FOCUS_OUTLINE_WIDTH,
+                radius: (inner_radius + FOCUS_OUTLINE_BLEED).into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Figma `login method list item` (`4:108`): `#10B981` when selected, transparent when default.
+pub fn figma_rail_item_style(
+    p: PaletteTokens,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if selected {
+            if matches!(status, button::Status::Pressed) {
+                p.accent_active
+            } else {
+                p.accent
+            }
+        } else if hovered {
+            if p.is_dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+            } else {
+                Color::from_rgba(17.0 / 255.0, 24.0 / 255.0, 39.0 / 255.0, 0.05)
+            }
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if selected {
+                Color::WHITE
+            } else {
+                p.text_primary
+            },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: RADIUS_MD.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Figma `Button/Primary` (`26:680`): `#10B981` default, `#059669` pressed, `8px` radius.
+pub fn figma_primary_button_style(
+    p: PaletteTokens,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| match status {
+        button::Status::Disabled => button::Style {
+            background: Some(Background::Color(p.bg_surface_alt)),
+            text_color: p.text_muted,
+            border: Border {
+                color: p.border_subtle,
+                width: 1.0,
+                radius: RADIUS_MD.into(),
+            },
+            shadow: Shadow::default(),
+        },
+        button::Status::Pressed => button::Style {
+            background: Some(Background::Color(p.accent_active)),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: RADIUS_MD.into(),
+            },
+            shadow: Shadow::default(),
+        },
+        button::Status::Hovered => button::Style {
+            background: Some(Background::Color(p.accent_hover)),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: RADIUS_MD.into(),
+            },
+            shadow: Shadow::default(),
+        },
+        button::Status::Active => button::Style {
+            background: Some(Background::Color(p.accent)),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: RADIUS_MD.into(),
+            },
+            shadow: Shadow::default(),
+        },
+    }
+}
+
+/// Figma `Input box` (`26:2586`): `1px` border (`#CBD5E1` inactive, `#10B981` active, `#EF4444` error), `8px` radius.
+pub fn figma_input_style(
+    p: PaletteTokens,
+    focused: bool,
+    has_error: bool,
 ) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_theme, status| {
         let active = focused || matches!(status, text_input::Status::Focused);
+        let border_color = if has_error {
+            p.danger
+        } else if active {
+            p.accent
+        } else {
+            p.border_strong
+        };
         text_input::Style {
             background: Background::Color(p.bg_surface),
             border: Border {
-                color: if active { p.accent } else { p.border_strong },
-                width: if active { FOCUS_RING_WIDTH } else { 1.5 },
-                radius: RADIUS_SM.into(),
+                color: border_color,
+                width: 1.0,
+                radius: RADIUS_MD.into(),
             },
             icon: p.text_muted,
-            placeholder: p.text_muted,
+            placeholder: if p.is_dark {
+                p.text_muted
+            } else {
+                Color::from_rgba(71.0 / 255.0, 85.0 / 255.0, 105.0 / 255.0, 0.80)
+            },
             value: p.text_primary,
             selection: p.accent_soft_bg,
         }
+    }
+}
+
+/// Figma `Controller prompt item` (`26:1164` Default / `41:267` `Touch active`):
+/// `p-[4px]`, `rounded-[4px]`, transparent default, `rgba(52, 211, 153, 0.25)` when pressed.
+pub fn figma_controller_prompt_button_style(
+    p: PaletteTokens,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = match status {
+            button::Status::Pressed => {
+                Some(Background::Color(Color::from_rgba(
+                    52.0 / 255.0,
+                    211.0 / 255.0,
+                    153.0 / 255.0,
+                    0.25,
+                )))
+            }
+            button::Status::Hovered => {
+                Some(Background::Color(Color::from_rgba(
+                    52.0 / 255.0,
+                    211.0 / 255.0,
+                    153.0 / 255.0,
+                    if p.is_dark { 0.16 } else { 0.12 },
+                )))
+            }
+            button::Status::Active | button::Status::Disabled => None,
+        };
+        button::Style {
+            background: bg,
+            text_color: p.text_secondary,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 4.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Figma 4-digit SAS card (`26:2016`): `60x85`, `bg-[rgba(15,23,42,0.08)]`, `2px` border `rgba(45,55,72,0.15)`, `rounded-[8px]`.
+pub fn figma_sas_digit_box_style(p: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(if p.is_dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+        } else {
+            Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.08)
+        })),
+        border: Border {
+            color: if p.is_dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+            } else {
+                Color::from_rgba(45.0 / 255.0, 55.0 / 255.0, 72.0 / 255.0, 0.15)
+            },
+            width: 2.0,
+            radius: RADIUS_MD.into(),
+        },
+        ..Default::default()
+    }
+}
+
+// ============================================================================
+// Figma 944x60 Floating Main Dashboard Bottom Bar Styles (`58:3045`)
+// ============================================================================
+
+/// Outer `944 × 60` `rounded-[12px]` Bottom Bar shell (`shadow-[0px_0px_8px_0px_rgba(0,0,0,0.5)]`).
+/// When `has_frosted_img` is true (light mode with `m_def` pre-blurred slice), the container itself stays
+/// transparent so the anti-aliased frosted image provides the exact `backdrop-blur-[4px]` fill.
+pub fn figma_bottom_bar_shell_style(
+    p: PaletteTokens,
+    has_frosted_img: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: if has_frosted_img && !p.is_dark {
+            None
+        } else if p.is_dark {
+            Some(Background::Color(Color::from_rgba(
+                26.0 / 255.0,
+                32.0 / 255.0,
+                44.0 / 255.0,
+                0.86,
+            )))
+        } else {
+            Some(Background::Color(Color::from_rgba(
+                248.0 / 255.0,
+                250.0 / 255.0,
+                252.0 / 255.0,
+                0.82,
+            )))
+        },
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: RADIUS_LG.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.50),
+            offset: Vector::new(0.0, 0.0),
+            blur_radius: 8.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Figma `Tab item` (`58:3098`): `40 × 40`, `rounded-[4px]`, `bg-[#f8fafc]` at `50%` opacity + `2px` shadow when active.
+pub fn figma_tab_item_button_style(
+    p: PaletteTokens,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = match status {
+            button::Status::Pressed => Some(Background::Color(Color::from_rgba(
+                52.0 / 255.0,
+                211.0 / 255.0,
+                153.0 / 255.0,
+                0.28,
+            ))),
+            button::Status::Hovered if !active => Some(Background::Color(if p.is_dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+            } else {
+                Color::from_rgba(248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, 0.35)
+            })),
+            _ if active => Some(Background::Color(if p.is_dark {
+                Color::from_rgba(248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, 0.16)
+            } else {
+                Color::from_rgba(248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, 0.65)
+            })),
+            _ => None,
+        };
+        button::Style {
+            background: bg,
+            text_color: p.text_primary,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 4.0.into(),
+            },
+            shadow: if active {
+                Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark { 0.25 } else { 0.10 }),
+                    offset: Vector::new(0.0, 0.0),
+                    blur_radius: 2.0,
+                }
+            } else {
+                Shadow::default()
+            },
+        }
+    }
+}
+
+/// Right-flush `174 × 60` `Launch btn` (`58:3062` / `58:3368`):
+/// `bg-gradient-to-b from-[#10b981] to-[#06a973]`, left corners `0px`, right corners `12px`.
+pub fn figma_launch_cta_button_style(
+    p: PaletteTokens,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let right_cap_radius = Radius {
+        top_left: 0.0,
+        top_right: RADIUS_LG,
+        bottom_right: RADIUS_LG,
+        bottom_left: 0.0,
+    };
+    move |_theme, status| {
+        let (top_c, bot_c) = match status {
+            button::Status::Pressed => (rgb_hex(0x059669), rgb_hex(0x047857)),
+            button::Status::Hovered => (p.accent_hover, rgb_hex(0x10B981)),
+            button::Status::Active | button::Status::Disabled => {
+                (rgb_hex(0x10B981), rgb_hex(0x06A973))
+            }
+        };
+        let grad = Linear::new(Radians::PI)
+            .add_stop(0.0, top_c)
+            .add_stop(1.0, bot_c);
+        button::Style {
+            background: Some(Background::Gradient(Gradient::Linear(grad))),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: right_cap_radius,
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Disabled right-flush surface (`58:3237` `还没开门`, transitional `请稍等`, and `58:3308` loading track):
+/// `bg-[rgba(210,210,210,0.8)]` in light mode (`rgba(51,65,85,0.82)` in dark mode), right corners `12px`.
+pub fn figma_right_disabled_surface_style(p: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
+    let right_cap_radius = Radius {
+        top_left: 0.0,
+        top_right: RADIUS_LG,
+        bottom_right: RADIUS_LG,
+        bottom_left: 0.0,
+    };
+    move |_theme| container::Style {
+        background: Some(Background::Color(if p.is_dark {
+            Color::from_rgba(51.0 / 255.0, 65.0 / 255.0, 85.0 / 255.0, 0.82)
+        } else {
+            Color::from_rgba(210.0 / 255.0, 210.0 / 255.0, 210.0 / 255.0, 0.80)
+        })),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: right_cap_radius,
+        },
+        ..Default::default()
     }
 }

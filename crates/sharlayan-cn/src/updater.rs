@@ -15,7 +15,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sharlayan_core::md5::Md5Hasher;
@@ -103,6 +103,75 @@ pub struct PackageApplySummary {
     pub new_written: usize,
     pub deleted: usize,
     pub fallback_seeks_total: usize,
+}
+
+/// Structured stage & byte-level telemetry emitted by [`execute_cn_update_plan_with_stats`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatchStageProgress {
+    /// Fetching CDN signers / `FileList.dat` metadata before byte streaming starts.
+    Preparing { detail: String },
+    /// Streaming patch or repair payloads from CDN with live byte totals and transfer rate.
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        bytes_per_sec: f64,
+    },
+    /// Merging `xdelta3` archives onto disk ("1-Read-3-Compute").
+    Applying { detail: String },
+}
+
+/// Formats byte progress and transfer speed into Figma's `Bottombar` status string
+/// (e.g. `"92 GB / 140 GB - 1h 05m 29s"` or `"185 MB / 420 MB - 12s"`).
+pub fn format_patch_download_status(
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    bytes_per_sec: f64,
+) -> String {
+    const MIB: f64 = (1024 * 1024) as f64;
+    const GIB: f64 = (1024 * 1024 * 1024) as f64;
+
+    let clamped_dl = if total_bytes > 0 {
+        downloaded_bytes.min(total_bytes)
+    } else {
+        downloaded_bytes
+    };
+
+    let size_part = if total_bytes >= 1024 * 1024 * 1024 {
+        let dl_gb = clamped_dl as f64 / GIB;
+        let tot_gb = total_bytes as f64 / GIB;
+        if total_bytes >= 10 * 1024 * 1024 * 1024
+            || ((tot_gb - tot_gb.round()).abs() < 0.05 && (dl_gb - dl_gb.round()).abs() < 0.05)
+        {
+            format!("{:.0} GB / {:.0} GB", dl_gb, tot_gb)
+        } else {
+            format!("{:.1} GB / {:.1} GB", dl_gb, tot_gb)
+        }
+    } else if total_bytes > 0 {
+        format!(
+            "{:.0} MB / {:.0} MB",
+            clamped_dl as f64 / MIB,
+            total_bytes as f64 / MIB
+        )
+    } else {
+        format!("{:.1} MB", clamped_dl as f64 / MIB)
+    };
+
+    if total_bytes > clamped_dl && bytes_per_sec > 1024.0 {
+        let rem_secs = (((total_bytes - clamped_dl) as f64) / bytes_per_sec).ceil() as u64;
+        let h = rem_secs / 3600;
+        let m = (rem_secs % 3600) / 60;
+        let s = rem_secs % 60;
+        let eta = if h > 0 {
+            format!("{h}h {m:02}m {s:02}s")
+        } else if m > 0 {
+            format!("{m}m {s:02}s")
+        } else {
+            format!("{s}s")
+        };
+        format!("{size_part} - {eta}")
+    } else {
+        size_part
+    }
 }
 
 #[derive(Deserialize)]
@@ -433,6 +502,32 @@ pub fn execute_cn_update_plan<F>(
 where
     F: FnMut(&str),
 {
+    execute_cn_update_plan_with_stats(
+        agent,
+        client_root,
+        plan,
+        policy,
+        verify_index,
+        &mut on_progress,
+        |_| {},
+    )
+}
+
+/// Executes all planned patch steps while reporting both human-readable log lines and structured
+/// [`PatchStageProgress`] byte-level download / ETA telemetry for the handheld GUI bottom bar.
+pub fn execute_cn_update_plan_with_stats<F, S>(
+    agent: &ureq::Agent,
+    client_root: &Path,
+    plan: &PatchUpdatePlan,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    on_progress: &mut F,
+    mut on_stage: S,
+) -> Result<Vec<PackageApplySummary>, String>
+where
+    F: FnMut(&str),
+    S: FnMut(PatchStageProgress),
+{
     if plan.is_up_to_date() {
         return Ok(Vec::new());
     }
@@ -445,21 +540,18 @@ where
         )
     })?;
 
-    on_progress("正在获取盛趣版本中心 CDN 鉴权参数 (v3ctrl.xml)...");
+    let auth_msg = "正在获取盛趣版本中心 CDN 鉴权参数 (v3ctrl.xml)...";
+    on_progress(auth_msg);
+    on_stage(PatchStageProgress::Preparing {
+        detail: auth_msg.to_string(),
+    });
     let signer = CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?;
-    let mut summaries = Vec::with_capacity(plan.steps.len());
 
-    for (step_idx, edge) in plan.steps.iter().enumerate() {
-        on_progress(&format!(
-            "[{}/{}] 准备增量补丁 {} ({} -> {}, 展示版本 {})...",
-            step_idx + 1,
-            plan.steps.len(),
-            edge.name,
-            edge.from,
-            edge.to,
-            edge.version_view
-        ));
-
+    // Pre-fetch all planned `FileList.dat` manifests (typically 1–3 tiny JSONs) so `total_bytes`
+    // across the entire patch chain is known accurately before byte streaming begins.
+    let mut step_manifests: Vec<RawFileListDat> = Vec::with_capacity(plan.steps.len());
+    let mut total_plan_bytes = 0u64;
+    for edge in &plan.steps {
         let fl_url = join_url_path(&plan.base_url, &edge.file_list_url);
         let fl_backup = if plan.backup_base_url.is_empty() {
             fl_url.clone()
@@ -480,6 +572,28 @@ where
 
         let fl_dat: RawFileListDat = serde_json::from_slice(&fl_bytes)
             .map_err(|e| format!("failed parsing FileList.dat for {}: {e}", edge.name))?;
+        for item in &fl_dat.file_list {
+            total_plan_bytes = total_plan_bytes.saturating_add(json_val_to_u64(&item.size).unwrap_or(0));
+        }
+        step_manifests.push(fl_dat);
+    }
+
+    let mut summaries = Vec::with_capacity(plan.steps.len());
+    let mut completed_archive_bytes = 0u64;
+    let mut net_transferred_bytes = 0u64;
+    let mut net_transfer_elapsed = Duration::ZERO;
+
+    for (step_idx, (edge, fl_dat)) in plan.steps.iter().zip(step_manifests.iter()).enumerate() {
+        let step_msg = format!(
+            "[{}/{}] 准备增量补丁 {} ({} -> {}, 展示版本 {})...",
+            step_idx + 1,
+            plan.steps.len(),
+            edge.name,
+            edge.from,
+            edge.to,
+            edge.version_view
+        );
+        on_progress(&step_msg);
 
         let mut downloaded_zips = Vec::with_capacity(fl_dat.file_list.len());
         for item in &fl_dat.file_list {
@@ -502,7 +616,13 @@ where
                 "  正在下载补丁包 {file_name} (暂存至 {})...",
                 policy.staging_dir.display()
             ));
-            download_signed_file_resumable(
+            let base_done = completed_archive_bytes;
+            let dl_t0 = Instant::now();
+            let mut file_net_bytes = 0u64;
+            let prev_net_bytes = net_transferred_bytes;
+            let prev_net_elapsed = net_transfer_elapsed;
+
+            download_signed_file_resumable_with_hook(
                 agent,
                 &signer,
                 &zip_url,
@@ -511,7 +631,31 @@ where
                 expected_size,
                 Some(&item.md5),
                 policy.stream_buffer_bytes,
+                |cur_file_bytes, net_delta| {
+                    file_net_bytes = file_net_bytes.saturating_add(net_delta);
+                    let tot_net = prev_net_bytes.saturating_add(file_net_bytes);
+                    let tot_elapsed = (prev_net_elapsed + dl_t0.elapsed()).as_secs_f64();
+                    let bps = if tot_elapsed >= 0.05 && tot_net > 0 {
+                        tot_net as f64 / tot_elapsed
+                    } else {
+                        0.0
+                    };
+                    on_stage(PatchStageProgress::Downloading {
+                        downloaded_bytes: base_done.saturating_add(cur_file_bytes),
+                        total_bytes: total_plan_bytes,
+                        bytes_per_sec: bps,
+                    });
+                },
             )?;
+
+            if file_net_bytes > 0 {
+                net_transferred_bytes = net_transferred_bytes.saturating_add(file_net_bytes);
+                net_transfer_elapsed += dl_t0.elapsed();
+            }
+            let finished_sz = expected_size
+                .or_else(|| fs::metadata(&staged_zip).ok().map(|m| m.len()))
+                .unwrap_or(0);
+            completed_archive_bytes = completed_archive_bytes.saturating_add(finished_sz);
             downloaded_zips.push(staged_zip);
         }
 
@@ -527,21 +671,25 @@ where
         };
 
         for zip_path in &downloaded_zips {
-            on_progress(&format!(
+            let apply_msg = format!(
                 "  正在流式合并差分包 {} (一读三算, concurrency={})...",
                 zip_path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("zip"),
                 policy.file_concurrency
-            ));
+            );
+            on_progress(&apply_msg);
+            on_stage(PatchStageProgress::Applying {
+                detail: apply_msg,
+            });
             let sub = apply_patch_zip_archive(
                 &root,
                 zip_path,
                 edge,
                 policy,
                 verify_index,
-                &mut on_progress,
+                on_progress,
             )?;
             total_summary.delta_applied += sub.delta_applied;
             total_summary.idempotent_skipped += sub.idempotent_skipped;
@@ -786,13 +934,21 @@ where
             entry.rel_path,
             entry.size
         ));
-        let raw_url = join_url_path(&remote.apppc_base_url, &entry.rel_path);
+        let raw_url = build_apppc_file_url(
+            &remote.apppc_base_url,
+            &remote.app_id,
+            &remote.v3_version,
+            &entry.rel_path,
+        );
+        let backup_url = raw_url
+            .replace("ff14.jijiagames.com", "ff14traffic1.jijiagames.com")
+            .replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
         let dest = root.join(&entry.rel_path);
         download_signed_file_resumable(
             agent,
             &signer,
             &raw_url,
-            &raw_url,
+            &backup_url,
             &dest,
             Some(entry.size),
             Some(&entry.md5_upper),
@@ -802,6 +958,29 @@ where
         repaired += 1;
     }
     Ok(repaired)
+}
+
+/// Computes Shengqu `ClientAllFilesCheck.dll`'s `apppc` single-file CDN URL:
+/// `<apppc_base_url>/<parent_dir_slash><MD5_UPPER_HEX(UTF16LE("{app_id}_{v3_version}_{rel_win_path}"))>`.
+pub fn build_apppc_file_url(
+    apppc_base_url: &str,
+    app_id: &str,
+    v3_version: &str,
+    rel_path_norm: &str,
+) -> String {
+    let norm = rel_path_norm.replace('\\', "/");
+    let win_rel = norm.replace('/', "\\");
+    let key_str = format!("{app_id}_{v3_version}_{win_rel}");
+    let mut utf16_bytes = Vec::with_capacity(key_str.len() * 2);
+    for unit in key_str.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let name_hash = Md5Hasher::digest_upper_hex(&utf16_bytes);
+    let base = apppc_base_url.trim_end_matches('/');
+    match norm.rfind('/') {
+        Some(slash_idx) => format!("{base}/{}{name_hash}", &norm[..=slash_idx]),
+        None => format!("{base}/{name_hash}"),
+    }
 }
 
 // ============================================================================
@@ -872,6 +1051,34 @@ fn download_signed_file_resumable(
     expected_md5: Option<&str>,
     stream_buf_bytes: usize,
 ) -> Result<(), String> {
+    download_signed_file_resumable_with_hook(
+        agent,
+        signer,
+        primary_url,
+        backup_url,
+        dest_path,
+        expected_size,
+        expected_md5,
+        stream_buf_bytes,
+        |_, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_signed_file_resumable_with_hook<P>(
+    agent: &ureq::Agent,
+    signer: &CdnAuthSigner,
+    primary_url: &str,
+    backup_url: &str,
+    dest_path: &Path,
+    expected_size: Option<u64>,
+    expected_md5: Option<&str>,
+    stream_buf_bytes: usize,
+    mut on_chunk: P,
+) -> Result<(), String>
+where
+    P: FnMut(u64, u64),
+{
     let buf_cap = stream_buf_bytes.clamp(64 * 1024, 4 * 1024 * 1024);
 
     // Reuse already-downloaded file if size + MD5 already match!
@@ -883,6 +1090,7 @@ fn download_signed_file_resumable(
                     let mut buf = vec![0u8; buf_cap];
                     if let Ok(cur_md5) = compute_file_md5_upper(dest_path, &mut buf) {
                         if cur_md5.eq_ignore_ascii_case(exp_md5) {
+                            on_chunk(meta.len(), 0);
                             return Ok(());
                         }
                     }
@@ -924,6 +1132,9 @@ fn download_signed_file_resumable(
     };
 
     let append_mode = existing_len > 0 && status == 206;
+    let mut cur_file_bytes = if append_mode { existing_len } else { 0 };
+    on_chunk(cur_file_bytes, 0);
+
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -933,6 +1144,8 @@ fn download_signed_file_resumable(
         .map_err(|e| format!("failed opening part file {}: {e}", part_path.display()))?;
 
     let mut io_buf = vec![0u8; buf_cap];
+    let mut last_report = Instant::now();
+    let mut pending_net_delta = 0u64;
     loop {
         let n = net_reader
             .read(&mut io_buf)
@@ -942,6 +1155,16 @@ fn download_signed_file_resumable(
         }
         file.write_all(&io_buf[..n])
             .map_err(|e| format!("disk write error on {}: {e}", part_path.display()))?;
+        cur_file_bytes = cur_file_bytes.saturating_add(n as u64);
+        pending_net_delta = pending_net_delta.saturating_add(n as u64);
+        if last_report.elapsed() >= Duration::from_millis(120) {
+            on_chunk(cur_file_bytes, pending_net_delta);
+            pending_net_delta = 0;
+            last_report = Instant::now();
+        }
+    }
+    if pending_net_delta > 0 {
+        on_chunk(cur_file_bytes, pending_net_delta);
     }
     file.sync_all()
         .map_err(|e| format!("fsync failed on {}: {e}", part_path.display()))?;
@@ -1157,5 +1380,37 @@ mod tests {
 
         let traversal_xml = r#"<XMLROOT><NewPathInfo><NewPathSubItem Key="..\evil.dll" Value="Pkg\evil.dll"/></NewPathInfo></XMLROOT>"#;
         assert!(parse_patch_delta_direct_xml(traversal_xml).is_err());
+
+        let m_def_url = build_apppc_file_url(
+            "https://ff.autopatch.sdo.com/v3launcher/build/791000814/8821/apppc/1208",
+            "791000814",
+            "0.0.0.31",
+            "Launcher3Update/LauncherSkin3.0/images/m_def.jpg",
+        );
+        assert!(
+            m_def_url.starts_with(
+                "https://ff.autopatch.sdo.com/v3launcher/build/791000814/8821/apppc/1208/Launcher3Update/LauncherSkin3.0/images/"
+            )
+        );
+        let hashed_leaf = m_def_url.rsplit('/').next().unwrap();
+        assert_eq!(hashed_leaf.len(), 32);
+        assert!(hashed_leaf.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+    }
+
+    #[test]
+    fn formats_figma_download_status_with_hours_minutes_seconds() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        // 48 GiB remaining divided by 3929s -> exact "92 GB / 140 GB - 1h 05m 29s"
+        let rem_bytes = (140 - 92) * GIB;
+        let bps = (rem_bytes as f64) / 3929.0;
+        assert_eq!(
+            format_patch_download_status(92 * GIB, 140 * GIB, bps),
+            "92 GB / 140 GB - 1h 05m 29s"
+        );
+        assert_eq!(
+            format_patch_download_status(185 * MIB, 420 * MIB, (235 * MIB) as f64 / 12.0),
+            "185 MB / 420 MB - 12s"
+        );
     }
 }

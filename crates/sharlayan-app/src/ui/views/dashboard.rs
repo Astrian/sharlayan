@@ -1,4 +1,7 @@
-//! Main Logged-in Screen: Top Navigation Bar + 58:42 Upper Split (Official News & Live World Status).
+//! 3-Tab Main Dashboard Upper Content (`ui/views/dashboard.rs`):
+//! - Tab 0 (`DashboardTab::News`): Official Banners + News / Topics feed + Portal shortcuts
+//! - Tab 1 (`DashboardTab::SystemStat`): Target Data Center selector (`进入大区`) + Live World Status
+//! - Tab 2 (`DashboardTab::Pref`): Client Integrity Verify / Repair, Theme toggle & Official Services
 
 use iced::widget::{
     button, column, container, horizontal_rule, horizontal_space, image, row, rule, scrollable,
@@ -7,22 +10,24 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
 use sharlayan_cn::news::{
     CnAreaWorldGroup, CnBannerItem, CnNewsBadge, CnNewsItem, PRIMARY_PORTAL_LINKS,
+    SECONDARY_PORTAL_LINKS,
 };
 use sharlayan_core::region::DataCenterRoute;
 
-use crate::ui::focus::FocusId;
+use crate::ui::focus::{DashboardTab, FocusId};
 use crate::ui::theme::{
-    bar_surface_style, card_style, focusable_ghost_button, focusable_outline_button,
-    PaletteTokens, FOCUS_RING_WIDTH, FONT_BODY, FONT_MD, FONT_SM, FONT_XS, RADIUS_LG, RADIUS_MD,
-    RADIUS_PILL, RADIUS_SM, TOP_BAR_HEIGHT,
+    card_style, focusable_ghost_button, focusable_outline_button, PaletteTokens, FOCUS_RING_WIDTH,
+    FONT_BODY, FONT_LG, FONT_MD, FONT_SM, FONT_XS, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
 use crate::ui::views::{controller_badge, status_dot, UiMessage};
 
 pub struct DashboardUpperProps<'a> {
     pub palette: PaletteTokens,
     pub focus: FocusId,
+    pub active_tab: DashboardTab,
+    pub version_label: &'a str,
 
-    // Left: Banners + News/Topics
+    // Tab 0: News
     pub banners: &'a [CnBannerItem],
     pub active_banner_idx: usize,
     pub active_banner_image: Option<&'a image::Handle>,
@@ -30,106 +35,83 @@ pub struct DashboardUpperProps<'a> {
     pub news_items: &'a [CnNewsItem],
     pub topic_items: &'a [CnNewsItem],
 
-    // Right: Data Center overview + Per-World details
+    // Tab 1: SystemStat + Target Data Center selection
     pub routes: &'a [DataCenterRoute],
+    pub selected_area_id: &'a str,
     pub world_groups: &'a [CnAreaWorldGroup],
     pub active_world_area_idx: usize,
-}
 
-pub fn view_top_bar<'a>(
-    p: PaletteTokens,
-    focus: FocusId,
-    version_label: &'a str,
-) -> Element<'a, UiMessage> {
-    let brand = row![
-        container(text("XIV").size(FONT_SM).color(Color::WHITE))
-            .padding(Padding::from([5.0, 9.0]))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(p.accent)),
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: RADIUS_SM.into(),
-                },
-                ..Default::default()
-            }),
-        column![
-            text("最终幻想 XIV").size(FONT_MD).color(p.text_primary),
-            text(version_label).size(FONT_XS).color(p.text_muted),
-        ]
-        .spacing(1),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
-    let mut nav_links = row![].spacing(8).align_y(Alignment::Center);
-    for (idx, &(label, url)) in PRIMARY_PORTAL_LINKS.iter().enumerate() {
-        let focused = focus == FocusId::TopPortal(idx);
-        nav_links = nav_links.push(
-            button(text(label).size(FONT_BODY))
-                .padding(Padding::from([8.0, 14.0]))
-                .style(focusable_ghost_button(p, focused, false, RADIUS_SM))
-                .on_press(UiMessage::OpenExternalUrl(url.to_string())),
-        );
-    }
-
-    let settings_focused = focus == FocusId::TopSettings;
-    let settings_btn = button(
-        row![
-            controller_badge(p, "≡", false),
-            text("设置与校验").size(FONT_SM),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding(Padding::from([8.0, 14.0]))
-    .style(focusable_outline_button(p, settings_focused, RADIUS_SM))
-    .on_press(UiMessage::ToggleSettingsModal);
-
-    container(
-        row![
-            brand,
-            horizontal_space().width(24.0),
-            nav_links,
-            horizontal_space(),
-            settings_btn,
-        ]
-        .align_y(Alignment::Center)
-        .height(Length::Fill),
-    )
-    .padding(Padding::from([0.0, 22.0]))
-    .width(Length::Fill)
-    .height(Length::Fixed(TOP_BAR_HEIGHT))
-    .style(bar_surface_style(p, false))
-    .into()
+    // Tab 2: Pref
+    pub storage_summary: &'a str,
+    pub verify_banner: &'a str,
+    pub verify_or_patch_busy: bool,
+    pub error_banner: Option<&'a str>,
 }
 
 pub fn view_upper_content<'a>(props: DashboardUpperProps<'a>) -> Element<'a, UiMessage> {
     let p = props.palette;
-    let left_col = view_news_column(&props, p);
-    let right_col = view_world_status_column(&props, p);
+    let tab_body: Element<'a, UiMessage> = match props.active_tab {
+        DashboardTab::News => view_news_tab(&props, p),
+        DashboardTab::SystemStat => view_system_stat_tab(&props, p),
+        DashboardTab::Pref => view_pref_tab(&props, p),
+    };
 
+    // Keep upper content left-aligned (`max_width = 684px`) so the 7.0 artwork on the right side
+    // of `m_def.jpg` remains unobstructed and flows cleanly behind the frosted bottom bar.
     container(
-        row![left_col, right_col]
-            .spacing(18)
-            .width(Length::Fill)
-            .height(Length::Fill),
+        row![
+            container(tab_body)
+                .width(Length::Fixed(684.0))
+                .height(Length::Fill),
+            horizontal_space(),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
     )
     .padding(Padding {
         top: 16.0,
-        right: 20.0,
-        bottom: 16.0,
-        left: 20.0,
+        right: 16.0,
+        bottom: 8.0,
+        left: 16.0,
     })
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
 }
 
-fn view_news_column<'a>(
+fn translucent_panel_style(
+    p: PaletteTokens,
+    radius: f32,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |theme| {
+        let mut base = card_style(p, radius)(theme);
+        base.background = Some(Background::Color(if p.is_dark {
+            Color::from_rgba(26.0 / 255.0, 32.0 / 255.0, 44.0 / 255.0, 0.88)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.86)
+        }));
+        base
+    }
+}
+
+fn view_news_tab<'a>(
     props: &DashboardUpperProps<'a>,
     p: PaletteTokens,
 ) -> Element<'a, UiMessage> {
+    let mut portal_row = row![].spacing(6).align_y(Alignment::Center);
+    for (idx, &(label, url)) in PRIMARY_PORTAL_LINKS.iter().enumerate() {
+        let focused = props.focus == FocusId::NewsPortal(idx);
+        portal_row = portal_row.push(
+            button(text(label).size(FONT_SM))
+                .padding(Padding::from([5.0, 12.0]))
+                .style(focusable_ghost_button(p, focused, false, RADIUS_SM))
+                .on_press(UiMessage::OpenExternalUrl(url.to_string())),
+        );
+    }
+    portal_row = portal_row
+        .push(horizontal_space())
+        .push(text(props.version_label).size(FONT_XS).color(p.text_muted));
+
     let banner_focused = props.focus == FocusId::BannerCard;
     let current_banner = props.banners.get(props.active_banner_idx);
 
@@ -138,11 +120,11 @@ fn view_news_column<'a>(
             container(
                 image(img_handle.clone())
                     .width(Length::Fill)
-                    .height(Length::Fixed(136.0))
+                    .height(Length::Fixed(132.0))
                     .content_fit(ContentFit::Contain),
             )
             .width(Length::Fill)
-            .height(Length::Fixed(136.0))
+            .height(Length::Fixed(132.0))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .style(|_| container::Style {
@@ -150,29 +132,18 @@ fn view_news_column<'a>(
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 0.0,
-                    radius: Padding {
-                        top: RADIUS_MD,
-                        right: RADIUS_MD,
-                        bottom: 0.0,
-                        left: 0.0,
-                    }
-                    .top
-                    .into(),
+                    radius: RADIUS_MD.into(),
                 },
                 ..Default::default()
             })
             .into()
         } else {
-            container(
-                text(&b.title)
-                    .size(FONT_MD)
-                    .color(p.text_primary),
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(136.0))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
+            container(text(&b.title).size(FONT_MD).color(p.text_primary))
+                .width(Length::Fill)
+                .height(Length::Fixed(132.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .into()
         };
 
         let footer = container(
@@ -180,7 +151,7 @@ fn view_news_column<'a>(
                 text(&b.title).size(FONT_SM).color(p.text_primary),
                 horizontal_space(),
                 text(format!(
-                    "{}/{}  [LB/RB]",
+                    "{}/{}  [X 切图]",
                     props.active_banner_idx + 1,
                     props.banners.len().max(1)
                 ))
@@ -189,14 +160,18 @@ fn view_news_column<'a>(
             ]
             .align_y(Alignment::Center),
         )
-        .padding(Padding::from([6.0, 14.0]))
+        .padding(Padding::from([6.0, 12.0]))
         .width(Length::Fill);
 
         button(column![inner, footer].spacing(0))
             .padding(0.0)
             .width(Length::Fill)
             .style(move |_theme, _status| button::Style {
-                background: Some(Background::Color(p.bg_surface)),
+                background: Some(Background::Color(if p.is_dark {
+                    Color::from_rgba(26.0 / 255.0, 32.0 / 255.0, 44.0 / 255.0, 0.88)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.88)
+                })),
                 text_color: p.text_primary,
                 border: Border {
                     color: if banner_focused {
@@ -218,14 +193,13 @@ fn view_news_column<'a>(
                 .color(p.text_muted),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(154.0))
+        .height(Length::Fixed(148.0))
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(card_style(p, RADIUS_MD))
+        .style(translucent_panel_style(p, RADIUS_MD))
         .into()
     };
 
-    // News / Topics card
     let list_slice = if props.active_news_tab == 0 {
         props.news_items
     } else {
@@ -261,8 +235,7 @@ fn view_news_column<'a>(
     let mut rows_col = column![].spacing(2);
     if list_slice.is_empty() {
         rows_col = rows_col.push(
-            container(text("暂无资讯条目").size(FONT_SM).color(p.text_muted))
-                .padding(16.0),
+            container(text("暂无资讯条目").size(FONT_SM).color(p.text_muted)).padding(16.0),
         );
     } else {
         for (idx, item) in list_slice.iter().enumerate() {
@@ -313,48 +286,82 @@ fn view_news_column<'a>(
     .padding(12.0)
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(card_style(p, RADIUS_LG));
+    .style(translucent_panel_style(p, RADIUS_LG));
 
-    column![banner_visual, news_card]
-        .spacing(12)
-        .width(Length::FillPortion(58))
+    column![portal_row, banner_visual, news_card]
+        .spacing(10)
+        .width(Length::Fill)
         .height(Length::Fill)
         .into()
 }
 
-fn view_world_status_column<'a>(
+fn view_system_stat_tab<'a>(
     props: &DashboardUpperProps<'a>,
     p: PaletteTokens,
 ) -> Element<'a, UiMessage> {
-    let mut area_tabs = row![].spacing(6).align_y(Alignment::Center);
-    for (idx, grp) in props.world_groups.iter().enumerate() {
-        let dc_open = props
-            .routes
-            .iter()
-            .find(|r| r.name == grp.area_name)
-            .map(|r| r.is_open)
-            .unwrap_or_else(|| grp.worlds.iter().any(|w| w.running));
-        let dot_color = if dc_open { p.accent } else { p.danger };
-        let selected = idx == props.active_world_area_idx;
-        let focused = props.focus == FocusId::WorldAreaTab(idx);
+    let selected_route = props
+        .routes
+        .iter()
+        .find(|r| r.effective_area_id() == props.selected_area_id);
+    let current_dc_name = selected_route
+        .map(|r| r.name.as_str())
+        .unwrap_or("豆豆柴");
 
-        area_tabs = area_tabs.push(
-            button(
-                row![
-                    status_dot(dot_color),
-                    text(&grp.area_name).size(FONT_SM),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding(Padding::from([7.0, 10.0]))
-            .style(focusable_ghost_button(p, focused, selected, RADIUS_SM))
-            .on_press(UiMessage::SelectWorldAreaTab(idx)),
-        );
+    let mut area_tabs = row![].spacing(8).align_y(Alignment::Center);
+    if !props.routes.is_empty() {
+        for (idx, route) in props.routes.iter().enumerate() {
+            let dot_color = if route.is_open { p.accent } else { p.danger };
+            let is_selected_dc = route.effective_area_id() == props.selected_area_id;
+            let focused = props.focus == FocusId::WorldAreaTab(idx);
+
+            area_tabs = area_tabs.push(
+                button(
+                    row![
+                        status_dot(dot_color),
+                        text(&route.name).size(FONT_BODY),
+                        if is_selected_dc {
+                            text("✓").size(FONT_SM).color(p.accent_active)
+                        } else {
+                            text("")
+                        },
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([8.0, 14.0]))
+                .style(focusable_ghost_button(p, focused, is_selected_dc, RADIUS_MD))
+                .on_press(UiMessage::SelectDataCenter(
+                    route.effective_area_id().to_string(),
+                )),
+            );
+        }
+    } else {
+        for (idx, grp) in props.world_groups.iter().enumerate() {
+            let any_open = grp.worlds.iter().any(|w| w.running);
+            let dot_color = if any_open { p.accent } else { p.danger };
+            let selected = idx == props.active_world_area_idx;
+            let focused = props.focus == FocusId::WorldAreaTab(idx);
+            area_tabs = area_tabs.push(
+                button(
+                    row![status_dot(dot_color), text(&grp.area_name).size(FONT_BODY)]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([8.0, 14.0]))
+                .style(focusable_ghost_button(p, focused, selected, RADIUS_MD))
+                .on_press(UiMessage::SelectWorldAreaTab(idx)),
+            );
+        }
     }
 
     let mut worlds_col = column![].spacing(6);
-    if let Some(active_grp) = props.world_groups.get(props.active_world_area_idx) {
+    let matched_group = props
+        .world_groups
+        .iter()
+        .find(|g| g.area_name == current_dc_name)
+        .or_else(|| props.world_groups.get(props.active_world_area_idx));
+
+    if let Some(active_grp) = matched_group {
         for w in &active_grp.worlds {
             let dot_c = if w.running { p.accent } else { p.danger };
             let tier_c = if w.is_new_preferred || w.is_preferred {
@@ -418,7 +425,6 @@ fn view_world_status_column<'a>(
             worlds_col = worlds_col.push(w_row);
         }
     } else {
-        // Fallback when `getServerStatus` hasn't resolved yet: show the 4 Data Center routes!
         for r in props.routes {
             let dot_c = if r.is_open { p.accent } else { p.danger };
             worlds_col = worlds_col.push(
@@ -440,9 +446,23 @@ fn view_world_status_column<'a>(
     container(
         column![
             row![
-                text("全区全服实时状态").size(FONT_MD).color(p.text_primary),
+                text("全区全服状态与进入大区").size(FONT_LG).color(p.text_primary),
                 horizontal_space(),
-                text("实时直连").size(FONT_XS).color(p.accent),
+                container(
+                    text(format!("当前进入大区：{current_dc_name}"))
+                        .size(FONT_XS)
+                        .color(p.accent_active),
+                )
+                .padding(Padding::from([4.0, 10.0]))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.accent_soft_bg)),
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: RADIUS_PILL.into(),
+                    },
+                    ..Default::default()
+                }),
             ]
             .align_y(Alignment::Center),
             area_tabs,
@@ -458,8 +478,150 @@ fn view_world_status_column<'a>(
         .height(Length::Fill),
     )
     .padding(16.0)
-    .width(Length::FillPortion(42))
+    .width(Length::Fill)
     .height(Length::Fill)
-    .style(card_style(p, RADIUS_LG))
+    .style(translucent_panel_style(p, RADIUS_LG))
     .into()
+}
+
+fn view_pref_tab<'a>(
+    props: &DashboardUpperProps<'a>,
+    p: PaletteTokens,
+) -> Element<'a, UiMessage> {
+    let busy = props.verify_or_patch_busy;
+    let verify_row = row![
+        button(
+            column![
+                text("2 秒快速完整性校验").size(FONT_BODY),
+                text("比对元数据索引，秒级排查异常缺失")
+                    .size(FONT_XS)
+                    .color(p.text_secondary),
+            ]
+            .spacing(3),
+        )
+        .padding(Padding::from([12.0, 16.0]))
+        .width(Length::FillPortion(1))
+        .style(focusable_outline_button(
+            p,
+            props.focus == FocusId::SettingsFastVerify,
+            RADIUS_MD,
+        ))
+        .on_press_maybe((!busy).then_some(UiMessage::StartVerify {
+            deep_and_repair: false,
+        })),
+        button(
+            column![
+                text("深度全量校验与单文件修复").size(FONT_BODY),
+                text("逐字节重算 MD5 并自动拉取受损文件")
+                    .size(FONT_XS)
+                    .color(p.text_secondary),
+            ]
+            .spacing(3),
+        )
+        .padding(Padding::from([12.0, 16.0]))
+        .width(Length::FillPortion(1))
+        .style(focusable_outline_button(
+            p,
+            props.focus == FocusId::SettingsDeepRepair,
+            RADIUS_MD,
+        ))
+        .on_press_maybe((!busy).then_some(UiMessage::StartVerify {
+            deep_and_repair: true,
+        })),
+    ]
+    .spacing(12);
+
+    let theme_label = if p.is_dark {
+        "当前外观：掌机深色模式（点击切换为官方浅灰白风格）"
+    } else {
+        "当前外观：官方浅灰白风格（点击切换为掌机深色模式）"
+    };
+    let theme_btn = button(text(theme_label).size(FONT_BODY))
+        .padding(Padding::from([12.0, 16.0]))
+        .width(Length::Fill)
+        .style(focusable_outline_button(
+            p,
+            props.focus == FocusId::SettingsToggleTheme,
+            RADIUS_MD,
+        ))
+        .on_press(UiMessage::ToggleDarkMode);
+
+    let mut sec_links = row![].spacing(10);
+    for (idx, &(label, url)) in SECONDARY_PORTAL_LINKS.iter().enumerate() {
+        sec_links = sec_links.push(
+            button(text(label).size(FONT_SM))
+                .padding(Padding::from([10.0, 14.0]))
+                .width(Length::FillPortion(1))
+                .style(focusable_outline_button(
+                    p,
+                    props.focus == FocusId::SettingsSecondaryLink(idx),
+                    RADIUS_SM,
+                ))
+                .on_press(UiMessage::OpenExternalUrl(url.to_string())),
+        );
+    }
+
+    let mut col = column![
+        row![
+            text("设置与客户端维护").size(FONT_LG).color(p.text_primary),
+            horizontal_space(),
+            text(props.version_label).size(FONT_XS).color(p.text_muted),
+        ]
+        .align_y(Alignment::Center),
+        text(props.storage_summary).size(FONT_XS).color(p.text_muted),
+        horizontal_rule(1).style(move |_| rule::Style {
+            color: p.border_subtle,
+            width: 1,
+            radius: 0.0.into(),
+            fill_mode: rule::FillMode::Full,
+        }),
+        text("客户端校验与修复").size(FONT_SM).color(p.text_secondary),
+        verify_row,
+    ]
+    .spacing(10);
+
+    if let Some(err) = props.error_banner.filter(|s| !s.is_empty()) {
+        col = col.push(
+            container(text(err).size(FONT_XS).color(p.danger))
+                .padding(Padding::from([8.0, 12.0]))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.danger_soft_bg)),
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: RADIUS_SM.into(),
+                    },
+                    ..Default::default()
+                }),
+        );
+    } else if !props.verify_banner.is_empty() {
+        col = col.push(
+            container(text(props.verify_banner).size(FONT_SM).color(p.accent_active))
+                .padding(Padding::from([8.0, 12.0]))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.accent_soft_bg)),
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: RADIUS_SM.into(),
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+
+    col = col
+        .push(text("界面外观").size(FONT_SM).color(p.text_secondary))
+        .push(theme_btn)
+        .push(text("更多官方服务").size(FONT_SM).color(p.text_secondary))
+        .push(sec_links);
+
+    container(scrollable(col).height(Length::Fill))
+        .padding(16.0)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(translucent_panel_style(p, RADIUS_LG))
+        .into()
 }
