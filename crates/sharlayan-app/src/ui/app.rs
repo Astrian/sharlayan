@@ -35,8 +35,9 @@ use sharlayan_cn::news::{
 };
 use sharlayan_cn::updater::{
     build_patch_http_agent, check_cn_update_plan, default_verify_index_path,
-    execute_cn_update_plan_with_stats, format_patch_download_status, repair_cn_damaged_files,
-    resolve_client_root, verify_cn_client, PatchStageProgress, PatchUpdatePlan,
+    execute_cn_update_plan_with_stats, format_patch_apply_status, format_patch_download_status,
+    repair_cn_damaged_files, resolve_client_root, verify_cn_client, PatchStageProgress,
+    PatchUpdatePlan,
 };
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::browser::{
@@ -1327,7 +1328,31 @@ impl SharlayanGuiApp {
                             ),
                         }
                     }
-                    PatchStageProgress::Applying { .. } => BottomActionState::ApplyingPatch,
+                    PatchStageProgress::Applying {
+                        processed_bytes,
+                        total_bytes,
+                        files_done,
+                        files_total,
+                        bytes_per_sec,
+                    } => {
+                        let ratio = if total_bytes > 0 {
+                            (processed_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32
+                        } else if files_total > 0 {
+                            (files_done as f64 / files_total as f64).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        BottomActionState::ApplyingPatch {
+                            ratio_0_to_1: ratio,
+                            status_text: format_patch_apply_status(
+                                processed_bytes,
+                                total_bytes,
+                                files_done,
+                                files_total,
+                                bytes_per_sec,
+                            ),
+                        }
+                    }
                 };
                 self.sanitize_dashboard_focus();
                 Task::none()
@@ -1843,7 +1868,7 @@ impl SharlayanGuiApp {
         if matches!(
             self.action_state,
             BottomActionState::Downloading { .. }
-                | BottomActionState::ApplyingPatch
+                | BottomActionState::ApplyingPatch { .. }
                 | BottomActionState::Verifying
                 | BottomActionState::Launching
         ) {
@@ -2008,7 +2033,7 @@ impl SharlayanGuiApp {
                     self.action_state,
                     BottomActionState::CheckingVersion
                         | BottomActionState::Downloading { .. }
-                        | BottomActionState::ApplyingPatch
+                        | BottomActionState::ApplyingPatch { .. }
                         | BottomActionState::Verifying
                         | BottomActionState::Launching
                 );

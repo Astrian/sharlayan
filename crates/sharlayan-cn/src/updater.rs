@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use sharlayan_core::md5::Md5Hasher;
 use sharlayan_core::patch::{
-    apply_xdelta3_file_1read3compute, temp_patch_path_for, write_verified_new_file,
+    apply_xdelta3_file_1read3compute_with_hook, temp_patch_path_for,
+    write_verified_new_file_with_hook,
 };
 use sharlayan_core::region::RegionProvider;
 use sharlayan_core::storage::IoSchedulePolicy;
@@ -116,8 +117,35 @@ pub enum PatchStageProgress {
         total_bytes: u64,
         bytes_per_sec: f64,
     },
-    /// Merging `xdelta3` archives onto disk ("1-Read-3-Compute").
-    Applying { detail: String },
+    /// Merging `xdelta3` archives onto disk ("1-Read-3-Compute") with live byte/file progress & ETA.
+    Applying {
+        processed_bytes: u64,
+        total_bytes: u64,
+        files_done: usize,
+        files_total: usize,
+        bytes_per_sec: f64,
+    },
+}
+
+/// Formats `Applying` (asset merge) progress into Figma's `Bottombar` status string
+/// (e.g. `"合并中 3.2 GB / 8.5 GB - 42s"` or `"合并中 210 MB / 540 MB - 6s"`).
+pub fn format_patch_apply_status(
+    processed_bytes: u64,
+    total_bytes: u64,
+    files_done: usize,
+    files_total: usize,
+    bytes_per_sec: f64,
+) -> String {
+    if total_bytes > 0 {
+        format!(
+            "合并中 {}",
+            format_patch_download_status(processed_bytes, total_bytes, bytes_per_sec)
+        )
+    } else if files_total > 0 {
+        format!("合并中 {} / {}", files_done.min(files_total), files_total)
+    } else {
+        "合并中...".to_string()
+    }
 }
 
 /// Formats byte progress and transfer speed into Figma's `Bottombar` status string
@@ -670,6 +698,36 @@ where
             fallback_seeks_total: 0,
         };
 
+        // Pre-compute total merge bytes & file count across all `.zip` archives in this step
+        // so the bottom bar shows live byte/ETA progress throughout `Applying`!
+        let mut step_merge_total_bytes = 0u64;
+        let mut step_merge_total_files = 0usize;
+        for zip_path in &downloaded_zips {
+            if let Ok(arch) = PatchZipArchive::open(zip_path) {
+                if let Ok(xml_bytes) = arch.read_entry_to_vec("patch_delta_direct.dat") {
+                    let xml_text = String::from_utf8_lossy(&xml_bytes);
+                    if let Ok(m) = parse_patch_delta_direct_xml(&xml_text) {
+                        step_merge_total_files += m.delta_files.len() + m.new_files.len();
+                        for (target_rel, _) in &m.delta_files {
+                            let sz = fs::metadata(root.join(target_rel))
+                                .map(|meta| meta.len())
+                                .unwrap_or(0);
+                            step_merge_total_bytes = step_merge_total_bytes.saturating_add(sz);
+                        }
+                        for (_, zip_new_entry) in &m.new_files {
+                            let sz = arch.entry_uncompressed_size(zip_new_entry).unwrap_or(0);
+                            step_merge_total_bytes = step_merge_total_bytes.saturating_add(sz);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut completed_merge_bytes = 0u64;
+        let mut completed_merge_files = 0usize;
+        let merge_t0 = Instant::now();
+        let mut last_apply_emit: Option<Instant> = None;
+
         for zip_path in &downloaded_zips {
             let apply_msg = format!(
                 "  正在流式合并差分包 {} (一读三算, concurrency={})...",
@@ -681,15 +739,50 @@ where
             );
             on_progress(&apply_msg);
             on_stage(PatchStageProgress::Applying {
-                detail: apply_msg,
+                processed_bytes: completed_merge_bytes,
+                total_bytes: step_merge_total_bytes,
+                files_done: completed_merge_files,
+                files_total: step_merge_total_files,
+                bytes_per_sec: 0.0,
             });
-            let sub = apply_patch_zip_archive(
+
+            let sub = apply_patch_zip_archive_with_hook(
                 &root,
                 zip_path,
                 edge,
                 policy,
                 verify_index,
                 on_progress,
+                |in_file_bytes, file_finished_bytes, file_done| {
+                    if file_done {
+                        completed_merge_bytes =
+                            completed_merge_bytes.saturating_add(file_finished_bytes);
+                        completed_merge_files += 1;
+                    } else if let Some(prev) = last_apply_emit {
+                        if prev.elapsed() < Duration::from_millis(40) {
+                            return;
+                        }
+                    }
+                    last_apply_emit = Some(Instant::now());
+                    let cur_bytes = if file_done {
+                        completed_merge_bytes
+                    } else {
+                        completed_merge_bytes.saturating_add(in_file_bytes)
+                    };
+                    let elapsed = merge_t0.elapsed().as_secs_f64();
+                    let bps = if elapsed >= 0.05 && cur_bytes > 0 {
+                        cur_bytes as f64 / elapsed
+                    } else {
+                        0.0
+                    };
+                    on_stage(PatchStageProgress::Applying {
+                        processed_bytes: cur_bytes,
+                        total_bytes: step_merge_total_bytes,
+                        files_done: completed_merge_files,
+                        files_total: step_merge_total_files,
+                        bytes_per_sec: bps,
+                    });
+                },
             )?;
             total_summary.delta_applied += sub.delta_applied;
             total_summary.idempotent_skipped += sub.idempotent_skipped;
@@ -720,6 +813,32 @@ pub fn apply_patch_zip_archive<F>(
 ) -> Result<PackageApplySummary, String>
 where
     F: FnMut(&str),
+{
+    apply_patch_zip_archive_with_hook(
+        client_root,
+        zip_path,
+        edge,
+        policy,
+        verify_index,
+        on_progress,
+        |_, _, _| {},
+    )
+}
+
+/// Applies a single Shengqu `.zip` patch archive while streaming `(in_file_bytes, file_total_bytes, file_done)`
+/// to `on_merge_progress` so GUI progress bars update smoothly even inside multi-gigabyte `.dat` files.
+pub fn apply_patch_zip_archive_with_hook<F, H>(
+    client_root: &Path,
+    zip_path: &Path,
+    edge: &PatchEdge,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    on_progress: &mut F,
+    mut on_merge_progress: H,
+) -> Result<PackageApplySummary, String>
+where
+    F: FnMut(&str),
+    H: FnMut(u64, u64, bool),
 {
     let archive = PatchZipArchive::open(zip_path)?;
     let xml_bytes = archive.read_entry_to_vec("patch_delta_direct.dat")?;
@@ -754,9 +873,8 @@ where
             }
             delta_seq += 1;
             let target_full = client_root.join(target_rel);
-            let orig_mb = fs::metadata(&target_full)
-                .map(|m| m.len() as f64 / (1024.0 * 1024.0))
-                .unwrap_or(0.0);
+            let orig_bytes = fs::metadata(&target_full).map(|m| m.len()).unwrap_or(0);
+            let orig_mb = orig_bytes as f64 / (1024.0 * 1024.0);
             on_progress(&format!(
                 "    [{delta_seq}/{total_delta}] 合并 {target_rel} ({orig_mb:.1} MiB)..."
             ));
@@ -764,13 +882,16 @@ where
             let exp_res = manifest.result_md5.get(target_rel).map(String::as_str);
 
             let delta_stream = archive.open_entry_stream(zip_delta_entry)?;
-            match apply_xdelta3_file_1read3compute(
+            match apply_xdelta3_file_1read3compute_with_hook(
                 &target_full,
                 delta_stream,
                 &target_full,
                 exp_orig,
                 exp_res,
                 policy.stream_buffer_bytes,
+                |cur_orig_bytes| {
+                    on_merge_progress(cur_orig_bytes.min(orig_bytes), orig_bytes, false);
+                },
             ) {
                 Ok(stats) => {
                     summary.delta_applied += 1;
@@ -780,6 +901,7 @@ where
                         &target_full,
                         stats.result_md5_upper,
                     );
+                    on_merge_progress(orig_bytes, orig_bytes, true);
                 }
                 Err(err) => {
                     // Crash-resume idempotency: if a previous interrupted run already patched this file
@@ -793,6 +915,7 @@ where
                                 ));
                                 summary.idempotent_skipped += 1;
                                 verify_index.record_known_file(target_rel, &target_full, cur_md5);
+                                on_merge_progress(orig_bytes, orig_bytes, true);
                                 continue;
                             }
                         }
@@ -809,15 +932,26 @@ where
             }
             let target_full = client_root.join(target_rel);
             let exp_new = manifest.new_md5.get(target_rel).map(String::as_str);
+            let expected_bytes = archive.entry_uncompressed_size(zip_new_entry).unwrap_or(0);
             let entry_stream = archive.open_entry_stream(zip_new_entry)?;
-            let (actual_md5, _) = write_verified_new_file(
+            let (actual_md5, written) = write_verified_new_file_with_hook(
                 entry_stream,
                 &target_full,
                 exp_new,
                 policy.stream_buffer_bytes,
+                |cur_written| {
+                    let cap = if expected_bytes > 0 {
+                        cur_written.min(expected_bytes)
+                    } else {
+                        cur_written
+                    };
+                    on_merge_progress(cap, expected_bytes, false);
+                },
             )?;
             summary.new_written += 1;
             verify_index.record_known_file(target_rel, &target_full, actual_md5);
+            let done_bytes = if expected_bytes > 0 { expected_bytes } else { written };
+            on_merge_progress(done_bytes, done_bytes, true);
         }
 
         // 3. Empty placeholder files (`EmptyPathInfo`)
@@ -1412,5 +1546,10 @@ mod tests {
             format_patch_download_status(185 * MIB, 420 * MIB, (235 * MIB) as f64 / 12.0),
             "185 MB / 420 MB - 12s"
         );
+        assert_eq!(
+            format_patch_apply_status(200 * MIB, 500 * MIB, 2, 5, (300 * MIB) as f64 / 10.0),
+            "合并中 200 MB / 500 MB - 10s"
+        );
+        assert_eq!(format_patch_apply_status(0, 0, 3, 7, 0.0), "合并中 3 / 7");
     }
 }

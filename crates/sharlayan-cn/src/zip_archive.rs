@@ -138,6 +138,12 @@ impl PatchZipArchive {
         Ok(out)
     }
 
+    /// Returns the uncompressed byte size recorded in the Central Directory for `name`, if present.
+    pub fn entry_uncompressed_size(&self, name: &str) -> Option<u64> {
+        let norm = normalize_zip_key(name);
+        self.entries_by_norm_name.get(&norm).map(|m| m.uncompressed_size)
+    }
+
     /// Opens a streaming reader for `name` that verifies uncompressed length & CRC-32 at EOF.
     pub fn open_entry_stream(&self, name: &str) -> Result<Box<dyn Read>, String> {
         let norm = normalize_zip_key(name);

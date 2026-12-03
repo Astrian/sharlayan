@@ -50,6 +50,28 @@ pub fn apply_xdelta3_file_1read3compute<D: Read>(
     expected_result_md5: Option<&str>,
     stream_buffer_bytes: usize,
 ) -> Result<PatchApplyStats, String> {
+    apply_xdelta3_file_1read3compute_with_hook(
+        old_file_path,
+        delta_reader,
+        target_file_path,
+        expected_origin_md5,
+        expected_result_md5,
+        stream_buffer_bytes,
+        |_| {},
+    )
+}
+
+/// Applies an `xdelta3` / RFC 3284 delta stream (`delta_reader`) onto `old_file_path` while
+/// reporting monotonically advancing origin bytes (`on_origin_cursor`) for live UI merge progress.
+pub fn apply_xdelta3_file_1read3compute_with_hook<D: Read, F: FnMut(u64)>(
+    old_file_path: &Path,
+    delta_reader: D,
+    target_file_path: &Path,
+    expected_origin_md5: Option<&str>,
+    expected_result_md5: Option<&str>,
+    stream_buffer_bytes: usize,
+    mut on_origin_cursor: F,
+) -> Result<PatchApplyStats, String> {
     let buf_cap = stream_buffer_bytes.max(64 * 1024);
     let old_file = File::open(old_file_path).map_err(|e| {
         format!(
@@ -73,7 +95,12 @@ pub fn apply_xdelta3_file_1read3compute<D: Read>(
         .map_err(|e| format!("failed creating staging file {}: {e}", tmp_path.display()))?;
 
     let outcome = (|| -> Result<PatchApplyStats, String> {
-        let mut source = SequentialHashingSource::new(old_file, old_file_path, buf_cap);
+        let mut source = SequentialHashingSource::new(
+            old_file,
+            old_file_path,
+            buf_cap,
+            &mut on_origin_cursor,
+        );
         let mut out_writer = HashingTargetWriter::new(BufWriter::with_capacity(buf_cap, tmp_file));
 
         let windows_decoded = decode_vcdiff_stream(&mut source, delta_reader, &mut out_writer)?;
@@ -137,10 +164,28 @@ pub fn apply_xdelta3_file_1read3compute<D: Read>(
 /// Writes a full replacement file (`NewPathInfo`) while computing & verifying its MD5 in flight,
 /// followed by `fsync` + atomic `rename`.
 pub fn write_verified_new_file<R: Read>(
+    reader: R,
+    target_file_path: &Path,
+    expected_md5: Option<&str>,
+    stream_buffer_bytes: usize,
+) -> Result<(String, u64), String> {
+    write_verified_new_file_with_hook(
+        reader,
+        target_file_path,
+        expected_md5,
+        stream_buffer_bytes,
+        |_| {},
+    )
+}
+
+/// Writes a full replacement file (`NewPathInfo`) while reporting cumulative written bytes
+/// (`on_written_bytes`) and verifying its MD5 before `fsync` + atomic `rename`.
+pub fn write_verified_new_file_with_hook<R: Read, F: FnMut(u64)>(
     mut reader: R,
     target_file_path: &Path,
     expected_md5: Option<&str>,
     stream_buffer_bytes: usize,
+    mut on_written_bytes: F,
 ) -> Result<(String, u64), String> {
     let buf_cap = stream_buffer_bytes.max(64 * 1024);
     if let Some(parent) = target_file_path.parent() {
@@ -158,6 +203,8 @@ pub fn write_verified_new_file<R: Read>(
     let res = (|| -> Result<(String, u64), String> {
         let mut writer = HashingTargetWriter::new(BufWriter::with_capacity(buf_cap, tmp_file));
         let mut chunk = vec![0u8; buf_cap.min(1024 * 1024)];
+        let mut cumulative = 0u64;
+        let mut last_reported = 0u64;
         loop {
             let n = reader
                 .read(&mut chunk)
@@ -168,7 +215,13 @@ pub fn write_verified_new_file<R: Read>(
             writer
                 .write_all(&chunk[..n])
                 .map_err(|e| format!("error writing {}: {e}", tmp_path.display()))?;
+            cumulative += n as u64;
+            if cumulative - last_reported >= 2 * 1024 * 1024 {
+                last_reported = cumulative;
+                on_written_bytes(cumulative);
+            }
         }
+        on_written_bytes(cumulative);
         let (buf_writer, actual_md5, written) = writer.finalize()?;
         if let Some(exp) = expected_md5.map(str::trim).filter(|s| !s.is_empty()) {
             if !actual_md5.eq_ignore_ascii_case(exp) {
@@ -231,11 +284,13 @@ trait SourceWindowProvider {
     fn read_source_segment(&mut self, pos: u64, len: usize, out: &mut Vec<u8>) -> Result<(), String>;
 }
 
-struct SequentialHashingSource<'a> {
+struct SequentialHashingSource<'a, F> {
     seq_file: File,
     origin_path: &'a Path,
     hasher: Md5Hasher,
     stream_cursor: u64,
+    last_reported_cursor: u64,
+    on_cursor: &'a mut F,
     eof_reached: bool,
     window_start: u64,
     window_ring: VecDeque<u8>,
@@ -244,19 +299,33 @@ struct SequentialHashingSource<'a> {
     fallback_seeks: usize,
 }
 
-impl<'a> SequentialHashingSource<'a> {
-    fn new(seq_file: File, origin_path: &'a Path, stream_buf_bytes: usize) -> Self {
+impl<'a, F: FnMut(u64)> SequentialHashingSource<'a, F> {
+    fn new(
+        seq_file: File,
+        origin_path: &'a Path,
+        stream_buf_bytes: usize,
+        on_cursor: &'a mut F,
+    ) -> Self {
         Self {
             seq_file,
             origin_path,
             hasher: Md5Hasher::new(),
             stream_cursor: 0,
+            last_reported_cursor: 0,
+            on_cursor,
             eof_reached: false,
             window_start: 0,
             window_ring: VecDeque::new(),
             io_buf: vec![0u8; stream_buf_bytes.min(4 * 1024 * 1024)],
             fallback_file: None,
             fallback_seeks: 0,
+        }
+    }
+
+    fn maybe_report_progress(&mut self, force: bool) {
+        if force || self.stream_cursor - self.last_reported_cursor >= 2 * 1024 * 1024 {
+            self.last_reported_cursor = self.stream_cursor;
+            (self.on_cursor)(self.stream_cursor);
         }
     }
 
@@ -294,6 +363,7 @@ impl<'a> SequentialHashingSource<'a> {
                 self.window_ring.extend(chunk.iter().copied());
             }
             self.stream_cursor = next_cursor;
+            self.maybe_report_progress(false);
         }
         Ok(())
     }
@@ -311,7 +381,9 @@ impl<'a> SequentialHashingSource<'a> {
             }
             self.hasher.update(&self.io_buf[..n]);
             self.stream_cursor += n as u64;
+            self.maybe_report_progress(false);
         }
+        self.maybe_report_progress(true);
         Ok(())
     }
 
@@ -320,7 +392,7 @@ impl<'a> SequentialHashingSource<'a> {
     }
 }
 
-impl SourceWindowProvider for SequentialHashingSource<'_> {
+impl<F: FnMut(u64)> SourceWindowProvider for SequentialHashingSource<'_, F> {
     fn read_source_segment(&mut self, pos: u64, len: usize, out: &mut Vec<u8>) -> Result<(), String> {
         out.clear();
         if len == 0 {

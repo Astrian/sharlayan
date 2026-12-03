@@ -43,7 +43,10 @@ pub enum BottomActionState {
         ratio_0_to_1: f32,
         status_text: String,
     },
-    ApplyingPatch,
+    ApplyingPatch {
+        ratio_0_to_1: f32,
+        status_text: String,
+    },
     Verifying,
     Ready,
     Launching,
@@ -57,7 +60,7 @@ impl BottomActionState {
             Self::Ready | Self::Error(_) => !is_logged_in || selected_area_open,
             Self::CheckingVersion
             | Self::Downloading { .. }
-            | Self::ApplyingPatch
+            | Self::ApplyingPatch { .. }
             | Self::Verifying
             | Self::Launching => false,
         }
@@ -180,10 +183,13 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
         BottomActionState::Downloading {
             ratio_0_to_1,
             status_text,
+        }
+        | BottomActionState::ApplyingPatch {
+            ratio_0_to_1,
+            status_text,
         } => view_loading_progress_box(p, *ratio_0_to_1, status_text),
 
         BottomActionState::CheckingVersion
-        | BottomActionState::ApplyingPatch
         | BottomActionState::Verifying
         | BottomActionState::Launching => container(
             text("请稍等")
