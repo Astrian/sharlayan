@@ -24,13 +24,13 @@ use iced::keyboard::{self, Key};
 use iced::mouse;
 use iced::touch;
 use iced::widget::{column, container, image, stack, text_input};
-use iced::{window, ContentFit, Element, Font, Length, Size, Subscription, Task, Theme};
+use iced::{window, Color, ContentFit, Element, Font, Length, Size, Subscription, Task, Theme};
 use sharlayan_cn::auth::{
     LoginPollOutcome, PrimaryCredentialOutcome, PushLoginChallenge, QrLoginChallenge, SdoCasClient,
 };
 use sharlayan_cn::lan_bridge::CnLanAuthBackend;
 use sharlayan_cn::news::{
-    fetch_banner_image_bytes, fetch_cn_launcher_feed, load_or_fetch_m_def_background,
+    fetch_banner_image_bytes, fetch_cn_launcher_feed, load_or_fetch_launcher_background,
     CnAreaWorldGroup, CnBannerItem, CnNewsItem, PRIMARY_PORTAL_LINKS, SECONDARY_PORTAL_LINKS,
 };
 use sharlayan_cn::updater::{
@@ -58,7 +58,7 @@ use crate::ui::focus::{
 };
 use crate::ui::gamepad::{GamepadAction, GamepadPoller};
 use crate::ui::qr_render::{
-    render_daoyu_qr_handle, render_frosted_bottom_bar_handle, render_url_qr_handle,
+    render_daoyu_qr_handle, render_url_qr_handle, sample_bottom_bar_acrylic_stops,
 };
 use crate::ui::theme::{
     app_root_style, PaletteTokens, GAMESCOPE_SCALE_FACTOR, LOGICAL_HEIGHT, LOGICAL_WIDTH,
@@ -70,7 +70,9 @@ use crate::ui::views::dashboard::{view_upper_content, DashboardUpperProps};
 use crate::ui::views::login::{
     view_good_to_know, view_login, GoodToKnowProps, LoginViewProps, LOGIN_WIZARD_INPUT_ID,
 };
-use crate::ui::views::{LocalAccountStepOutcome, LocalPasswordStepOutcome, UiMessage};
+use crate::ui::views::{
+    set_svg_raster_scale, LocalAccountStepOutcome, LocalPasswordStepOutcome, UiMessage,
+};
 
 /// Initial paths & overrides passed into a single GUI window session.
 #[derive(Debug, Clone, Default)]
@@ -165,7 +167,7 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
     let win_settings = window::Settings {
         size: Size::new(LOGICAL_WIDTH, LOGICAL_HEIGHT),
         min_size: Some(Size::new(LOGICAL_WIDTH, LOGICAL_HEIGHT)),
-        decorations: !gaming_mode,
+        decorations: false,
         ..Default::default()
     };
 
@@ -195,6 +197,7 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
 struct SharlayanGuiApp {
     decision_sink: Arc<Mutex<GuiExitDecision>>,
     window_scale: f64,
+    is_fullscreen: bool,
     base_sans_font: Font,
     launcher_cfg_path: Option<PathBuf>,
     launcher_cfg: LauncherConfig,
@@ -204,7 +207,7 @@ struct SharlayanGuiApp {
     lan_ip_override: Option<String>,
     storage_summary: String,
     m_def_bg_image: Option<image::Handle>,
-    frosted_bar_image: Option<image::Handle>,
+    acrylic_bar_stops: Option<[Color; 3]>,
 
     screen: ScreenMode,
     focus: FocusId,
@@ -341,6 +344,7 @@ impl SharlayanGuiApp {
         };
 
         let compat_for_bg = launcher_cfg.compat_data_path.clone();
+        let wallpaper_key_for_bg = launcher_cfg.wallpaper_key.clone();
 
         let app = Self {
             decision_sink,
@@ -349,6 +353,7 @@ impl SharlayanGuiApp {
             } else {
                 1.0
             },
+            is_fullscreen: true,
             base_sans_font,
             launcher_cfg_path,
             launcher_cfg,
@@ -358,7 +363,7 @@ impl SharlayanGuiApp {
             lan_ip_override: gui_cfg.lan_ip_override,
             storage_summary,
             m_def_bg_image: None,
-            frosted_bar_image: None,
+            acrylic_bar_stops: None,
 
             screen,
             focus: initial_focus,
@@ -417,15 +422,9 @@ impl SharlayanGuiApp {
         };
 
         let mut tasks = vec![
-            spawn_m_def_bg_task(client_root.clone(), compat_for_bg),
+            spawn_m_def_bg_task(client_root.clone(), compat_for_bg, wallpaper_key_for_bg),
             spawn_bootstrap_task(client_root),
         ];
-        if gaming_mode {
-            tasks.push(
-                window::get_latest()
-                    .and_then(|id| window::change_mode(id, window::Mode::Fullscreen)),
-            );
-        }
         if screen == ScreenMode::Login {
             tasks.push(spawn_daoyu_qr_task(selected_area_id));
         }
@@ -798,6 +797,8 @@ impl SharlayanGuiApp {
 
     fn subscription(&self) -> Subscription<UiMessage> {
         let gamepad_sub = Subscription::run(gamepad_and_tick_stream);
+        let open_sub = window::open_events().map(UiMessage::WindowOpened);
+        let resize_sub = window::resize_events().map(|(id, _)| UiMessage::QueryWindowScale(id));
         let event_sub = if self.input_editing && self.is_wizard_input_focusable() {
             event::listen_with(map_runtime_event_editing)
         } else if self.screen == ScreenMode::Login {
@@ -806,12 +807,45 @@ impl SharlayanGuiApp {
             event::listen_with(map_runtime_event_dashboard_nav)
         };
 
-        Subscription::batch([gamepad_sub, event_sub])
+        Subscription::batch([gamepad_sub, open_sub, resize_sub, event_sub])
     }
 
     fn update(&mut self, msg: UiMessage) -> Task<UiMessage> {
         match msg {
             UiMessage::Tick250ms => self.on_tick_250ms(),
+            UiMessage::WindowOpened(id) => {
+                let scale_task =
+                    window::get_scale_factor(id).map(UiMessage::WindowScaleDetected);
+                if self.is_fullscreen {
+                    Task::batch([
+                        window::change_mode(id, window::Mode::Fullscreen),
+                        scale_task,
+                    ])
+                } else {
+                    scale_task
+                }
+            }
+            UiMessage::QueryWindowScale(id) => {
+                window::get_scale_factor(id).map(UiMessage::WindowScaleDetected)
+            }
+            UiMessage::WindowScaleDetected(os_scale) => {
+                set_svg_raster_scale(os_scale * (self.window_scale as f32));
+                Task::none()
+            }
+            UiMessage::ToggleFullscreen => {
+                self.is_fullscreen = !self.is_fullscreen;
+                let target_mode = if self.is_fullscreen {
+                    window::Mode::Fullscreen
+                } else {
+                    window::Mode::Windowed
+                };
+                window::get_latest().and_then(move |id| {
+                    Task::batch([
+                        window::toggle_decorations(id),
+                        window::change_mode(id, target_mode),
+                    ])
+                })
+            }
             UiMessage::Gamepad(act) => self.on_gamepad_action(act),
 
             // --- First-Run Disclaimer ---
@@ -1070,9 +1104,9 @@ impl SharlayanGuiApp {
 
             // --- Async Completions ---
             UiMessage::MDefBackgroundLoaded(opt_pair) => {
-                if let Some((bytes, frosted_opt)) = opt_pair {
+                if let Some((bytes, stops_opt)) = opt_pair {
                     self.m_def_bg_image = Some(image::Handle::from_bytes(bytes));
-                    self.frosted_bar_image = frosted_opt;
+                    self.acrylic_bar_stops = stops_opt;
                 }
                 Task::none()
             }
@@ -2013,7 +2047,7 @@ impl SharlayanGuiApp {
                         account_masked,
                         selected_area_open: self.selected_area_open(),
                         action_state: &self.action_state,
-                        frosted_bar_image: self.frosted_bar_image.as_ref(),
+                        acrylic_stops: self.acrylic_bar_stops,
                     }),
                 ]
                 .width(Length::Fill)
@@ -2022,8 +2056,8 @@ impl SharlayanGuiApp {
                 if let Some(bg_handle) = self.m_def_bg_image.as_ref().filter(|_| !p.is_dark) {
                     stack![
                         image(bg_handle.clone())
-                            .width(Length::Fixed(LOGICAL_WIDTH))
-                            .height(Length::Fixed(LOGICAL_HEIGHT))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
                             .content_fit(ContentFit::Cover),
                         foreground,
                     ]
@@ -2132,6 +2166,7 @@ fn map_runtime_event_editing(
                 Some(UiMessage::Gamepad(GamepadAction::Move(FocusDir::Down)))
             }
             Key::Named(Named::F1) => Some(UiMessage::Gamepad(GamepadAction::Menu)),
+            Key::Named(Named::F11) => Some(UiMessage::ToggleFullscreen),
             _ => None,
         },
         _ => None,
@@ -2179,6 +2214,7 @@ fn map_runtime_event_login_nav(
             }
             Key::Named(Named::Escape) => Some(UiMessage::Gamepad(GamepadAction::Back)),
             Key::Named(Named::F1) => Some(UiMessage::Gamepad(GamepadAction::Menu)),
+            Key::Named(Named::F11) => Some(UiMessage::ToggleFullscreen),
             _ if !modifiers.command() && !modifiers.control() && !modifiers.alt() => {
                 let s = text?;
                 let first = s.chars().next()?;
@@ -2232,6 +2268,7 @@ fn map_runtime_event_dashboard_nav(
         Key::Named(Named::Home) => Some(UiMessage::Gamepad(GamepadAction::TriggerLeft)),
         Key::Named(Named::End) => Some(UiMessage::Gamepad(GamepadAction::TriggerRight)),
         Key::Named(Named::F1) => Some(UiMessage::Gamepad(GamepadAction::Menu)),
+        Key::Named(Named::F11) => Some(UiMessage::ToggleFullscreen),
         Key::Character(ref c) => match c.as_str() {
             "x" | "X" => Some(UiMessage::Gamepad(GamepadAction::ShortcutX)),
             "y" | "Y" => Some(UiMessage::Gamepad(GamepadAction::ShortcutY)),
@@ -2299,12 +2336,17 @@ where
 fn spawn_m_def_bg_task(
     client_root: Option<PathBuf>,
     compat_data: Option<PathBuf>,
+    wallpaper_key: Option<String>,
 ) -> Task<UiMessage> {
     perform_blocking(
         move || {
-            let bytes = load_or_fetch_m_def_background(client_root.as_deref(), compat_data.as_deref())?;
-            let frosted = render_frosted_bottom_bar_handle(&bytes);
-            Some((bytes, frosted))
+            let bytes = load_or_fetch_launcher_background(
+                client_root.as_deref(),
+                compat_data.as_deref(),
+                wallpaper_key.as_deref(),
+            )?;
+            let stops = sample_bottom_bar_acrylic_stops(&bytes);
+            Some((bytes, stops))
         },
         UiMessage::MDefBackgroundLoaded,
     )

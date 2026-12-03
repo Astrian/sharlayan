@@ -138,9 +138,10 @@
 - **职责切分（`crates/sharlayan-app/src/ui/`）**：
   - `theme.rs`：集中管理语义化 `PaletteTokens`（浅色/深色）、`960 × 540` 逻辑画布（在 `1920 × 1080` `gamescope` 下按 `@2x` 整数倍率映射）、字号阶梯、悬浮磨砂底栏样式，以及零布局位移 `outline-2 outline-offset-2 outline-accent` 包装器（`with_focus_outline`，恒定预留 `4px` 外扩边距防止焦点切换抖动）；
   - `focus.rs`：纯函数实现的 2D 十字键/摇杆焦点状态转移图（首次运行须知页、三模登录左栏与向导表单、主界面三栏内容区及悬浮底栏全可点击元素漫游、底栏 `LT / RT` 扳机隐藏跳转）；
-  - `qr_render.rs`：高清无白边整数倍 RGBA 二维码渲染，以及基于 `m_def.jpg` 底部切片预模糊合成的 `944 × 60`（`1888 × 120 @2x`）抗锯齿圆角磨砂玻璃贴图生成；
-  - `views/{login,dashboard,bottom_bar}.rs`：零网络/磁盘副作用的纯视图渲染函数，覆盖首次运行《使用前须知》、10 状态登录流程、主界面 `news / systemstat / pref` 三栏视图（进入大区切换内聚于服务器状态页）与悬浮磨砂底栏（`启动游戏 / 前往登录 / 还没开门 / 请稍等 / 实时字节与 ETA 进度条`）；
-  - `app.rs`：状态机编排、预汇总 `FileList.dat` 总字节数的实时流式下载进度管道（`execute_cn_update_plan_with_stats`）、输入框焦点解耦与进程交接。
+  - `qr_render.rs`：高清无白边整数倍 RGBA 二维码渲染，以及基于壁纸底部左/中/右三区均值与感知色度增强（Luminosity Boost）的 Windows 11 亚克力/云母三段取色（`sample_bottom_bar_acrylic_stops`，配合 `theme.rs` 的 Oklab `Gradient::Linear` 与独立抗裁剪 `8px` 投影层，彻底消除任意屏幕比例或分数缩放下的底栏接缝错位）；
+  - `views/mod.rs`：共享消息定义与 **`4x`（16 倍子像素）`resvg` 超采样图标光栅化缓存管线**（绕开 `iced_wgpu` 内置 `svg` 硬编码 `FilterMode::Nearest` 导致的分数缩放锯齿断层，改走物理分辨率对齐 + `FilterMethod::Linear` 双线性采样与深色细笔画 Gamma 补偿）；
+  - `views/{login,dashboard,bottom_bar}.rs`：零网络/磁盘副作用的纯视图渲染函数，覆盖首次运行《使用前须知》、10 状态登录流程、主界面 `news / systemstat / pref` 三栏视图（进入大区切换内聚于服务器状态页）与左右 `0.5rem` 自适应拉伸悬浮亚克力底栏（`启动游戏 / 前往登录 / 还没开门 / 请稍等 / 实时字节与 ETA 进度条`）；
+  - `app.rs`：默认无边框全屏（`F11` 可切换窗口模式）、官方角色壁纸按需拉取缓存（`wallpaper_key` 对应 `CategoryCode=8322`）、状态机编排、实时流式下载进度管道（`execute_cn_update_plan_with_stats`）、输入框焦点解耦与进程交接。
 - **内嵌静态 TrueType（`glyf`）字体子集**：
   - Bazzite / Fedora 系统自带的 `NotoSerifCJK-VF.ttc` 采用 OpenType `CFF2` 可变轮廓，`iced 0.13` 底层 `swash 0.1` 尚不支持光栅化 `CFF2`（会回退成豆腐块）；同时 Linux 中文字体普遍缺失独立斜体字重。
   - 项目内嵌两份轻量静态 `glyf` 字体子集：`NotoSerifSC-Bold-Subset.ttf`（SIL OFL 1.1，用于标题与底栏主按钮衬线粗体）与 `SharlayanSans-Italic-Subset.ttf`（Apache 2.0，由 `DroidSansFallbackFull.ttf` 经 14° 几何斜切生成，用于中文斜体排版）。
@@ -156,10 +157,10 @@
 4. **`0ms` 即时切栏与端口即刻回收**：登录左栏上下切换零延迟即时生效，一旦离开「手机浏览器登录」或「虚拟键盘登录」的一键推送阶段，立即销毁 `LanAuthServer` 监听端口或取消远端推送。
 5. **网格焦点与文本编辑态（`input_editing`）解耦**：虚拟键盘表单中，方向键漫游到输入框仅高亮外部 `outline` 而不锁定内部文本光标（通过聚焦隐藏哨兵释放 `text_input` 键盘捕获），直至按下 `A` 键或触屏点按输入框才进入编辑态，彻底避免桌面模式 Lizard Mode 映射的左方向键被空输入框吞掉导致无法退回左栏。
 
-### 5.4 已知局限与后续演进（非 `16:9` 屏幕比例适配）
+### 5.4 已知局限与后续演进（非 `16:9` 登录固定坐标适配）
 
-- 当前 `960 × 540` 逻辑画布、登录页安全区固定坐标以及主界面底栏的 `@2x`（`1920 × 1080`）壁纸预模糊裁剪均围绕标准 **`16:9`** 掌机视口（如 ROG Ally / Ally X）设计。
-- 在 **非 `16:9` 屏幕或非等比窗口**（例如 `16:10` 的 Steam Deck `1280 × 800`、Legion Go `2560 × 1600`，或桌面模式下受窗口标题栏挤压的实际客户区）中，绝对定位偏移与预裁剪磨砂切片可能与底层 `ContentFit::Cover` 背景图产生错位。后续完成主界面上方三栏定稿后，将统一引入等比视口居中（Letterbox / Safe-Viewport）或基于实时视口尺寸的弹性坐标换算消除该偏差。
+- 主界面悬浮底栏已升级为全宽（左右 `0.5rem` 外边距）亚克力三段 Oklab 线性渐变与独立阴影层，不再依赖固定分辨率切片；但登录页与首次运行须知页的部分安全区固定边距仍围绕标准 **`16:9`** 掌机视口（`960 × 540`）设定。
+- 在 **非 `16:9` 屏幕**（例如 `16:10` 的 Steam Deck `1280 × 800`、Legion Go `2560 × 1600`）中，登录页纵向绝对偏移可能略有偏差，后续完成主界面上方三栏定稿后统一做弹性居中布局。
 
 ---
 

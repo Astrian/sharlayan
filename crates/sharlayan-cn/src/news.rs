@@ -24,6 +24,8 @@ pub const CN_NEWS_LIST_URL: &str =
     "https://cqnews.web.sdo.com/api/news/newsList?gameCode=ff&CategoryCode=8324,8325,8326,8327&pageIndex=0&pageSize=12";
 pub const CN_TOPICS_LIST_URL: &str =
     "https://cqnews.web.sdo.com/api/news/newsList?gameCode=ff&CategoryCode=5310,5311,5312,5313,5316&pageIndex=0&pageSize=8";
+pub const CN_WALLPAPER_LIST_URL: &str =
+    "https://cqnews.web.sdo.com/api/news/newsList?gameCode=ff&CategoryCode=8322&pageIndex=0&pageSize=20";
 pub const CN_WORLD_STATUS_URL: &str =
     "https://ff14act.web.sdo.com/api/serverStatus/getServerStatus";
 pub const CN_PRE_ALL_FILES_LIST_URL: &str =
@@ -432,6 +434,84 @@ pub fn load_local_m_def_background(
         }
     }
     None
+}
+
+/// Loads the configured official character wallpaper (`CategoryCode=8322`, e.g. `"bg1"`..`"bg14"`)
+/// from `$XDG_CACHE_HOME/sharlayan/wallpapers/` or Shengqu's news API, falling back to `m_def.jpg`.
+pub fn load_or_fetch_launcher_background(
+    client_root: Option<&Path>,
+    compat_data: Option<&Path>,
+    wallpaper_key: Option<&str>,
+) -> Option<Vec<u8>> {
+    if let Some(raw_key) = wallpaper_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case("default"))
+    {
+        if let Some(bytes) = load_or_fetch_character_wallpaper(raw_key) {
+            return Some(bytes);
+        }
+    }
+    load_or_fetch_m_def_background(client_root, compat_data)
+}
+
+fn wallpaper_cache_path_for_key(safe_key: &str) -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(xdg)
+                .join("sharlayan/wallpapers")
+                .join(format!("{safe_key}.jpg")),
+        );
+    }
+    env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join(".cache/sharlayan/wallpapers")
+            .join(format!("{safe_key}.jpg"))
+    })
+}
+
+fn load_or_fetch_character_wallpaper(key: &str) -> Option<Vec<u8>> {
+    let safe_key: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if safe_key.is_empty() {
+        return None;
+    }
+
+    if let Some(cache_path) = wallpaper_cache_path_for_key(&safe_key) {
+        if let Ok(bytes) = fs::read(&cache_path) {
+            if bytes.len() > 1024 {
+                return Some(bytes);
+            }
+        }
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(12))
+        .build();
+
+    let raw = fetch_json_text(&agent, CN_WALLPAPER_LIST_URL).ok()?;
+    let items = parse_banners_json(&raw).ok()?;
+    let matched = items
+        .iter()
+        .find(|item| item.title.eq_ignore_ascii_case(&safe_key))
+        .or_else(|| {
+            if safe_key.eq_ignore_ascii_case("character") {
+                items.first()
+            } else {
+                None
+            }
+        })?;
+
+    let bytes = fetch_banner_image_bytes(&matched.image_url).ok()?;
+    if bytes.len() <= 1024 {
+        return None;
+    }
+    if let Some(cache_path) = wallpaper_cache_path_for_key(&safe_key) {
+        let _ = write_atomic_cache_file(&cache_path, &bytes);
+    }
+    Some(bytes)
 }
 
 /// Loads `m_def.jpg` locally (`< 1ms`), or automatically downloads, MD5-verifies, and caches it

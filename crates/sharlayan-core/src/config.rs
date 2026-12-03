@@ -19,6 +19,10 @@ pub struct LauncherConfig {
     pub dark_mode: bool,
     #[serde(default)]
     pub disclaimer_accepted: bool,
+    /// Optional official `CategoryCode=8322` launcher wallpaper key (e.g. `"bg1"`..`"bg14"`),
+    /// or `None` / `"default"` for `LauncherSkin3.0/images/m_def.jpg`.
+    #[serde(default)]
+    pub wallpaper_key: Option<String>,
 }
 
 impl LauncherConfig {

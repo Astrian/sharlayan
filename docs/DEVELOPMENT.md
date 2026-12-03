@@ -136,11 +136,12 @@ ssh <user>@<handheld-ip> "rm -f /tmp/sharlayan_check.png"
    - 确认可执行文件同级存在 `lan-auth-dist/index.html`（或已设置 `SHARLAYAN_LAN_WEB_DIST`）；自定义元素内部渲染务必使用 `src/render.ts` 的 `renderLightDom` 隔离父子 `applyDiff`。
 4. **例行维护期间 `server.json` 仍显示大区开放**：
    - 国服停机维护时 `server.json` 的 `state` 常保持 `1`，需依赖 `getServerStatus` 小服全灭状态自动将大区修正为 `维护中`。
-5. **Figma 导出 SVG 渲染成实心灰块或衬线标题显示豆腐块（`[][]`）**：
-   - Figma 组件集导出的 SVG 若带画板/组件框背板 `<rect>`，在 `iced` 设置单色着色（`svg::Style { color: Some(...) }`）时会将整张矩形染成实心色块；入库前务必确认 `assets/icons/*.svg` 仅含纯 `<path>` 轮廓。
+5. **Figma 导出 SVG 渲染成实心灰块、分数缩放锯齿或衬线标题显示豆腐块（`[][]`）**：
+   - Figma 组件集导出的 SVG 若带画板/组件框背板 `<rect>`，单色着色时会将整张矩形染成实心色块；入库前务必确认 `assets/icons/*.svg` 仅含纯 `<path>` 轮廓。
+   - `iced_wgpu 0.13` 内置 `svg` 组件硬编码使用 `FilterMode::Nearest`，在 KDE 分数缩放（如 `175%`）下会产生抽行/重复行锯齿；界面统一通过 `ui/views/mod.rs` 的 `svg_icon`（`resvg` `4x` 超采样 + `FilterMethod::Linear` 缓存管线）渲染所有 SVG 图标，新增图标请统一接入 `SvgIcon` 枚举而勿直接裸调 `iced::widget::svg`。
    - `iced 0.13`（`swash 0.1`）无法光栅化系统 `NotoSerifCJK-VF.ttc` 的 `CFF2` 轮廓；若界面新增了 `FONT_SERIF_BOLD` 或 `FONT_SANS_ITALIC` 中文字符，必须重新生成对应的静态 `glyf` TrueType 子集字体。
-6. **非 `16:9` 屏幕或缩放窗口下的潜在错位（已知待办）**：
-   - 当前 `960 × 540` 画布及底栏毛玻璃预裁剪切片面向 `16:9` 全屏掌机环境（如 ROG Ally X `1920 × 1080`）；在 `16:10` 屏幕（如 Steam Deck `1280 × 800`）或高度被系统栏压缩的窗口化环境中可能出现纵向偏移或毛玻璃背景错位，待主界面三栏定稿后统一做等比视口适配。
+6. **非 `16:9` 屏幕下登录页固定边距（已知待办）**：
+   - 主界面底栏已改为左右 `0.5rem` 自适应拉伸 + 亚克力三段取色渐变（无视口比例限制），且启动器默认以无边框全屏模式运行（支持 `F11` 切换窗口化）；登录页固定安全区偏移待主界面三栏定稿后统一改为弹性居中。
 
 ---
 

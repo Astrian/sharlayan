@@ -12,16 +12,16 @@
 //!   - Asset / Patch Downloading -> `250 × 60` progress bar (`92 GB / 140 GB - 1h 05m 29s`, `MiSans 12px`)
 
 use iced::border::Radius;
-use iced::widget::{button, column, container, horizontal_space, image, row, stack, text, vertical_space};
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
+use iced::widget::{button, column, container, horizontal_space, row, stack, text, vertical_space};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use crate::ui::focus::{DashboardTab, FocusId};
 use crate::ui::theme::{
-    figma_bottom_bar_shell_style, figma_controller_prompt_button_style,
-    figma_launch_cta_button_style, figma_right_disabled_surface_style, figma_tab_item_button_style,
-    with_focus_outline, PaletteTokens, BOTTOM_BAR_HEIGHT, BOTTOM_BAR_MARGIN, BOTTOM_BAR_WIDTH,
-    FOCUS_OUTLINE_BLEED, FOCUS_OUTLINE_WIDTH, FONT_BODY, FONT_LG, FONT_SERIF_BOLD, FONT_XS,
-    LOADING_BOX_WIDTH, RADIUS_LG, START_BTN_WIDTH,
+    figma_bottom_bar_shadow_style, figma_bottom_bar_shell_style,
+    figma_controller_prompt_button_style, figma_launch_cta_button_style,
+    figma_right_disabled_surface_style, figma_tab_item_button_style, with_focus_outline,
+    PaletteTokens, BOTTOM_BAR_HEIGHT, BOTTOM_BAR_MARGIN, FOCUS_OUTLINE_BLEED, FOCUS_OUTLINE_WIDTH,
+    FONT_BODY, FONT_LG, FONT_SERIF_BOLD, FONT_XS, LOADING_BOX_WIDTH, RADIUS_LG, START_BTN_WIDTH,
 };
 use crate::ui::views::{svg_icon, SvgIcon, UiMessage};
 
@@ -73,7 +73,7 @@ pub struct BottomBarProps<'a> {
     pub account_masked: &'a str,
     pub selected_area_open: bool,
     pub action_state: &'a BottomActionState,
-    pub frosted_bar_image: Option<&'a image::Handle>,
+    pub acrylic_stops: Option<[Color; 3]>,
 }
 
 pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> {
@@ -128,34 +128,22 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
     // ------------------------------------------------------------------------
     // 2. Center: `[L1]` + 3-Tab Bar (`news` / `systemstat` / `pref`) + `[R1]` (`58:3209`)
     // ------------------------------------------------------------------------
-    let l1_btn = button(
-        container(svg_icon(
-            SvgIcon::ControllerL1Outline,
-            12.0,
-            12.0,
-            Some(p.text_secondary),
-        ))
-        .width(Length::Fixed(16.0))
-        .height(Length::Fixed(16.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center),
-    )
+    let l1_btn = button(svg_icon(
+        SvgIcon::ControllerL1Outline,
+        24.0,
+        24.0,
+        Some(p.text_secondary),
+    ))
     .padding(2.0)
     .style(figma_controller_prompt_button_style(p))
     .on_press(UiMessage::PrevDashboardTab);
 
-    let r1_btn = button(
-        container(svg_icon(
-            SvgIcon::ControllerR1Outline,
-            12.0,
-            12.0,
-            Some(p.text_secondary),
-        ))
-        .width(Length::Fixed(16.0))
-        .height(Length::Fixed(16.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center),
-    )
+    let r1_btn = button(svg_icon(
+        SvgIcon::ControllerR1Outline,
+        24.0,
+        24.0,
+        Some(p.text_secondary),
+    ))
     .padding(2.0)
     .style(figma_controller_prompt_button_style(p))
     .on_press(UiMessage::NextDashboardTab);
@@ -232,80 +220,77 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
     };
 
     // ------------------------------------------------------------------------
-    // 4. Assemble `944 × 60` Frosted Bar + Zero-Shift Outer Focus Ring for `Launch btn`
+    // 4. Assemble Full-Width (`0.5rem = 8px` Margin) Acrylic Bar + Shadow + Focus Ring
     // ------------------------------------------------------------------------
-    let has_frosted = props.frosted_bar_image.is_some() && !p.is_dark;
     let bar_foreground = row![left_account, horizontal_space(), right_slot]
         .width(Length::Fill)
         .height(Length::Fill)
         .align_y(Alignment::Center);
 
-    let inner_bar: Element<'a, UiMessage> = if let Some(frost_handle) =
-        props.frosted_bar_image.filter(|_| !p.is_dark)
-    {
-        container(stack![
-            image(frost_handle.clone())
-                .width(Length::Fixed(BOTTOM_BAR_WIDTH))
-                .height(Length::Fixed(BOTTOM_BAR_HEIGHT))
-                .content_fit(ContentFit::Fill),
-            bar_foreground,
-            center_tabs,
-        ])
-        .width(Length::Fixed(BOTTOM_BAR_WIDTH))
+    let inner_bar: Element<'a, UiMessage> = container(stack![bar_foreground, center_tabs])
+        .width(Length::Fill)
         .height(Length::Fixed(BOTTOM_BAR_HEIGHT))
-        .style(figma_bottom_bar_shell_style(p, has_frosted))
-        .into()
-    } else {
-        container(stack![bar_foreground, center_tabs])
-            .width(Length::Fixed(BOTTOM_BAR_WIDTH))
-            .height(Length::Fixed(BOTTOM_BAR_HEIGHT))
-            .style(figma_bottom_bar_shell_style(p, false))
-            .into()
-    };
+        .style(figma_bottom_bar_shell_style(p, props.acrylic_stops))
+        .into();
 
-    let start_focused = props.focus == FocusId::BottomStartGame && can_start;
-    let launch_focus_ring_layer: Element<'a, UiMessage> = row![
-        horizontal_space(),
+    // Give the outer `stack!` full `0.5rem` (`8px` = `BOTTOM_BAR_MARGIN`) margin & shadow headroom
+    // on all 4 sides so the bar stretches fluidly across any viewport width without clipping its shadow.
+    let shadow_layer: Element<'a, UiMessage> = container(
         container(text(""))
-            .width(Length::Fixed(START_BTN_WIDTH + FOCUS_OUTLINE_BLEED * 2.0))
-            .height(Length::Fixed(BOTTOM_BAR_HEIGHT + FOCUS_OUTLINE_BLEED * 2.0))
-            .style(move |_theme| container::Style {
-                background: None,
-                border: Border {
-                    color: if start_focused {
-                        p.accent
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: FOCUS_OUTLINE_WIDTH,
-                    radius: Radius {
-                        top_left: FOCUS_OUTLINE_BLEED,
-                        top_right: RADIUS_LG + FOCUS_OUTLINE_BLEED,
-                        bottom_right: RADIUS_LG + FOCUS_OUTLINE_BLEED,
-                        bottom_left: FOCUS_OUTLINE_BLEED,
-                    },
-                },
-                ..Default::default()
-            }),
-    ]
-    .width(Length::Fixed(BOTTOM_BAR_WIDTH + FOCUS_OUTLINE_BLEED * 2.0))
-    .height(Length::Fixed(BOTTOM_BAR_HEIGHT + FOCUS_OUTLINE_BLEED * 2.0))
+            .width(Length::Fill)
+            .height(Length::Fixed(BOTTOM_BAR_HEIGHT))
+            .style(figma_bottom_bar_shadow_style(p)),
+    )
+    .padding(BOTTOM_BAR_MARGIN)
+    .width(Length::Fill)
+    .height(Length::Fill)
     .into();
 
-    let outer_margin = BOTTOM_BAR_MARGIN - FOCUS_OUTLINE_BLEED; // `8.0 - 4.0 = 4.0`
-    container(stack![
-        launch_focus_ring_layer,
-        container(inner_bar).padding(FOCUS_OUTLINE_BLEED),
-    ])
-    .padding(Padding {
-        top: 0.0,
-        right: outer_margin,
-        bottom: outer_margin,
-        left: outer_margin,
-    })
+    let bar_layer: Element<'a, UiMessage> = container(inner_bar)
+        .padding(BOTTOM_BAR_MARGIN)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+
+    let start_focused = props.focus == FocusId::BottomStartGame && can_start;
+    let ring_inset = BOTTOM_BAR_MARGIN - FOCUS_OUTLINE_BLEED; // `8.0 - 4.0 = 4.0`
+    let launch_focus_ring_layer: Element<'a, UiMessage> = container(
+        row![
+            horizontal_space(),
+            container(text(""))
+                .width(Length::Fixed(START_BTN_WIDTH + FOCUS_OUTLINE_BLEED * 2.0))
+                .height(Length::Fixed(BOTTOM_BAR_HEIGHT + FOCUS_OUTLINE_BLEED * 2.0))
+                .style(move |_theme| container::Style {
+                    background: None,
+                    border: Border {
+                        color: if start_focused {
+                            p.accent
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                        width: FOCUS_OUTLINE_WIDTH,
+                        radius: Radius {
+                            top_left: FOCUS_OUTLINE_BLEED,
+                            top_right: RADIUS_LG + FOCUS_OUTLINE_BLEED,
+                            bottom_right: RADIUS_LG + FOCUS_OUTLINE_BLEED,
+                            bottom_left: FOCUS_OUTLINE_BLEED,
+                        },
+                    },
+                    ..Default::default()
+                }),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fixed(BOTTOM_BAR_HEIGHT + FOCUS_OUTLINE_BLEED * 2.0)),
+    )
+    .padding(ring_inset)
     .width(Length::Fill)
-    .align_x(Alignment::Center)
-    .into()
+    .height(Length::Fill)
+    .into();
+
+    stack![shadow_layer, bar_layer, launch_focus_ring_layer]
+        .width(Length::Fill)
+        .height(Length::Fixed(BOTTOM_BAR_HEIGHT + BOTTOM_BAR_MARGIN * 2.0))
+        .into()
 }
 
 fn view_tab_item<'a>(

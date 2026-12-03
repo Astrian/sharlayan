@@ -71,7 +71,7 @@ pub fn view_upper_content<'a>(props: DashboardUpperProps<'a>) -> Element<'a, UiM
     .padding(Padding {
         top: 16.0,
         right: 16.0,
-        bottom: 8.0,
+        bottom: 4.0,
         left: 16.0,
     })
     .width(Length::Fill)

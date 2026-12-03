@@ -7,8 +7,12 @@ pub mod bottom_bar;
 pub mod dashboard;
 pub mod login;
 
-use iced::widget::{container, svg, text};
-use iced::{Background, Border, Color, Element, Length, Padding};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use iced::widget::{container, image, svg, text};
+use iced::{Background, Border, Color, ContentFit, Element, Length, Padding};
 
 use crate::ui::focus::{DashboardTab, LoginRailItem};
 use crate::ui::gamepad::GamepadAction;
@@ -16,8 +20,12 @@ use crate::ui::theme::{gamepad_badge_style, PaletteTokens, FONT_XS, RADIUS_PILL}
 
 #[derive(Debug, Clone)]
 pub enum UiMessage {
-    // --- Timer & Input ---
+    // --- Timer, Window & Input ---
     Tick250ms,
+    WindowOpened(iced::window::Id),
+    QueryWindowScale(iced::window::Id),
+    WindowScaleDetected(f32),
+    ToggleFullscreen,
     Gamepad(GamepadAction),
 
     // --- First-Run Disclaimer (`Good-to-know`) ---
@@ -60,7 +68,7 @@ pub enum UiMessage {
     ToggleDarkMode,
 
     // --- Background Async Completions ---
-    MDefBackgroundLoaded(Option<(Vec<u8>, Option<iced::widget::image::Handle>)>),
+    MDefBackgroundLoaded(Option<(Vec<u8>, Option<[Color; 3]>)>),
     BootstrapLoaded {
         routes: Result<Vec<sharlayan_core::region::DataCenterRoute>, String>,
         feed: Result<sharlayan_cn::news::CnLauncherFeed, String>,
@@ -102,7 +110,7 @@ pub enum LocalPasswordStepOutcome {
 }
 
 /// Embedded SVG icon assets exported from the Figma `components` library.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SvgIcon {
     PhoneLockLine,
     QrScanLine,
@@ -163,18 +171,158 @@ impl SvgIcon {
     }
 }
 
-/// Renders an embedded [`SvgIcon`] at fixed logical pixel dimensions with optional monochrome tinting.
+static SVG_RASTER_SCALE_MILLI: AtomicU32 = AtomicU32::new(2000);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SvgRasterCacheKey {
+    icon: SvgIcon,
+    phys_w: u32,
+    phys_h: u32,
+    tint_rgba: Option<[u8; 4]>,
+}
+
+fn svg_raster_cache() -> &'static Mutex<HashMap<SvgRasterCacheKey, image::Handle>> {
+    static CACHE: OnceLock<Mutex<HashMap<SvgRasterCacheKey, image::Handle>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(32)))
+}
+
+/// Updates the effective physical pixel scale (`os_scale_factor * app_scale_factor`) used to
+/// supersample [`SvgIcon`] assets to crisp `1:1` display resolution.
+pub fn set_svg_raster_scale(effective_scale: f32) {
+    let milli = (effective_scale.clamp(1.0, 4.0) * 1000.0).round() as u32;
+    SVG_RASTER_SCALE_MILLI.store(milli.max(1000), Ordering::Relaxed);
+}
+
+/// Rasterizes an [`SvgIcon`] at `4×` supersampled resolution (`16` subpixels per physical pixel)
+/// via `resvg` and downsamples to `(phys_w, phys_h)` straight RGBA8 with optical coverage compensation
+/// for crisp dark-on-light strokes under `Rgba8UnormSrgb` GPU blending.
+pub fn rasterize_supersampled_svg_rgba(
+    icon: SvgIcon,
+    phys_w: u32,
+    phys_h: u32,
+    tint_rgba: Option<[u8; 4]>,
+) -> Option<Vec<u8>> {
+    const SS: u32 = 4;
+    let phys_w = phys_w.max(1);
+    let phys_h = phys_h.max(1);
+    let hi_w = phys_w.checked_mul(SS)?;
+    let hi_h = phys_h.checked_mul(SS)?;
+
+    let tree = resvg::usvg::Tree::from_data(icon.bytes(), &resvg::usvg::Options::default()).ok()?;
+    let tree_size = tree.size();
+    if tree_size.width() <= 0.0 || tree_size.height() <= 0.0 {
+        return None;
+    }
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(hi_w, hi_h)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(
+        hi_w as f32 / tree_size.width(),
+        hi_h as f32 / tree_size.height(),
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    let src = pixmap.data();
+    let mut out = vec![0u8; (phys_w * phys_h * 4) as usize];
+    let samples = (SS * SS) as f32;
+
+    let dark_tint_gamma = tint_rgba.map(|[r, g, b, _]| {
+        let luma = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0;
+        luma < 0.5
+    });
+
+    for py in 0..phys_h {
+        for px in 0..phys_w {
+            let mut sum_r_pm = 0u32;
+            let mut sum_g_pm = 0u32;
+            let mut sum_b_pm = 0u32;
+            let mut sum_a = 0u32;
+
+            for sy in 0..SS {
+                let row_idx = ((py * SS + sy) * hi_w + (px * SS)) as usize * 4;
+                for sx in 0..SS {
+                    let i = row_idx + (sx as usize) * 4;
+                    sum_r_pm += src[i] as u32;
+                    sum_g_pm += src[i + 1] as u32;
+                    sum_b_pm += src[i + 2] as u32;
+                    sum_a += src[i + 3] as u32;
+                }
+            }
+
+            let dst_idx = ((py * phys_w + px) * 4) as usize;
+            if sum_a == 0 {
+                continue;
+            }
+
+            if let Some([tr, tg, tb, ta]) = tint_rgba {
+                let mut cov = (sum_a as f32) / (samples * 255.0);
+                if dark_tint_gamma == Some(true) {
+                    cov = cov.powf(0.80);
+                }
+                let final_a = (cov * (ta as f32)).round().clamp(0.0, 255.0) as u8;
+                if final_a > 0 {
+                    out[dst_idx] = tr;
+                    out[dst_idx + 1] = tg;
+                    out[dst_idx + 2] = tb;
+                    out[dst_idx + 3] = final_a;
+                }
+            } else {
+                // `tiny_skia` stores premultiplied RGBA; unpremultiply cleanly after 16x averaging.
+                let inv_a = 255.0 / (sum_a as f32);
+                out[dst_idx] = ((sum_r_pm as f32) * inv_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_idx + 1] = ((sum_g_pm as f32) * inv_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_idx + 2] = ((sum_b_pm as f32) * inv_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_idx + 3] = ((sum_a as f32) / samples).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    Some(out)
+}
+
+/// Renders an embedded [`SvgIcon`] at fixed logical pixel dimensions using `4×` supersampled
+/// rasterization + `FilterMethod::Linear` bilinear sampling to eliminate fractional-DPI stair-stepping.
 pub fn svg_icon<'a>(
     icon: SvgIcon,
     width: f32,
     height: f32,
     tint: Option<Color>,
 ) -> Element<'a, UiMessage> {
-    svg(svg::Handle::from_memory(icon.bytes()))
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(height))
-        .style(move |_theme, _status| svg::Style { color: tint })
-        .into()
+    let eff_scale = SVG_RASTER_SCALE_MILLI.load(Ordering::Relaxed) as f32 / 1000.0;
+    let phys_w = (width * eff_scale).round().max(1.0) as u32;
+    let phys_h = (height * eff_scale).round().max(1.0) as u32;
+    let tint_rgba = tint.map(Color::into_rgba8);
+
+    let key = SvgRasterCacheKey {
+        icon,
+        phys_w,
+        phys_h,
+        tint_rgba,
+    };
+
+    let cached_handle = svg_raster_cache().lock().ok().and_then(|mut map| {
+        if let Some(existing) = map.get(&key) {
+            return Some(existing.clone());
+        }
+        let rgba = rasterize_supersampled_svg_rgba(icon, phys_w, phys_h, tint_rgba)?;
+        let handle = image::Handle::from_rgba(phys_w, phys_h, rgba);
+        map.insert(key, handle.clone());
+        Some(handle)
+    });
+
+    if let Some(handle) = cached_handle {
+        image(handle)
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(height))
+            .content_fit(ContentFit::Fill)
+            .filter_method(image::FilterMethod::Linear)
+            .into()
+    } else {
+        svg(svg::Handle::from_memory(icon.bytes()))
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(height))
+            .style(move |_theme, _status| svg::Style { color: tint })
+            .into()
+    }
 }
 
 /// Renders a compact controller glyph pill such as `A`, `B`, `X`, `LB`, `RB`, or `≡`.
@@ -209,4 +357,47 @@ pub fn status_dot<'a>(color: Color) -> Element<'a, UiMessage> {
             ..Default::default()
         })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supersampled_svg_rasterizer_renders_all_embedded_icons_cleanly() {
+        let all_icons = [
+            SvgIcon::PhoneLockLine,
+            SvgIcon::QrScanLine,
+            SvgIcon::KeyboardBoxLine,
+            SvgIcon::DaoyuConfirmPhone,
+            SvgIcon::LanAwaitHourglass,
+            SvgIcon::LogoutBoxRLine,
+            SvgIcon::FileList3Line,
+            SvgIcon::PulseLine,
+            SvgIcon::Settings3Line,
+            SvgIcon::ControllerAOutline,
+            SvgIcon::ControllerBOutline,
+            SvgIcon::ControllerOptionsOutline,
+            SvgIcon::ControllerDpadVerticalOutline,
+            SvgIcon::ControllerDpadLeftOutline,
+            SvgIcon::ControllerL1Outline,
+            SvgIcon::ControllerR1Outline,
+        ];
+
+        for icon in all_icons {
+            let tint = if matches!(icon, SvgIcon::DaoyuConfirmPhone | SvgIcon::LanAwaitHourglass) {
+                None
+            } else {
+                Some([15, 23, 42, 255])
+            };
+            let rgba = rasterize_supersampled_svg_rgba(icon, 42, 42, tint)
+                .unwrap_or_else(|| panic!("{icon:?} failed to rasterize at 42x42"));
+            assert_eq!(rgba.len(), 42 * 42 * 4);
+            let non_transparent_px = rgba.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
+            assert!(
+                non_transparent_px > 20,
+                "{icon:?} rendered too few visible pixels: {non_transparent_px}"
+            );
+        }
+    }
 }

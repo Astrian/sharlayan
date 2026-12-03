@@ -3444,6 +3444,7 @@ dependencies = [
  "image",
  "libc",
  "qrcode",
+ "resvg",
  "serde",
  "serde_json",
  "sharlayan-cn",

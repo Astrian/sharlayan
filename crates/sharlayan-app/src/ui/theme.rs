@@ -21,6 +21,7 @@ pub const LOGICAL_WIDTH: f32 = 960.0;
 pub const LOGICAL_HEIGHT: f32 = 540.0;
 pub const GAMESCOPE_SCALE_FACTOR: f64 = 2.0;
 
+#[allow(dead_code)]
 pub const BOTTOM_BAR_WIDTH: f32 = 944.0;
 pub const BOTTOM_BAR_HEIGHT: f32 = 60.0;
 pub const BOTTOM_BAR_MARGIN: f32 = 8.0;
@@ -601,42 +602,102 @@ pub fn figma_sas_digit_box_style(p: PaletteTokens) -> impl Fn(&Theme) -> contain
 // Figma 944x60 Floating Main Dashboard Bottom Bar Styles (`58:3045`)
 // ============================================================================
 
-/// Outer `944 × 60` `rounded-[12px]` Bottom Bar shell (`shadow-[0px_0px_8px_0px_rgba(0,0,0,0.5)]`).
-/// When `has_frosted_img` is true (light mode with `m_def` pre-blurred slice), the container itself stays
-/// transparent so the anti-aliased frosted image provides the exact `backdrop-blur-[4px]` fill.
-pub fn figma_bottom_bar_shell_style(
-    p: PaletteTokens,
-    has_frosted_img: bool,
-) -> impl Fn(&Theme) -> container::Style {
+/// Blends a sampled wallpaper zone color (`front` / `mid` / `back`) with the theme's Acrylic
+/// luminosity tint so the 3-stop gradient achieves a Windows 11 Mica / Acrylic diffused glow
+/// while suppressing sharp high-frequency wallpaper lines underneath.
+pub fn blend_acrylic_stop(sampled: Color, is_dark: bool) -> Color {
+    if is_dark {
+        let base = rgb_hex(0x1A202C);
+        let w = 0.22_f32;
+        Color::from_rgba(
+            sampled.r * w + base.r * (1.0 - w),
+            sampled.g * w + base.g * (1.0 - w),
+            sampled.b * w + base.b * (1.0 - w),
+            0.88,
+        )
+    } else {
+        let base = rgb_hex(0xF8FAFC);
+        let w = 0.34_f32;
+        Color::from_rgba(
+            sampled.r * w + base.r * (1.0 - w),
+            sampled.g * w + base.g * (1.0 - w),
+            sampled.b * w + base.b * (1.0 - w),
+            0.84,
+        )
+    }
+}
+
+/// Dedicated outer drop-shadow quad (`shadow-[0px_0px_8px_0px_rgba(0,0,0,0.5)]`) rendered behind
+/// the translucent Acrylic bottom bar with `Color::TRANSPARENT` fill.
+///
+/// Separating the shadow onto its own unclipped `Color::TRANSPARENT` solid quad avoids two
+/// `iced_wgpu 0.13` limitations:
+/// 1. `gradient.wgsl` does not render `Style.shadow` on `Background::Gradient` quads;
+/// 2. `solid.wgsl` darkens semi-transparent fills if `shadow` is attached to a non-zero-alpha quad.
+pub fn figma_bottom_bar_shadow_style(p: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
-        background: if has_frosted_img && !p.is_dark {
-            None
-        } else if p.is_dark {
-            Some(Background::Color(Color::from_rgba(
-                26.0 / 255.0,
-                32.0 / 255.0,
-                44.0 / 255.0,
-                0.86,
-            )))
-        } else {
-            Some(Background::Color(Color::from_rgba(
-                248.0 / 255.0,
-                250.0 / 255.0,
-                252.0 / 255.0,
-                0.82,
-            )))
-        },
+        background: Some(Background::Color(Color::TRANSPARENT)),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
             radius: RADIUS_LG.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.50),
+            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark { 0.36 } else { 0.20 }),
             offset: Vector::new(0.0, 0.0),
-            blur_radius: 8.0,
+            blur_radius: BOTTOM_BAR_MARGIN,
         },
         ..Default::default()
+    }
+}
+
+/// Outer `944 × 60` `rounded-[12px]` Acrylic/Mica Bottom Bar shell:
+/// - No solid background color: uses a 3-stop horizontal Oklab `Gradient::Linear` (`0.0` 前 -> `0.5` 中 -> `1.0` 后)
+///   tinted from `m_def.jpg`'s bottom strip, plus a `1px` specular glass rim border.
+pub fn figma_bottom_bar_shell_style(
+    p: PaletteTokens,
+    acrylic_stops: Option<[Color; 3]>,
+) -> impl Fn(&Theme) -> container::Style {
+    let [c_front, c_mid, c_back] = match acrylic_stops {
+        Some([f, m, b]) => [
+            blend_acrylic_stop(f, p.is_dark),
+            blend_acrylic_stop(m, p.is_dark),
+            blend_acrylic_stop(b, p.is_dark),
+        ],
+        None if p.is_dark => [
+            Color::from_rgba(26.0 / 255.0, 32.0 / 255.0, 44.0 / 255.0, 0.88),
+            Color::from_rgba(30.0 / 255.0, 41.0 / 255.0, 59.0 / 255.0, 0.86),
+            Color::from_rgba(23.0 / 255.0, 30.0 / 255.0, 42.0 / 255.0, 0.88),
+        ],
+        None => [
+            Color::from_rgba(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, 0.86),
+            Color::from_rgba(248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, 0.83),
+            Color::from_rgba(238.0 / 255.0, 242.0 / 255.0, 247.0 / 255.0, 0.86),
+        ],
+    };
+
+    let specular_border = if p.is_dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.58)
+    };
+
+    move |_theme| {
+        let grad = Linear::new(Radians(std::f32::consts::FRAC_PI_2))
+            .add_stop(0.0, c_front)
+            .add_stop(0.5, c_mid)
+            .add_stop(1.0, c_back);
+
+        container::Style {
+            background: Some(Background::Gradient(Gradient::Linear(grad))),
+            border: Border {
+                color: specular_border,
+                width: 1.0,
+                radius: RADIUS_LG.into(),
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
+        }
     }
 }
 
@@ -742,5 +803,30 @@ pub fn figma_right_disabled_surface_style(p: PaletteTokens) -> impl Fn(&Theme) -
             radius: right_cap_radius,
         },
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acrylic_stop_blending_preserves_tint_and_readability_in_both_themes() {
+        let cool = Color::from_rgb(0.20, 0.45, 0.85);
+        let warm = Color::from_rgb(0.88, 0.52, 0.22);
+
+        let light_cool = blend_acrylic_stop(cool, false);
+        let light_warm = blend_acrylic_stop(warm, false);
+        assert!(light_cool.b > light_cool.r);
+        assert!(light_warm.r > light_warm.b);
+        assert!(light_cool.r > 0.65 && light_warm.g > 0.65);
+        assert!((light_cool.a - 0.84).abs() < 1e-4);
+
+        let dark_cool = blend_acrylic_stop(cool, true);
+        let dark_warm = blend_acrylic_stop(warm, true);
+        assert!(dark_cool.b > dark_cool.r);
+        assert!(dark_warm.r > dark_warm.b);
+        assert!(dark_cool.r < 0.35 && dark_warm.b < 0.35);
+        assert!((dark_cool.a - 0.88).abs() < 1e-4);
     }
 }
