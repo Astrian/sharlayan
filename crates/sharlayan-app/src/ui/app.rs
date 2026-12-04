@@ -31,7 +31,7 @@ use sharlayan_cn::auth::{
 use sharlayan_cn::lan_bridge::CnLanAuthBackend;
 use sharlayan_cn::news::{
     fetch_banner_image_bytes, fetch_cn_launcher_feed, load_or_fetch_launcher_background,
-    CnAreaWorldGroup, CnBannerItem, CnNewsItem, PRIMARY_PORTAL_LINKS, SECONDARY_PORTAL_LINKS,
+    CnAreaWorldGroup, CnBannerItem, CnNewsItem, BENTO_QUICK_LINKS, SECONDARY_PORTAL_LINKS,
 };
 use sharlayan_cn::updater::{
     build_patch_http_agent, check_cn_update_plan, default_verify_index_path,
@@ -40,9 +40,7 @@ use sharlayan_cn::updater::{
     PatchUpdatePlan,
 };
 use sharlayan_cn::CnSdoProvider;
-use sharlayan_core::browser::{
-    is_steam_gaming_mode, open_external_url, open_steam_onscreen_keyboard,
-};
+use sharlayan_core::browser::{open_external_url, open_steam_onscreen_keyboard};
 use sharlayan_core::config::{LauncherConfig, SavedAuthSession};
 use sharlayan_core::region::{DataCenterRoute, RegionProvider, SensitiveTicket};
 use sharlayan_core::storage::IoSchedulePolicy;
@@ -59,11 +57,10 @@ use crate::ui::focus::{
 };
 use crate::ui::gamepad::{GamepadAction, GamepadPoller};
 use crate::ui::qr_render::{
-    render_daoyu_qr_handle, render_url_qr_handle, sample_bottom_bar_acrylic_stops,
+    render_carousel_banner_handle, render_daoyu_qr_handle, render_url_qr_handle,
+    sample_wallpaper_tints, BentoMicaTints, LoadedBackgroundBundle,
 };
-use crate::ui::theme::{
-    app_root_style, PaletteTokens, GAMESCOPE_SCALE_FACTOR, LOGICAL_HEIGHT, LOGICAL_WIDTH,
-};
+use crate::ui::theme::{app_root_style, PaletteTokens, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use crate::ui::views::bottom_bar::{
     view_bottom_bar, BottomActionState, BottomBarProps, DcOverallIndicator,
 };
@@ -164,10 +161,12 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
     let shared_decision = Arc::new(Mutex::new(GuiExitDecision::QuitLauncher));
     let decision_for_app = Arc::clone(&shared_decision);
 
-    let gaming_mode = is_steam_gaming_mode();
     let win_settings = window::Settings {
         size: Size::new(LOGICAL_WIDTH, LOGICAL_HEIGHT),
-        min_size: Some(Size::new(LOGICAL_WIDTH, LOGICAL_HEIGHT)),
+        // Leave `min_size` unconstrained so HiDPI X11 (`gamescope` RandR) and `1280x720`/`800`
+        // Steam containers are never forced into oversized `WM_NORMAL_HINTS` buffers; dynamic
+        // `compute_canvas_window_scale` fits `960x540` proportionally to any viewport size.
+        min_size: None,
         decorations: false,
         ..Default::default()
     };
@@ -186,7 +185,7 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
     .font(NOTO_SERIF_SC_BOLD_SUBSET)
     .font(SHARLAYAN_SANS_ITALIC_SUBSET)
     .default_font(base_sans_font)
-    .run_with(move || SharlayanGuiApp::new(gui_cfg, decision_for_app, gaming_mode, base_sans_font))
+    .run_with(move || SharlayanGuiApp::new(gui_cfg, decision_for_app, base_sans_font))
     .map_err(|e| format!("GUI 运行异常: {e}"))?;
 
     let mut guard = shared_decision
@@ -195,9 +194,40 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
     Ok(std::mem::replace(&mut *guard, GuiExitDecision::QuitLauncher))
 }
 
+/// Computes `(application_scale_factor, effective_physical_scale)` so any physical window surface
+/// (`1280x720`, `1280x800`, `1920x1080`, `2560x1600`, `3840x2160`) maps cleanly onto Sharlayan's
+/// `960 × 540` (`LOGICAL_WIDTH × LOGICAL_HEIGHT`) Figma canvas while cancelling out arbitrary OS
+/// DPI factors (`1.0x`, `1.75x`, `2.0x`, or `gamescope`'s `160x100mm` `3.0x` RandR EDID).
+fn compute_canvas_window_scale(os_logical_size: Size, os_scale: f32) -> Option<(f64, f32)> {
+    if !os_scale.is_finite()
+        || os_scale <= 0.0
+        || !os_logical_size.width.is_finite()
+        || !os_logical_size.height.is_finite()
+        || os_logical_size.width < 64.0
+        || os_logical_size.height < 64.0
+    {
+        return None;
+    }
+    let scale_w = (os_logical_size.width as f64) / (LOGICAL_WIDTH as f64);
+    let scale_h = (os_logical_size.height as f64) / (LOGICAL_HEIGHT as f64);
+    let app_scale = scale_w.min(scale_h).clamp(0.25, 8.0);
+    let effective_phys_scale = ((os_scale as f64) * app_scale) as f32;
+    Some((app_scale, effective_phys_scale))
+}
+
+fn query_window_metrics_task(id: window::Id) -> Task<UiMessage> {
+    window::get_size(id).then(move |os_logical_size| {
+        window::get_scale_factor(id).map(move |os_scale| UiMessage::WindowMetricsDetected {
+            os_logical_size,
+            os_scale,
+        })
+    })
+}
+
 struct SharlayanGuiApp {
     decision_sink: Arc<Mutex<GuiExitDecision>>,
     window_scale: f64,
+    scale_sync_ticks_remaining: u8,
     is_fullscreen: bool,
     base_sans_font: Font,
     launcher_cfg_path: Option<PathBuf>,
@@ -209,6 +239,7 @@ struct SharlayanGuiApp {
     storage_summary: String,
     m_def_bg_image: Option<image::Handle>,
     acrylic_bar_stops: Option<[Color; 3]>,
+    mica_tints: Option<BentoMicaTints>,
 
     screen: ScreenMode,
     focus: FocusId,
@@ -218,6 +249,7 @@ struct SharlayanGuiApp {
     routes: Vec<DataCenterRoute>,
     selected_area_id: String,
     version_label: String,
+    binary_version_label: String,
 
     // --- Login State ---
     active_rail: LoginRailItem,
@@ -254,9 +286,9 @@ struct SharlayanGuiApp {
     banners: Vec<CnBannerItem>,
     banner_images: HashMap<u64, image::Handle>,
     active_banner_idx: usize,
-    active_news_tab: usize,
     news_items: Vec<CnNewsItem>,
     topic_items: Vec<CnNewsItem>,
+    selected_news_idx: usize,
     world_groups: Vec<CnAreaWorldGroup>,
     active_world_area_idx: usize,
 
@@ -276,7 +308,6 @@ impl SharlayanGuiApp {
     fn new(
         gui_cfg: GuiLaunchConfig,
         decision_sink: Arc<Mutex<GuiExitDecision>>,
-        gaming_mode: bool,
         base_sans_font: Font,
     ) -> (Self, Task<UiMessage>) {
         let launcher_cfg_path = LauncherConfig::default_path();
@@ -314,6 +345,7 @@ impl SharlayanGuiApp {
             .unwrap_or_else(|| "1".to_string());
 
         let mut version_label = "正在读取本地版本...".to_string();
+        let mut binary_version_label = "正在读取...".to_string();
         let mut storage_summary = "客户端路径未配置（可通过 --compat-data 或 --game-dir 指定）".to_string();
         if let Some(ref root) = client_root {
             let threads = thread::available_parallelism()
@@ -328,6 +360,7 @@ impl SharlayanGuiApp {
             );
             let provider = CnSdoProvider;
             if let Ok(ver) = provider.read_local_version(&root.join("game")) {
+                binary_version_label = ver.display_version.clone();
                 version_label = format!("{} ({})", ver.display_version, ver.internal_version);
             }
         }
@@ -349,11 +382,8 @@ impl SharlayanGuiApp {
 
         let app = Self {
             decision_sink,
-            window_scale: if gaming_mode {
-                GAMESCOPE_SCALE_FACTOR
-            } else {
-                1.0
-            },
+            window_scale: 1.0,
+            scale_sync_ticks_remaining: 8,
             is_fullscreen: true,
             base_sans_font,
             launcher_cfg_path,
@@ -365,6 +395,7 @@ impl SharlayanGuiApp {
             storage_summary,
             m_def_bg_image: None,
             acrylic_bar_stops: None,
+            mica_tints: None,
 
             screen,
             focus: initial_focus,
@@ -373,6 +404,7 @@ impl SharlayanGuiApp {
             routes: default_fallback_routes(),
             selected_area_id: selected_area_id.clone(),
             version_label,
+            binary_version_label,
 
             active_rail: LoginRailItem::DaoyuQr,
 
@@ -407,9 +439,9 @@ impl SharlayanGuiApp {
             banners: Vec::new(),
             banner_images: HashMap::new(),
             active_banner_idx: 0,
-            active_news_tab: 0,
             news_items: Vec::new(),
             topic_items: Vec::new(),
+            selected_news_idx: 0,
             world_groups: Vec::new(),
             active_world_area_idx: 0,
 
@@ -498,12 +530,22 @@ impl SharlayanGuiApp {
         compute_dc_overall_indicator(&self.routes)
     }
 
-    fn dashboard_focus_ctx(&self) -> DashboardFocusCtx {
-        let news_len = if self.active_news_tab == 0 {
-            self.news_items.len()
+    fn visible_news_total_count(&self) -> usize {
+        self.news_items.len().min(7) + self.topic_items.len().min(4)
+    }
+
+    fn resolve_news_item_by_linear_idx(&self, linear_idx: usize) -> Option<&CnNewsItem> {
+        let news_len = self.news_items.len().min(7);
+        if linear_idx < news_len {
+            self.news_items.get(linear_idx)
         } else {
-            self.topic_items.len()
-        };
+            self.topic_items.get(linear_idx - news_len)
+        }
+    }
+
+    fn dashboard_focus_ctx(&self) -> DashboardFocusCtx {
+        let total_news = self.visible_news_total_count();
+        let in_lower_half = total_news > 0 && self.selected_news_idx >= (total_news / 2).max(3);
         let area_tab_count = if !self.routes.is_empty() {
             self.routes.len()
         } else {
@@ -521,8 +563,8 @@ impl SharlayanGuiApp {
             active_tab: self.active_dashboard_tab,
             is_logged_in: self.saved_session.is_some(),
             can_launch_action: self.can_launch_or_login(),
-            portal_count: PRIMARY_PORTAL_LINKS.len(),
-            news_count: news_len,
+            quick_link_count: BENTO_QUICK_LINKS.len(),
+            news_selected_in_lower_half: in_lower_half,
             area_tab_count,
             active_area_idx,
             secondary_link_count: SECONDARY_PORTAL_LINKS.len(),
@@ -534,9 +576,16 @@ impl SharlayanGuiApp {
             return;
         }
         let invalid_launch = self.focus == FocusId::BottomStartGame && !self.can_launch_or_login();
-        let invalid_account = self.focus == FocusId::BottomAccount && self.saved_session.is_none();
-        if invalid_launch || invalid_account {
+        let invalid_logout =
+            self.focus == FocusId::SettingsLogout && self.saved_session.is_none();
+        if invalid_launch || invalid_logout {
             self.focus = FocusId::BottomTab(self.active_dashboard_tab);
+        }
+        let total = self.visible_news_total_count();
+        if total == 0 {
+            self.selected_news_idx = 0;
+        } else if self.selected_news_idx >= total {
+            self.selected_news_idx = total - 1;
         }
     }
 
@@ -815,26 +864,38 @@ impl SharlayanGuiApp {
         match msg {
             UiMessage::Tick250ms => self.on_tick_250ms(),
             UiMessage::WindowOpened(id) => {
-                let scale_task =
-                    window::get_scale_factor(id).map(UiMessage::WindowScaleDetected);
+                self.scale_sync_ticks_remaining = 8;
+                let metrics_task = query_window_metrics_task(id);
                 if self.is_fullscreen {
                     Task::batch([
                         window::change_mode(id, window::Mode::Fullscreen),
-                        scale_task,
+                        metrics_task,
                     ])
                 } else {
-                    scale_task
+                    metrics_task
                 }
             }
             UiMessage::QueryWindowScale(id) => {
-                window::get_scale_factor(id).map(UiMessage::WindowScaleDetected)
+                self.scale_sync_ticks_remaining = 6;
+                query_window_metrics_task(id)
             }
-            UiMessage::WindowScaleDetected(os_scale) => {
-                set_svg_raster_scale(os_scale * (self.window_scale as f32));
+            UiMessage::WindowMetricsDetected {
+                os_logical_size,
+                os_scale,
+            } => {
+                if let Some((app_scale, effective_phys_scale)) =
+                    compute_canvas_window_scale(os_logical_size, os_scale)
+                {
+                    if (self.window_scale - app_scale).abs() > 1e-4 {
+                        self.window_scale = app_scale;
+                    }
+                    set_svg_raster_scale(effective_phys_scale);
+                }
                 Task::none()
             }
             UiMessage::ToggleFullscreen => {
                 self.is_fullscreen = !self.is_fullscreen;
+                self.scale_sync_ticks_remaining = 6;
                 let target_mode = if self.is_fullscreen {
                     window::Mode::Fullscreen
                 } else {
@@ -844,6 +905,7 @@ impl SharlayanGuiApp {
                     Task::batch([
                         window::toggle_decorations(id),
                         window::change_mode(id, target_mode),
+                        query_window_metrics_task(id),
                     ])
                 })
             }
@@ -1026,10 +1088,23 @@ impl SharlayanGuiApp {
                 Task::batch([unfocus_all_text_inputs(), submit_task])
             }
 
-            // --- Dashboard Links, News & Worlds ---
+            // --- Dashboard Bento News, Links & Worlds ---
             UiMessage::OpenExternalUrl(url) => {
                 let _ = open_external_url(&url);
                 Task::none()
+            }
+            UiMessage::OpenActiveBanner => {
+                if let Some(b) = self.banners.get(self.active_banner_idx) {
+                    let _ = open_external_url(&b.link_url);
+                }
+                Task::none()
+            }
+            UiMessage::PrevBanner => {
+                if !self.banners.is_empty() {
+                    let len = self.banners.len();
+                    self.active_banner_idx = (self.active_banner_idx + len - 1) % len;
+                }
+                self.ensure_active_banner_image_task()
             }
             UiMessage::NextBanner => {
                 if !self.banners.is_empty() {
@@ -1037,8 +1112,51 @@ impl SharlayanGuiApp {
                 }
                 self.ensure_active_banner_image_task()
             }
-            UiMessage::SelectNewsTab(tab) => {
-                self.active_news_tab = tab.min(1);
+            UiMessage::StepSelectedNews(delta) => {
+                let total = self.visible_news_total_count();
+                if total > 0 {
+                    let next = (self.selected_news_idx as isize + delta)
+                        .clamp(0, total.saturating_sub(1) as isize)
+                        as usize;
+                    self.selected_news_idx = next;
+                }
+                Task::none()
+            }
+            UiMessage::HoverNewsCarousel => {
+                if self.screen == ScreenMode::Dashboard
+                    && self.active_dashboard_tab == DashboardTab::News
+                {
+                    self.focus = FocusId::NewsCarousel;
+                }
+                Task::none()
+            }
+            UiMessage::HoverQuickLinkCard => {
+                if self.screen == ScreenMode::Dashboard
+                    && self.active_dashboard_tab == DashboardTab::News
+                    && !matches!(self.focus, FocusId::NewsQuickLink(_))
+                {
+                    self.focus = FocusId::NewsQuickLink(0);
+                }
+                Task::none()
+            }
+            UiMessage::HoverQuickLink(idx) => {
+                if self.screen == ScreenMode::Dashboard
+                    && self.active_dashboard_tab == DashboardTab::News
+                {
+                    self.focus = FocusId::NewsQuickLink(idx.min(BENTO_QUICK_LINKS.len().saturating_sub(1)));
+                }
+                Task::none()
+            }
+            UiMessage::HoverNewsRow(linear_idx) => {
+                if self.screen == ScreenMode::Dashboard
+                    && self.active_dashboard_tab == DashboardTab::News
+                {
+                    let total = self.visible_news_total_count();
+                    if total > 0 {
+                        self.selected_news_idx = linear_idx.min(total - 1);
+                    }
+                    self.focus = FocusId::NewsList;
+                }
                 Task::none()
             }
             UiMessage::SelectWorldAreaTab(idx) => {
@@ -1059,7 +1177,7 @@ impl SharlayanGuiApp {
             }
             UiMessage::RefreshDashboardData => spawn_bootstrap_task(self.client_root.clone()),
 
-            // --- Floating Bottom Bar (`58:3045`) ---
+            // --- Floating Bottom Bar (`72:419`) ---
             UiMessage::SelectDashboardTab(tab) => {
                 self.switch_dashboard_tab(tab);
                 Task::none()
@@ -1071,6 +1189,14 @@ impl SharlayanGuiApp {
             UiMessage::NextDashboardTab => {
                 self.switch_dashboard_tab(self.active_dashboard_tab.next());
                 Task::none()
+            }
+            UiMessage::QuitLauncherPressed => {
+                self.stop_lan_session();
+                self.cancel_local_push_if_any();
+                if let Ok(mut guard) = self.decision_sink.lock() {
+                    *guard = GuiExitDecision::QuitLauncher;
+                }
+                iced::exit()
             }
             UiMessage::ConfirmLogout => {
                 if let Some(ref sp) = self.session_path {
@@ -1104,10 +1230,11 @@ impl SharlayanGuiApp {
             UiMessage::StartVerify { deep_and_repair } => self.start_verify_task(deep_and_repair),
 
             // --- Async Completions ---
-            UiMessage::MDefBackgroundLoaded(opt_pair) => {
-                if let Some((bytes, stops_opt)) = opt_pair {
-                    self.m_def_bg_image = Some(image::Handle::from_bytes(bytes));
-                    self.acrylic_bar_stops = stops_opt;
+            UiMessage::MDefBackgroundLoaded(opt_bundle) => {
+                if let Some(bundle) = opt_bundle {
+                    self.m_def_bg_image = Some(image::Handle::from_bytes(bundle.bytes));
+                    self.acrylic_bar_stops = bundle.acrylic_stops;
+                    self.mica_tints = bundle.mica_tints;
                 }
                 Task::none()
             }
@@ -1145,6 +1272,7 @@ impl SharlayanGuiApp {
                 self.reconcile_routes_with_world_status();
                 match update_plan {
                     Ok(plan) => {
+                        self.binary_version_label = plan.local_display_version.clone();
                         self.version_label = format!(
                             "{} ({})",
                             plan.local_display_version, plan.local_v3_version
@@ -1179,8 +1307,9 @@ impl SharlayanGuiApp {
             }
             UiMessage::BannerImageLoaded { banner_id, bytes } => {
                 if let Ok(raw) = bytes {
-                    self.banner_images
-                        .insert(banner_id, image::Handle::from_bytes(raw));
+                    let handle = render_carousel_banner_handle(&raw)
+                        .unwrap_or_else(|| image::Handle::from_bytes(raw));
+                    self.banner_images.insert(banner_id, handle);
                 }
                 Task::none()
             }
@@ -1361,6 +1490,7 @@ impl SharlayanGuiApp {
                 self.patch_rx = None;
                 match res {
                     Ok((disp, v3)) => {
+                        self.binary_version_label = disp.clone();
                         self.version_label = format!("{disp} ({v3})");
                         self.action_state = BottomActionState::Ready;
                         if self.screen == ScreenMode::Dashboard && self.can_launch_or_login() {
@@ -1418,6 +1548,11 @@ impl SharlayanGuiApp {
     fn on_tick_250ms(&mut self) -> Task<UiMessage> {
         let mut tasks = Vec::new();
         let now = Instant::now();
+
+        if self.scale_sync_ticks_remaining > 0 {
+            self.scale_sync_ticks_remaining -= 1;
+            tasks.push(window::get_latest().and_then(query_window_metrics_task));
+        }
 
         // 1. Poll background auto-patch channel
         let mut patch_done: Option<Result<(String, String), String>> = None;
@@ -1659,9 +1794,7 @@ impl SharlayanGuiApp {
             GamepadAction::Move(dir) => {
                 let next = next_dashboard_focus(self.focus, dir, self.dashboard_focus_ctx());
                 self.focus = next;
-                if let FocusId::NewsTab(tab) = next {
-                    self.active_news_tab = tab.min(1);
-                } else if let FocusId::WorldAreaTab(idx) = next {
+                if let FocusId::WorldAreaTab(idx) = next {
                     if let Some(route) = self.routes.get(idx) {
                         let area_id = route.effective_area_id().to_string();
                         if area_id != self.selected_area_id {
@@ -1673,25 +1806,37 @@ impl SharlayanGuiApp {
                 }
                 Task::none()
             }
+            GamepadAction::RightStick(dir) => {
+                if self.active_dashboard_tab == DashboardTab::News {
+                    match (self.focus, dir) {
+                        (FocusId::NewsCarousel, FocusDir::Left) => {
+                            return self.update(UiMessage::PrevBanner);
+                        }
+                        (FocusId::NewsCarousel, FocusDir::Right) => {
+                            return self.update(UiMessage::NextBanner);
+                        }
+                        (FocusId::NewsList, FocusDir::Up) => {
+                            return self.update(UiMessage::StepSelectedNews(-1));
+                        }
+                        (FocusId::NewsList, FocusDir::Down) => {
+                            return self.update(UiMessage::StepSelectedNews(1));
+                        }
+                        _ => {}
+                    }
+                }
+                Task::none()
+            }
             GamepadAction::Confirm => self.activate_focused_dashboard_element(),
             GamepadAction::BumperLeft => self.update(UiMessage::PrevDashboardTab),
             GamepadAction::BumperRight => self.update(UiMessage::NextDashboardTab),
             GamepadAction::TriggerLeft => {
-                self.focus = bottom_bar_trigger_jump(
-                    self.focus,
-                    true,
-                    self.saved_session.is_some(),
-                    self.can_launch_or_login(),
-                );
+                self.focus =
+                    bottom_bar_trigger_jump(self.focus, true, self.can_launch_or_login());
                 Task::none()
             }
             GamepadAction::TriggerRight => {
-                self.focus = bottom_bar_trigger_jump(
-                    self.focus,
-                    false,
-                    self.saved_session.is_some(),
-                    self.can_launch_or_login(),
-                );
+                self.focus =
+                    bottom_bar_trigger_jump(self.focus, false, self.can_launch_or_login());
                 Task::none()
             }
             GamepadAction::ShortcutX => {
@@ -1709,27 +1854,19 @@ impl SharlayanGuiApp {
 
     fn activate_focused_dashboard_element(&mut self) -> Task<UiMessage> {
         match self.focus {
-            FocusId::NewsPortal(idx) => {
-                if let Some(&(_, url)) = PRIMARY_PORTAL_LINKS.get(idx) {
+            FocusId::NewsCarousel => self.update(UiMessage::OpenActiveBanner),
+            FocusId::NewsQuickLink(idx) => {
+                if let Some(&(_, url)) = BENTO_QUICK_LINKS.get(idx) {
                     return self.update(UiMessage::OpenExternalUrl(url.to_string()));
                 }
                 Task::none()
             }
-            FocusId::BannerCard => {
-                if let Some(b) = self.banners.get(self.active_banner_idx) {
-                    return self.update(UiMessage::OpenExternalUrl(b.link_url.clone()));
-                }
-                Task::none()
-            }
-            FocusId::NewsTab(tab) => self.update(UiMessage::SelectNewsTab(tab)),
-            FocusId::NewsItem(idx) => {
-                let list = if self.active_news_tab == 0 {
-                    &self.news_items
-                } else {
-                    &self.topic_items
-                };
-                if let Some(item) = list.get(idx) {
-                    return self.update(UiMessage::OpenExternalUrl(item.link_url.clone()));
+            FocusId::NewsList => {
+                if let Some(item) = self
+                    .resolve_news_item_by_linear_idx(self.selected_news_idx)
+                    .cloned()
+                {
+                    return self.update(UiMessage::OpenExternalUrl(item.link_url));
                 }
                 Task::none()
             }
@@ -1753,7 +1890,8 @@ impl SharlayanGuiApp {
                 }
                 Task::none()
             }
-            FocusId::BottomAccount => self.update(UiMessage::ConfirmLogout),
+            FocusId::SettingsLogout => self.update(UiMessage::ConfirmLogout),
+            FocusId::BottomQuit => self.update(UiMessage::QuitLauncherPressed),
             FocusId::BottomTab(tab) => self.update(UiMessage::SelectDashboardTab(tab)),
             FocusId::BottomStartGame => self.update(UiMessage::StartGamePressed),
             _ => Task::none(),
@@ -2048,16 +2186,20 @@ impl SharlayanGuiApp {
                         focus: self.focus,
                         active_tab: self.active_dashboard_tab,
                         version_label: &self.version_label,
+                        binary_version_label: &self.binary_version_label,
+                        mica_tints: self.mica_tints,
                         banners: &self.banners,
                         active_banner_idx: self.active_banner_idx,
                         active_banner_image: active_banner_img,
-                        active_news_tab: self.active_news_tab,
                         news_items: &self.news_items,
                         topic_items: &self.topic_items,
+                        selected_news_idx: self.selected_news_idx,
                         routes: &self.routes,
                         selected_area_id: &self.selected_area_id,
                         world_groups: &self.world_groups,
                         active_world_area_idx: self.active_world_area_idx,
+                        is_logged_in,
+                        account_masked,
                         storage_summary: &self.storage_summary,
                         verify_banner: &self.verify_banner,
                         verify_or_patch_busy: busy,
@@ -2075,6 +2217,7 @@ impl SharlayanGuiApp {
                         acrylic_stops: self.acrylic_bar_stops,
                     }),
                 ]
+                .spacing(0.0)
                 .width(Length::Fill)
                 .height(Length::Fill);
 
@@ -2267,16 +2410,26 @@ fn map_runtime_event_dashboard_nav(
         return None;
     };
     match key {
-        Key::Named(Named::ArrowUp) => Some(UiMessage::Gamepad(GamepadAction::Move(FocusDir::Up))),
-        Key::Named(Named::ArrowDown) => {
-            Some(UiMessage::Gamepad(GamepadAction::Move(FocusDir::Down)))
-        }
-        Key::Named(Named::ArrowLeft) => {
-            Some(UiMessage::Gamepad(GamepadAction::Move(FocusDir::Left)))
-        }
-        Key::Named(Named::ArrowRight) => {
-            Some(UiMessage::Gamepad(GamepadAction::Move(FocusDir::Right)))
-        }
+        Key::Named(Named::ArrowUp) => Some(UiMessage::Gamepad(if modifiers.shift() {
+            GamepadAction::RightStick(FocusDir::Up)
+        } else {
+            GamepadAction::Move(FocusDir::Up)
+        })),
+        Key::Named(Named::ArrowDown) => Some(UiMessage::Gamepad(if modifiers.shift() {
+            GamepadAction::RightStick(FocusDir::Down)
+        } else {
+            GamepadAction::Move(FocusDir::Down)
+        })),
+        Key::Named(Named::ArrowLeft) => Some(UiMessage::Gamepad(if modifiers.shift() {
+            GamepadAction::RightStick(FocusDir::Left)
+        } else {
+            GamepadAction::Move(FocusDir::Left)
+        })),
+        Key::Named(Named::ArrowRight) => Some(UiMessage::Gamepad(if modifiers.shift() {
+            GamepadAction::RightStick(FocusDir::Right)
+        } else {
+            GamepadAction::Move(FocusDir::Right)
+        })),
         Key::Named(Named::Tab) => Some(UiMessage::Gamepad(GamepadAction::Move(
             if modifiers.shift() {
                 FocusDir::Left
@@ -2370,8 +2523,15 @@ fn spawn_m_def_bg_task(
                 compat_data.as_deref(),
                 wallpaper_key.as_deref(),
             )?;
-            let stops = sample_bottom_bar_acrylic_stops(&bytes);
-            Some((bytes, stops))
+            let (acrylic_stops, mica_tints) = match sample_wallpaper_tints(&bytes) {
+                Some((s, m)) => (Some(s), Some(m)),
+                None => (None, None),
+            };
+            Some(LoadedBackgroundBundle {
+                bytes,
+                acrylic_stops,
+                mica_tints,
+            })
         },
         UiMessage::MDefBackgroundLoaded,
     )
@@ -2509,7 +2669,7 @@ mod tests {
         assert!(!dbg_str.contains("TOP_SECRET_TGT"));
         assert!(!dbg_str.contains("TOP_SECRET_AUTO_KEY"));
 
-        for &(label, url) in PRIMARY_PORTAL_LINKS.iter().chain(SECONDARY_PORTAL_LINKS) {
+        for &(label, url) in BENTO_QUICK_LINKS.iter().chain(SECONDARY_PORTAL_LINKS) {
             assert!(!label.contains("超域传送"));
             assert!(!url.contains("datacentertravel"));
         }
@@ -2560,5 +2720,41 @@ mod tests {
             map_runtime_event_editing(esc_ev, event::Status::Captured, win),
             Some(UiMessage::ExitInputEditingOrBack)
         ));
+    }
+
+    #[test]
+    fn adaptive_canvas_scale_cancels_gamescope_edid_and_fits_steam_containers() {
+        // 1. ROG Ally X in `gamescope` Xwayland (`1920x1080` over `160x100mm` -> `os_scale = 3.0`):
+        //    `os_logical_size` = `640x360`, so `app_scale` must be `2/3` (`0.6667`) -> `2.0x` net!
+        let (app_scale, eff) =
+            compute_canvas_window_scale(Size::new(640.0, 360.0), 3.0).expect("valid metrics");
+        assert!((app_scale - (2.0 / 3.0)).abs() < 1e-5);
+        assert!((eff - 2.0).abs() < 1e-5);
+
+        // 2. ROG Ally X in `gamescope` with `WINIT_X11_SCALE_FACTOR=1` (`1920x1080 @ 1.0x`):
+        let (app_scale, eff) =
+            compute_canvas_window_scale(Size::new(1920.0, 1080.0), 1.0).expect("valid metrics");
+        assert!((app_scale - 2.0).abs() < 1e-5);
+        assert!((eff - 2.0).abs() < 1e-5);
+
+        // 3. Steam Deck / Steam Non-Steam Default `1280x800` container (`os_scale = 2.0` -> `640x400`):
+        //    `app_scale = 640 / 960 = 2/3`, `eff = 4/3 (1.3333)` -> `960x600` logical canvas (zero clip!)
+        let (app_scale, eff) =
+            compute_canvas_window_scale(Size::new(640.0, 400.0), 2.0).expect("valid metrics");
+        assert!((app_scale - (2.0 / 3.0)).abs() < 1e-5);
+        assert!((eff - (4.0 / 3.0)).abs() < 1e-5);
+
+        // 4. KDE Wayland Desktop fractional scale `175%` (`1920x1080 / 1.75 = 1097.1428 x 617.1428`):
+        //    Still locks cleanly to `eff = 2.0` (`960x540` exact Figma canvas!)
+        let (app_scale, eff) = compute_canvas_window_scale(
+            Size::new(1920.0 / 1.75, 1080.0 / 1.75),
+            1.75,
+        )
+        .expect("valid metrics");
+        assert!((app_scale - (2.0 / 1.75)).abs() < 1e-5);
+        assert!((eff - 2.0).abs() < 1e-5);
+
+        // 5. Reject degenerate `0x0` transient unmapped surfaces
+        assert!(compute_canvas_window_scale(Size::new(0.0, 0.0), 1.0).is_none());
     }
 }

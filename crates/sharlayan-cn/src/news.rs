@@ -10,7 +10,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use sharlayan_core::md5::Md5Hasher;
@@ -32,6 +32,25 @@ pub const CN_PRE_ALL_FILES_LIST_URL: &str =
     "https://ff.autopatch.sdo.com/v3launcher/build/791000814/8821/client-all-files-list/client_all_files_list.dat";
 pub const CN_PRE_ALL_FILES_LIST_BACKUP_URL: &str =
     "https://fftraffic1.jijiagames.com/v3launcher/build/791000814/8821/client-all-files-list/client_all_files_list.dat";
+
+/// 3×2 Bento Quick Links (`78:3608` on `Main - news page`).
+pub const BENTO_QUICK_LINKS: &[(&str, &str)] = &[
+    ("官方网站", "https://ff.web.sdo.com/"),
+    ("游戏充值", "https://pay.sdo.com/item/GWPAY-100001900"),
+    ("商城中心", "https://qu.sdo.com/game/1"),
+    (
+        "玩家服务",
+        "https://qryai.crm.sdo.com/?gameid=100001900&S=1",
+    ),
+    (
+        "新人招待",
+        "https://actff1.web.sdo.com/20180707jifen/index.html",
+    ),
+    (
+        "后勤补给站",
+        "https://actff1.web.sdo.com/20180525ighzp/index.html",
+    ),
+];
 
 /// Primary official portal links shown in the handheld Top Bar.
 pub const PRIMARY_PORTAL_LINKS: &[(&str, &str)] = &[
@@ -70,6 +89,14 @@ pub struct CnBannerItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CnNewsTagKind {
+    None,
+    Maintenance,
+    Fault,
+    Resolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CnNewsBadge {
     Normal,
     Maintenance,
@@ -95,9 +122,13 @@ pub struct CnNewsItem {
     pub id: u64,
     pub title: String,
     pub date_short: String,
+    pub date_mm_dd: String,
     pub summary: String,
     pub link_url: String,
     pub badge: CnNewsBadge,
+    pub tag_kind: CnNewsTagKind,
+    pub is_important: bool,
+    pub is_new: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,13 +238,24 @@ pub fn fetch_cn_launcher_feed() -> Result<CnLauncherFeed, String> {
             feed.banners = parsed;
         }
     }
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .ok();
+
     if let Ok(raw) = fetch_json_text(&agent, CN_NEWS_LIST_URL) {
-        if let Ok(parsed) = parse_news_json(&raw, 7) {
+        if let Ok(parsed) = parse_news_json_with_cutoff(&raw, 7, 24, now_unix) {
             feed.news = parsed;
         }
     }
     if let Ok(raw) = fetch_json_text(&agent, CN_TOPICS_LIST_URL) {
-        if let Ok(parsed) = parse_news_json(&raw, 5) {
+        // Official `swp.js` (`topscrollFun`) takes 4 topics with a 72h `NEW` cutoff; topics carry no category badge
+        if let Ok(mut parsed) = parse_news_json_with_cutoff(&raw, 4, 72, now_unix) {
+            for t in &mut parsed {
+                t.tag_kind = CnNewsTagKind::None;
+                t.is_important = false;
+                t.badge = CnNewsBadge::Normal;
+            }
             feed.topics = parsed;
         }
     }
@@ -268,6 +310,19 @@ pub fn parse_banners_json(raw: &str) -> Result<Vec<CnBannerItem>, String> {
 }
 
 pub fn parse_news_json(raw: &str, max_items: usize) -> Result<Vec<CnNewsItem>, String> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .ok();
+    parse_news_json_with_cutoff(raw, max_items, 24, now_unix)
+}
+
+pub fn parse_news_json_with_cutoff(
+    raw: &str,
+    max_items: usize,
+    new_cutoff_hours: u64,
+    now_unix_sec: Option<i64>,
+) -> Result<Vec<CnNewsItem>, String> {
     let env: RawNewsEnvelope =
         serde_json::from_str(strip_optional_jsonp(raw)).map_err(|e| format!("news JSON: {e}"))?;
     let mut out = Vec::with_capacity(max_items);
@@ -282,25 +337,44 @@ pub fn parse_news_json(raw: &str, max_items: usize) -> Result<Vec<CnNewsItem>, S
             .map(|n| n.to_string())
             .or_else(|| r.category_code.as_str().map(str::to_owned))
             .unwrap_or_default();
-        let badge = if r.title_class.eq_ignore_ascii_case("Strong") {
+        let is_important = r.title_class.trim().eq_ignore_ascii_case("Strong");
+        let tag_kind = match cat_code.as_str() {
+            "8325" => CnNewsTagKind::Maintenance,
+            "8326" => CnNewsTagKind::Fault,
+            "8327" => CnNewsTagKind::Resolved,
+            _ => CnNewsTagKind::None,
+        };
+        let badge = if is_important {
             CnNewsBadge::Important
         } else {
-            match cat_code.as_str() {
-                "8325" => CnNewsBadge::Maintenance,
-                "8326" => CnNewsBadge::Fault,
-                "8327" => CnNewsBadge::Resolved,
-                _ => CnNewsBadge::Normal,
+            match tag_kind {
+                CnNewsTagKind::Maintenance => CnNewsBadge::Maintenance,
+                CnNewsTagKind::Fault => CnNewsBadge::Fault,
+                CnNewsTagKind::Resolved => CnNewsBadge::Resolved,
+                CnNewsTagKind::None => CnNewsBadge::Normal,
             }
         };
         let date_short = format_short_date(&r.publish_date);
+        let date_mm_dd = format_mm_dd(&date_short);
+        let is_new = match (
+            now_unix_sec,
+            parse_beijing_datetime_unix_sec(&r.publish_date),
+        ) {
+            (Some(now_s), Some(pub_s)) => now_s < pub_s + (new_cutoff_hours as i64) * 3600,
+            _ => false,
+        };
         let link_url = resolve_article_link(&r.out_link, r.id);
         out.push(CnNewsItem {
             id: r.id,
             title: r.title.trim().to_string(),
             date_short,
+            date_mm_dd,
             summary: r.summary.trim().to_string(),
             link_url,
             badge,
+            tag_kind,
+            is_important,
+            is_new,
         });
         if out.len() >= max_items {
             break;
@@ -352,6 +426,50 @@ fn resolve_article_link(out_link: &str, id: u64) -> String {
 fn format_short_date(raw: &str) -> String {
     let date_part = raw.split_whitespace().next().unwrap_or(raw).trim();
     date_part.replace('/', "-")
+}
+
+fn format_mm_dd(date_short: &str) -> String {
+    let mut parts = date_short.split('-');
+    if let (Some(_year), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) {
+        format!("{:0>2}-{:0>2}", m.trim(), d.trim())
+    } else {
+        date_short.to_string()
+    }
+}
+
+/// Parses `"YYYY/MM/DD HH:mm:ss"` or `"YYYY-MM-DD HH:mm:ss"` in Beijing Time (`UTC+8`) into UTC Unix seconds.
+fn parse_beijing_datetime_unix_sec(raw: &str) -> Option<i64> {
+    let mut ws = raw.split_whitespace();
+    let date_s = ws.next()?;
+    let time_s = ws.next().unwrap_or("00:00:00");
+
+    let mut dp = date_s.split(['/', '-']);
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: u32 = dp.next()?.parse().ok()?;
+    let day: u32 = dp.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let mut tp = time_s.split(':');
+    let hour: i64 = tp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let min: i64 = tp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let sec: i64 = tp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if !(0..24).contains(&hour) || !(0..60).contains(&min) || !(0..60).contains(&sec) {
+        return None;
+    }
+
+    // Howard Hinnant civil-from-days inverse (`1970-01-01` = day 0)
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let cst_secs = days * 86_400 + hour * 3600 + min * 60 + sec;
+    Some(cst_secs - 8 * 3600)
 }
 
 fn strip_optional_jsonp(s: &str) -> &str {
@@ -658,15 +776,25 @@ mod tests {
 
     #[test]
     fn parses_real_cn_news_banners_and_world_status_envelopes() {
-        let news_json = r#"{"Data":[{"Id":396041,"CategoryCode":8325,"HomeImagePath":"","OutLink":"","PublishDate":"2026/11/27 19:57:44","Summary":"维护公告","Title":"《最终幻想14》12月1日全区全服更新维护公告","TitleClass":""},{"Id":1,"CategoryCode":8324,"Summary":"333","Title":"Hidden"}]}"#;
-        let items = parse_news_json(news_json, 7).unwrap();
+        let news_json = r#"{"Data":[{"Id":396041,"CategoryCode":8325,"HomeImagePath":"","OutLink":"","PublishDate":"2026/11/27 19:57:44","Summary":"维护公告","Title":"《最终幻想14》12月1日全区全服更新维护公告","TitleClass":"Strong"},{"Id":1,"CategoryCode":8324,"Summary":"333","Title":"Hidden"}]}"#;
+        let pub_ts = parse_beijing_datetime_unix_sec("2026/11/27 19:57:44").unwrap();
+        let items =
+            parse_news_json_with_cutoff(news_json, 7, 24, Some(pub_ts + 3600)).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].badge, CnNewsBadge::Maintenance);
+        assert_eq!(items[0].tag_kind, CnNewsTagKind::Maintenance);
+        assert!(items[0].is_important);
+        assert!(items[0].is_new);
         assert_eq!(items[0].date_short, "2026-11-27");
+        assert_eq!(items[0].date_mm_dd, "11-27");
         assert_eq!(
             items[0].link_url,
             "https://ff.web.sdo.com/web7/news/news.html?id=396041"
         );
+
+        // After 25 hours, `is_new` flips to false under the 24h NEWS cutoff
+        let stale =
+            parse_news_json_with_cutoff(news_json, 7, 24, Some(pub_ts + 25 * 3600)).unwrap();
+        assert!(!stale[0].is_new);
 
         let worlds_json = r#"{"IsSuccess":true,"Data":[{"AreaName":"陆行鸟","Group":[{"name":"拉诺西亚","runing":true,"isnew":false,"iscreate":false,"isupgrade":true}]}]}"#;
         let groups = parse_world_status_json(worlds_json).unwrap();

@@ -19,6 +19,7 @@ use sharlayan_cn::updater::{
     execute_cn_update_plan, repair_cn_damaged_files, resolve_client_root, verify_cn_client,
 };
 use sharlayan_cn::CnSdoProvider;
+use sharlayan_core::browser::is_gamescope_compositor;
 use sharlayan_core::config::{LauncherConfig, SavedAuthSession};
 use sharlayan_core::proton::{discover_default_proton, discover_proton, ProtonInstallation};
 use sharlayan_core::region::{DataCenterRoute, RegionProvider, SensitiveTicket};
@@ -179,18 +180,23 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
         .unwrap_or_default();
     let mut cfg_dirty = false;
 
-    if let Some(cd) = flags
-        .compat_data
-        .clone()
-        .or_else(|| env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from))
-    {
-        if cfg.compat_data_path.as_ref() != Some(&cd) {
+    if let Some(ref cd) = flags.compat_data {
+        if cfg.compat_data_path.as_ref() != Some(cd) {
             cfg.compat_data_path = Some(cd.clone());
             cfg_dirty = true;
         }
         if flags.game_dir.is_none() && cfg.game_root_path.is_none() {
             cfg.game_root_path = Some(resolve_client_root(&cd.join("pfx/drive_c/FF14")));
             cfg_dirty = true;
+        }
+    } else if cfg.compat_data_path.is_none() {
+        if let Some(cd) = env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from) {
+            cfg.compat_data_path = Some(cd.clone());
+            cfg_dirty = true;
+            if flags.game_dir.is_none() && cfg.game_root_path.is_none() {
+                cfg.game_root_path = Some(resolve_client_root(&cd.join("pfx/drive_c/FF14")));
+                cfg_dirty = true;
+            }
         }
     }
     if let Some(ref gd) = flags.game_dir {
@@ -217,6 +223,12 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
 
         let mut child_cmd = Command::new(&exe_path);
         child_cmd.arg("--internal-gui-once").arg(&handoff_file);
+        // Under `gamescope` Xwayland, RandR exposes handheld physical mm (`160x100mm`), causing
+        // `winit` to compute `3.0x` DPI (`2880x1620` hints). Pin X11 base scale to `1.0` so the
+        // GUI's physical-viewport-to-960x540 scaler operates on clean 1:1 pixel dimensions.
+        if is_gamescope_compositor() && env::var_os("WINIT_X11_SCALE_FACTOR").is_none() {
+            child_cmd.env("WINIT_X11_SCALE_FACTOR", "1");
+        }
         if let Some(ref gd) = flags.game_dir {
             child_cmd.arg("--game-dir").arg(gd);
         }

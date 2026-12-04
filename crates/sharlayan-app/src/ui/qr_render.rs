@@ -64,70 +64,159 @@ fn paint_dark_block(rgba: &mut [u8], stride_px: usize, x0: usize, y0: usize, siz
     }
 }
 
-/// Samples the bottom horizontal strip of `m_def.jpg` into 3 zone colors (**前 / 中 / 后**, i.e.
-/// Left / Center / Right) with a subtle Windows 11 Acrylic chroma boost (`1.25x`), ready to drive
-/// an aspect-ratio-independent `iced::gradient::Linear` Oklab translucent bottom bar.
-pub fn sample_bottom_bar_acrylic_stops(bg_bytes: &[u8]) -> Option<[Color; 3]> {
+#[derive(Debug, Clone, Copy)]
+pub struct BentoMicaTints {
+    pub carousel: Color,
+    pub quick_links: Color,
+    pub news_list: Color,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedBackgroundBundle {
+    pub bytes: Vec<u8>,
+    pub acrylic_stops: Option<[Color; 3]>,
+    pub mica_tints: Option<BentoMicaTints>,
+}
+
+fn sample_region_chroma_boosted(
+    decoded: &::image::RgbaImage,
+    x0_pct: u64,
+    x1_pct: u64,
+    y0_pct: u64,
+    y1_pct: u64,
+    boost: f32,
+) -> Option<Color> {
+    let (src_w, src_h) = decoded.dimensions();
+    let xa = ((src_w as u64 * x0_pct) / 100) as u32;
+    let xb = (((src_w as u64 * x1_pct) / 100) as u32)
+        .max(xa + 1)
+        .min(src_w);
+    let ya = ((src_h as u64 * y0_pct) / 100) as u32;
+    let yb = (((src_h as u64 * y1_pct) / 100) as u32)
+        .max(ya + 1)
+        .min(src_h);
+
+    let mut sum_r = 0.0_f64;
+    let mut sum_g = 0.0_f64;
+    let mut sum_b = 0.0_f64;
+    let mut count = 0_u64;
+
+    for y in ya..yb {
+        for x in xa..xb {
+            let p = decoded.get_pixel(x, y);
+            sum_r += p[0] as f64 / 255.0;
+            sum_g += p[1] as f64 / 255.0;
+            sum_b += p[2] as f64 / 255.0;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+
+    let r = (sum_r / count as f64) as f32;
+    let g = (sum_g / count as f64) as f32;
+    let b = (sum_b / count as f64) as f32;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    Some(Color::from_rgb(
+        (luma + (r - luma) * boost).clamp(0.0, 1.0),
+        (luma + (g - luma) * boost).clamp(0.0, 1.0),
+        (luma + (b - luma) * boost).clamp(0.0, 1.0),
+    ))
+}
+
+/// Decodes the launcher wallpaper once and samples both the 3-zone Bottom Bar Acrylic stops and
+/// the 3 Bento Mica region tints (`Carousel`, `Quick link`, `News list`).
+pub fn sample_wallpaper_tints(bg_bytes: &[u8]) -> Option<([Color; 3], BentoMicaTints)> {
     let decoded = ::image::load_from_memory(bg_bytes).ok()?.to_rgba8();
     let (src_w, src_h) = decoded.dimensions();
     if src_w < 3 || src_h < 4 {
         return None;
     }
 
-    // Sample `y` across `85%..96%` of image height (covers the bottom bar across both `16:9` and
-    // `16:10` `ContentFit::Cover` crops while avoiding extreme bottom border vignettes).
-    let y0 = ((src_h as u64 * 85) / 100) as u32;
-    let y1 = (((src_h as u64 * 96) / 100) as u32)
-        .max(y0 + 1)
-        .min(src_h);
+    let front = sample_region_chroma_boosted(&decoded, 1, 34, 85, 96, 1.25)?;
+    let mid = sample_region_chroma_boosted(&decoded, 34, 67, 85, 96, 1.25)?;
+    let back = sample_region_chroma_boosted(&decoded, 67, 99, 85, 96, 1.25)?;
 
-    let x_pad = (src_w / 100).min(src_w / 6);
-    let x_start = x_pad;
-    let x_end = (src_w - x_pad).max(x_start + 3);
-    let span_w = x_end - x_start;
-    let x_1 = x_start + span_w / 3;
-    let x_2 = x_start + (span_w * 2) / 3;
+    // Bento cards on `960x540`:
+    // - Carousel: `x = 8..348` (`1..36%`), `y = 8..168` (`2..31%`)
+    // - Quick link: `x = 8..348` (`1..36%`), `y = 176..464` (`33..86%`)
+    // - News list: `x = 356..756` (`37..79%`), `y = 8..464` (`2..86%`)
+    let mica = BentoMicaTints {
+        carousel: sample_region_chroma_boosted(&decoded, 1, 36, 2, 31, 1.20)?,
+        quick_links: sample_region_chroma_boosted(&decoded, 1, 36, 33, 86, 1.20)?,
+        news_list: sample_region_chroma_boosted(&decoded, 37, 79, 2, 86, 1.20)?,
+    };
 
-    let ranges = [(x_start, x_1), (x_1, x_2), (x_2, x_end)];
-    let mut stops = [Color::WHITE; 3];
+    Some(([front, mid, back], mica))
+}
 
-    for (zone_idx, (xa, xb)) in ranges.into_iter().enumerate() {
-        let xb = xb.max(xa + 1).min(src_w);
-        let mut sum_r = 0.0_f64;
-        let mut sum_g = 0.0_f64;
-        let mut sum_b = 0.0_f64;
-        let mut count = 0_u64;
+/// Samples the bottom horizontal strip of `m_def.jpg` into 3 zone colors (**前 / 中 / 后**, i.e.
+/// Left / Center / Right) with a subtle Windows 11 Acrylic chroma boost (`1.25x`), ready to drive
+/// an aspect-ratio-independent `iced::gradient::Linear` Oklab translucent bottom bar.
+#[allow(dead_code)]
+pub fn sample_bottom_bar_acrylic_stops(bg_bytes: &[u8]) -> Option<[Color; 3]> {
+    sample_wallpaper_tints(bg_bytes).map(|(stops, _)| stops)
+}
 
-        for y in y0..y1 {
-            for x in xa..xb {
-                let p = decoded.get_pixel(x, y);
-                sum_r += p[0] as f64 / 255.0;
-                sum_g += p[1] as f64 / 255.0;
-                sum_b += p[2] as f64 / 255.0;
-                count += 1;
+/// Decodes a remote banner image (`JPEG`/`PNG`), center-crops (`object-cover`) to `680 × 266`
+/// (`@2x` of the `340 × 133` Figma Carousel image slot `61:3423`), and applies smooth SDF
+/// anti-aliased `8px` logical (`16px` `@2x`) rounding to the top-left and top-right corners only.
+pub fn render_carousel_banner_handle(img_bytes: &[u8]) -> Option<image::Handle> {
+    const DST_W: u32 = 680;
+    const DST_H: u32 = 266;
+    const CORNER_R: f32 = 16.0;
+
+    let decoded = ::image::load_from_memory(img_bytes).ok()?;
+    let (src_w, src_h) = (decoded.width().max(1), decoded.height().max(1));
+
+    // Compute `object-cover` center crop rectangle in source pixel space
+    let target_aspect = DST_W as f64 / DST_H as f64;
+    let src_aspect = src_w as f64 / src_h as f64;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > target_aspect {
+        let cw = ((src_h as f64 * target_aspect).round() as u32)
+            .max(1)
+            .min(src_w);
+        ((src_w - cw) / 2, 0, cw, src_h)
+    } else {
+        let ch = ((src_w as f64 / target_aspect).round() as u32)
+            .max(1)
+            .min(src_h);
+        (0, (src_h - ch) / 2, src_w, ch)
+    };
+
+    let cropped = decoded.crop_imm(crop_x, crop_y, crop_w, crop_h);
+    let mut resized = ::image::imageops::resize(
+        &cropped,
+        DST_W,
+        DST_H,
+        ::image::imageops::FilterType::Triangle,
+    );
+
+    // Mask top-left and top-right `16px` corners with 1px smooth SDF coverage
+    let r = CORNER_R;
+    let r_ceil = r.ceil() as u32;
+    for y in 0..r_ceil.min(DST_H) {
+        let py = y as f32 + 0.5;
+        let dy = r - py;
+        for x in 0..r_ceil.min(DST_W) {
+            let px = x as f32 + 0.5;
+            let dx = r - px;
+            if dx > 0.0 && dy > 0.0 {
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+                // Top-left corner
+                let tl = resized.get_pixel_mut(x, y);
+                tl[3] = ((tl[3] as f32) * cov).round() as u8;
+                // Top-right corner (`DST_W - 1 - x`)
+                let rx = DST_W - 1 - x;
+                let tr = resized.get_pixel_mut(rx, y);
+                tr[3] = ((tr[3] as f32) * cov).round() as u8;
             }
         }
-
-        if count == 0 {
-            return None;
-        }
-
-        let r = (sum_r / count as f64) as f32;
-        let g = (sum_g / count as f64) as f32;
-        let b = (sum_b / count as f64) as f32;
-
-        // Subtle `1.25x` Acrylic chroma boost around perceptual luma so large-area averaging
-        // preserves wallpaper warmth/coolness instead of washing out to flat neutral grey.
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let boost = 1.25_f32;
-        stops[zone_idx] = Color::from_rgb(
-            (luma + (r - luma) * boost).clamp(0.0, 1.0),
-            (luma + (g - luma) * boost).clamp(0.0, 1.0),
-            (luma + (b - luma) * boost).clamp(0.0, 1.0),
-        );
     }
 
-    Some(stops)
+    Some(image::Handle::from_rgba(DST_W, DST_H, resized.into_raw()))
 }
 
 #[cfg(test)]

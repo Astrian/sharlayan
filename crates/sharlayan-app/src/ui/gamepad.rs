@@ -14,6 +14,7 @@ use crate::ui::focus::FocusDir;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GamepadAction {
     Move(FocusDir),
+    RightStick(FocusDir),
     Confirm,      // Xbox A (South)
     Back,         // Xbox B (East)
     ShortcutX,    // Xbox X (West)
@@ -50,6 +51,8 @@ mod linux_evdev {
     const ABS_X: u16 = 0x00;
     const ABS_Y: u16 = 0x01;
     const ABS_Z: u16 = 0x02;     // Analog LT (`xpad` / InputPlumber)
+    const ABS_RX: u16 = 0x03;    // Right Stick X
+    const ABS_RY: u16 = 0x04;    // Right Stick Y
     const ABS_RZ: u16 = 0x05;    // Analog RT (`xpad` / InputPlumber)
     const ABS_GAS: u16 = 0x09;   // Analog RT (HID / Bluetooth)
     const ABS_BRAKE: u16 = 0x0a; // Analog LT (HID / Bluetooth)
@@ -91,12 +94,16 @@ mod linux_evdev {
         fd: RawFd,
         abs_x: InputAbsInfo,
         abs_y: InputAbsInfo,
+        abs_rx: InputAbsInfo,
+        abs_ry: InputAbsInfo,
         abs_z: InputAbsInfo,
         abs_rz: InputAbsInfo,
         abs_brake: InputAbsInfo,
         abs_gas: InputAbsInfo,
         stick_dir_x: i8,
         stick_dir_y: i8,
+        rstick_dir_x: i8,
+        rstick_dir_y: i8,
         hat_dir_x: i8,
         hat_dir_y: i8,
         lt_pressed: bool,
@@ -115,6 +122,7 @@ mod linux_evdev {
         devices: HashMap<PathBuf, PadDevice>,
         last_scan: Instant,
         held_dir: Option<(FocusDir, Instant, Instant)>,
+        held_rstick: Option<(FocusDir, Instant, Instant)>,
         last_emitted: Option<(GamepadAction, Instant)>,
     }
 
@@ -130,6 +138,7 @@ mod linux_evdev {
                 devices: HashMap::new(),
                 last_scan: Instant::now() - Duration::from_secs(10),
                 held_dir: None,
+                held_rstick: None,
                 last_emitted: None,
             };
             poller.rescan_devices();
@@ -177,7 +186,13 @@ mod linux_evdev {
                                 ev_buf[i * step..].as_ptr() as *const InputEvent
                             )
                         };
-                        if let Some(act) = translate_event(dev, &ev, &mut self.held_dir, now) {
+                        if let Some(act) = translate_event(
+                            dev,
+                            &ev,
+                            &mut self.held_dir,
+                            &mut self.held_rstick,
+                            now,
+                        ) {
                             raw_actions.push(act);
                         }
                     }
@@ -195,6 +210,16 @@ mod linux_evdev {
                 {
                     *last_rep = now;
                     raw_actions.push(GamepadAction::Move(dir));
+                }
+            }
+
+            // Key-repeat for held Right Stick (carousel paging & news row scrolling)
+            if let Some((dir, pressed_at, ref mut last_rep)) = self.held_rstick {
+                if now.duration_since(pressed_at) >= Duration::from_millis(320)
+                    && now.duration_since(*last_rep) >= Duration::from_millis(125)
+                {
+                    *last_rep = now;
+                    raw_actions.push(GamepadAction::RightStick(dir));
                 }
             }
 
@@ -267,6 +292,8 @@ mod linux_evdev {
 
         let mut abs_x = InputAbsInfo::default();
         let mut abs_y = InputAbsInfo::default();
+        let mut abs_rx = InputAbsInfo::default();
+        let mut abs_ry = InputAbsInfo::default();
         let mut abs_z = InputAbsInfo::default();
         let mut abs_rz = InputAbsInfo::default();
         let mut abs_brake = InputAbsInfo::default();
@@ -274,6 +301,8 @@ mod linux_evdev {
         unsafe {
             let _ = libc::ioctl(fd, eviocgabs(ABS_X as u32), &mut abs_x);
             let _ = libc::ioctl(fd, eviocgabs(ABS_Y as u32), &mut abs_y);
+            let _ = libc::ioctl(fd, eviocgabs(ABS_RX as u32), &mut abs_rx);
+            let _ = libc::ioctl(fd, eviocgabs(ABS_RY as u32), &mut abs_ry);
             let _ = libc::ioctl(fd, eviocgabs(ABS_Z as u32), &mut abs_z);
             let _ = libc::ioctl(fd, eviocgabs(ABS_RZ as u32), &mut abs_rz);
             let _ = libc::ioctl(fd, eviocgabs(ABS_BRAKE as u32), &mut abs_brake);
@@ -295,6 +324,14 @@ mod linux_evdev {
             let d = normalize_axis(abs_y.value, &abs_y);
             if d == 99 { 0 } else { d }
         };
+        let init_rx = {
+            let d = normalize_axis(abs_rx.value, &abs_rx);
+            if d == 99 { 0 } else { d }
+        };
+        let init_ry = {
+            let d = normalize_axis(abs_ry.value, &abs_ry);
+            if d == 99 { 0 } else { d }
+        };
         let init_lt = normalize_trigger(abs_z.value, &abs_z)
             .or_else(|| normalize_trigger(abs_brake.value, &abs_brake))
             .unwrap_or(false);
@@ -306,12 +343,16 @@ mod linux_evdev {
             fd,
             abs_x,
             abs_y,
+            abs_rx,
+            abs_ry,
             abs_z,
             abs_rz,
             abs_brake,
             abs_gas,
             stick_dir_x: init_sx,
             stick_dir_y: init_sy,
+            rstick_dir_x: init_rx,
+            rstick_dir_y: init_ry,
             hat_dir_x: 0,
             hat_dir_y: 0,
             lt_pressed: init_lt,
@@ -356,6 +397,7 @@ mod linux_evdev {
         dev: &mut PadDevice,
         ev: &InputEvent,
         held_dir: &mut Option<(FocusDir, Instant, Instant)>,
+        held_rstick: &mut Option<(FocusDir, Instant, Instant)>,
         now: Instant,
     ) -> Option<GamepadAction> {
         match ev.type_ {
@@ -496,6 +538,53 @@ mod linux_evdev {
                         _ => {
                             if matches!(held_dir, Some((FocusDir::Up | FocusDir::Down, _, _))) {
                                 *held_dir = None;
+                            }
+                            None
+                        }
+                    }
+                }
+                ABS_RX => {
+                    let d = normalize_axis(ev.value, &dev.abs_rx);
+                    if d == 99 || d == dev.rstick_dir_x {
+                        return None;
+                    }
+                    dev.rstick_dir_x = d;
+                    match d {
+                        -1 => {
+                            *held_rstick = Some((FocusDir::Left, now, now));
+                            Some(GamepadAction::RightStick(FocusDir::Left))
+                        }
+                        1 => {
+                            *held_rstick = Some((FocusDir::Right, now, now));
+                            Some(GamepadAction::RightStick(FocusDir::Right))
+                        }
+                        _ => {
+                            if matches!(held_rstick, Some((FocusDir::Left | FocusDir::Right, _, _)))
+                            {
+                                *held_rstick = None;
+                            }
+                            None
+                        }
+                    }
+                }
+                ABS_RY => {
+                    let d = normalize_axis(ev.value, &dev.abs_ry);
+                    if d == 99 || d == dev.rstick_dir_y {
+                        return None;
+                    }
+                    dev.rstick_dir_y = d;
+                    match d {
+                        -1 => {
+                            *held_rstick = Some((FocusDir::Up, now, now));
+                            Some(GamepadAction::RightStick(FocusDir::Up))
+                        }
+                        1 => {
+                            *held_rstick = Some((FocusDir::Down, now, now));
+                            Some(GamepadAction::RightStick(FocusDir::Down))
+                        }
+                        _ => {
+                            if matches!(held_rstick, Some((FocusDir::Up | FocusDir::Down, _, _))) {
+                                *held_rstick = None;
                             }
                             None
                         }

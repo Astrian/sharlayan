@@ -19,14 +19,13 @@ use iced::{Background, Border, Color, Element, Font, Gradient, Radians, Shadow, 
 
 pub const LOGICAL_WIDTH: f32 = 960.0;
 pub const LOGICAL_HEIGHT: f32 = 540.0;
-pub const GAMESCOPE_SCALE_FACTOR: f64 = 2.0;
 
 #[allow(dead_code)]
 pub const BOTTOM_BAR_WIDTH: f32 = 944.0;
 pub const BOTTOM_BAR_HEIGHT: f32 = 60.0;
 pub const BOTTOM_BAR_MARGIN: f32 = 8.0;
 pub const START_BTN_WIDTH: f32 = 174.0;
-pub const LOADING_BOX_WIDTH: f32 = 250.0;
+pub const LOADING_BOX_WIDTH: f32 = 228.0;
 
 pub const RADIUS_SM: f32 = 8.0;
 pub const RADIUS_MD: f32 = 8.0;
@@ -57,7 +56,9 @@ pub const FONT_SANS_ITALIC: Font = Font {
 
 pub const FONT_XS: f32 = 12.0;
 pub const FONT_SM: f32 = 13.5;
+pub const FONT_NEWS: f32 = 14.0;
 pub const FONT_BODY: f32 = 16.0;
+#[allow(dead_code)]
 pub const FONT_MD: f32 = 16.0;
 pub const FONT_LG: f32 = 24.0;
 pub const FONT_XL: f32 = 32.0;
@@ -223,6 +224,7 @@ pub fn bar_surface_style(p: PaletteTokens, top_border: bool) -> impl Fn(&Theme) 
     }
 }
 
+#[allow(dead_code)]
 pub fn gamepad_badge_style(p: PaletteTokens, on_accent: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(Background::Color(if on_accent {
@@ -803,6 +805,91 @@ pub fn figma_right_disabled_surface_style(p: PaletteTokens) -> impl Fn(&Theme) -
             radius: right_cap_radius,
         },
         ..Default::default()
+    }
+}
+
+/// Bento module surface (`61:3386` / `95:1113` / `95:1268`):
+/// - Default (`elevated = false`): Windows 11 Mica wallpaper-tinted translucent surface
+///   (`alpha = 0.72` Light / `0.76` Dark), subtle `1px` specular edge, minimal ambient shadow.
+/// - Hovered / Focused (`elevated = true`): Transitions to `100%` opaque (`#F8FAFC` Light /
+///   `#1E293B` Dark) with deepened, wider-blur floating drop shadow and **no focus outline**.
+pub fn bento_card_style(
+    p: PaletteTokens,
+    mica_tint: Option<Color>,
+    elevated: bool,
+    radius: f32,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        if elevated {
+            let bg = if p.is_dark {
+                Color::from_rgb(30.0 / 255.0, 41.0 / 255.0, 59.0 / 255.0)
+            } else {
+                Color::from_rgb(248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0)
+            };
+            container::Style {
+                text_color: Some(p.text_primary),
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    color: if p.is_dark {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.90)
+                    },
+                    width: 1.0,
+                    radius: radius.into(),
+                },
+                shadow: Shadow {
+                    color: if p.is_dark {
+                        Color::from_rgba(0.0, 0.0, 0.0, 0.52)
+                    } else {
+                        Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.24)
+                    },
+                    offset: Vector::new(0.0, 4.0),
+                    blur_radius: 14.0,
+                },
+            }
+        } else {
+            let bg = match (p.is_dark, mica_tint) {
+                (false, Some(t)) => {
+                    let w = 0.12_f32;
+                    Color::from_rgba(
+                        (248.0 / 255.0) * (1.0 - w) + t.r * w,
+                        (250.0 / 255.0) * (1.0 - w) + t.g * w,
+                        (252.0 / 255.0) * (1.0 - w) + t.b * w,
+                        0.72,
+                    )
+                }
+                (false, None) => Color::from_rgba(248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, 0.72),
+                (true, Some(t)) => {
+                    let w = 0.16_f32;
+                    Color::from_rgba(
+                        (24.0 / 255.0) * (1.0 - w) + t.r * w,
+                        (32.0 / 255.0) * (1.0 - w) + t.g * w,
+                        (46.0 / 255.0) * (1.0 - w) + t.b * w,
+                        0.76,
+                    )
+                }
+                (true, None) => Color::from_rgba(24.0 / 255.0, 32.0 / 255.0, 46.0 / 255.0, 0.76),
+            };
+            container::Style {
+                text_color: Some(p.text_primary),
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    color: if p.is_dark {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.45)
+                    },
+                    width: 1.0,
+                    radius: radius.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark { 0.16 } else { 0.05 }),
+                    offset: Vector::new(0.0, 1.0),
+                    blur_radius: 4.0,
+                },
+            }
+        }
     }
 }
 

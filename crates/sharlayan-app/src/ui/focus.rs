@@ -90,11 +90,13 @@ pub enum FocusId {
     LoginFormInput,
     LoginFormSubmit,
 
-    // --- Main Dashboard Tab 0 (`news`) ---
-    NewsPortal(usize),
-    BannerCard,
-    NewsTab(usize), // 0 = 新闻公告, 1 = 活动话题
-    NewsItem(usize),
+    // --- Main Dashboard Tab 0 (`news` Bento layout `61:3386`) ---
+    /// Top-left `Carousel` Bento (`64:3446`); Right Stick Left/Right switches slides.
+    NewsCarousel,
+    /// Bottom-left `Quick link` Bento (`78:3608`) `3×2` grid (`0..6`), focused with outline.
+    NewsQuickLink(usize),
+    /// Right `News list` Bento (`78:3639`); Right Stick Up/Down moves selected item.
+    NewsList,
 
     // --- Main Dashboard Tab 1 (`systemstat`) ---
     WorldAreaTab(usize),
@@ -104,9 +106,10 @@ pub enum FocusId {
     SettingsDeepRepair,
     SettingsToggleTheme,
     SettingsSecondaryLink(usize),
+    SettingsLogout,
 
-    // --- Main Dashboard Floating Bottom Bar (`58:3045`) ---
-    BottomAccount,
+    // --- Main Dashboard Floating Bottom Bar (`72:419`) ---
+    BottomQuit,
     BottomTab(DashboardTab),
     BottomStartGame,
 }
@@ -115,7 +118,7 @@ impl FocusId {
     pub fn is_bottom_bar(self) -> bool {
         matches!(
             self,
-            Self::BottomAccount | Self::BottomTab(_) | Self::BottomStartGame
+            Self::BottomQuit | Self::BottomTab(_) | Self::BottomStartGame
         )
     }
 }
@@ -125,18 +128,16 @@ pub struct DashboardFocusCtx {
     pub active_tab: DashboardTab,
     pub is_logged_in: bool,
     pub can_launch_action: bool,
-    pub portal_count: usize,
-    pub news_count: usize,
+    pub quick_link_count: usize,
+    pub news_selected_in_lower_half: bool,
     pub area_tab_count: usize,
     pub active_area_idx: usize,
     pub secondary_link_count: usize,
 }
 
-pub fn bottom_bar_focus_order(is_logged_in: bool, can_launch_action: bool) -> Vec<FocusId> {
+pub fn bottom_bar_focus_order(can_launch_action: bool) -> Vec<FocusId> {
     let mut items = Vec::with_capacity(5);
-    if is_logged_in {
-        items.push(FocusId::BottomAccount);
-    }
+    items.push(FocusId::BottomQuit);
     for tab in DashboardTab::ALL {
         items.push(FocusId::BottomTab(tab));
     }
@@ -146,24 +147,19 @@ pub fn bottom_bar_focus_order(is_logged_in: bool, can_launch_action: bool) -> Ve
     items
 }
 
-/// Hidden convenience shortcut (`LT` / `RT`) when focus is already inside the Bottom Bar:
-/// - `LT` (`left_trigger = true`) jumps directly to Account Logout (`BottomAccount`) if logged in.
+/// Convenience shortcut (`LT` / `RT`) when focus is already inside the Bottom Bar:
+/// - `LT` (`left_trigger = true`) jumps directly to Quit Launcher (`BottomQuit`).
 /// - `RT` (`left_trigger = false`) jumps directly to Launch / Go-to-Login (`BottomStartGame`) if clickable.
 pub fn bottom_bar_trigger_jump(
     current: FocusId,
     left_trigger: bool,
-    is_logged_in: bool,
     can_launch_action: bool,
 ) -> FocusId {
     if !current.is_bottom_bar() {
         return current;
     }
     if left_trigger {
-        if is_logged_in {
-            FocusId::BottomAccount
-        } else {
-            current
-        }
+        FocusId::BottomQuit
     } else if can_launch_action {
         FocusId::BottomStartGame
     } else {
@@ -215,13 +211,7 @@ pub fn next_login_focus(
 
 pub fn entry_focus_for_upper_tab(ctx: DashboardFocusCtx) -> FocusId {
     match ctx.active_tab {
-        DashboardTab::News => {
-            if ctx.news_count > 0 {
-                FocusId::NewsItem(ctx.news_count - 1)
-            } else {
-                FocusId::BannerCard
-            }
-        }
+        DashboardTab::News => FocusId::NewsList,
         DashboardTab::SystemStat => {
             if ctx.area_tab_count > 0 {
                 FocusId::WorldAreaTab(ctx.active_area_idx.min(ctx.area_tab_count - 1))
@@ -230,7 +220,9 @@ pub fn entry_focus_for_upper_tab(ctx: DashboardFocusCtx) -> FocusId {
             }
         }
         DashboardTab::Pref => {
-            if ctx.secondary_link_count > 0 {
+            if ctx.is_logged_in {
+                FocusId::SettingsLogout
+            } else if ctx.secondary_link_count > 0 {
                 FocusId::SettingsSecondaryLink(0)
             } else {
                 FocusId::SettingsToggleTheme
@@ -241,7 +233,7 @@ pub fn entry_focus_for_upper_tab(ctx: DashboardFocusCtx) -> FocusId {
 
 pub fn next_dashboard_focus(current: FocusId, dir: FocusDir, ctx: DashboardFocusCtx) -> FocusId {
     if current.is_bottom_bar() {
-        let order = bottom_bar_focus_order(ctx.is_logged_in, ctx.can_launch_action);
+        let order = bottom_bar_focus_order(ctx.can_launch_action);
         let cur_pos = order
             .iter()
             .position(|&f| f == current)
@@ -254,64 +246,88 @@ pub fn next_dashboard_focus(current: FocusId, dir: FocusDir, ctx: DashboardFocus
         return match dir {
             FocusDir::Left => order[cur_pos.saturating_sub(1)],
             FocusDir::Right => order[(cur_pos + 1).min(order.len().saturating_sub(1))],
-            FocusDir::Up => entry_focus_for_upper_tab(ctx),
+            FocusDir::Up => {
+                if ctx.active_tab == DashboardTab::News && current == FocusId::BottomQuit {
+                    if ctx.quick_link_count >= 4 {
+                        FocusId::NewsQuickLink(3)
+                    } else if ctx.quick_link_count > 0 {
+                        FocusId::NewsQuickLink(0)
+                    } else {
+                        FocusId::NewsCarousel
+                    }
+                } else {
+                    entry_focus_for_upper_tab(ctx)
+                }
+            }
             FocusDir::Down => order[cur_pos],
         };
     }
 
-    let max_portal = ctx.portal_count.saturating_sub(1);
-    let max_news = ctx.news_count.saturating_sub(1);
+    let max_qlink = ctx.quick_link_count.saturating_sub(1);
     let max_area = ctx.area_tab_count.saturating_sub(1);
     let max_sec_link = ctx.secondary_link_count.saturating_sub(1);
     let bottom_landing = FocusId::BottomTab(ctx.active_tab);
 
     match current {
-        // --- Tab 0: News ---
-        FocusId::NewsPortal(idx) => match dir {
-            FocusDir::Left => FocusId::NewsPortal(idx.saturating_sub(1)),
-            FocusDir::Right => FocusId::NewsPortal((idx + 1).min(max_portal)),
-            FocusDir::Down => FocusId::BannerCard,
-            FocusDir::Up => current,
-        },
-        FocusId::BannerCard => match dir {
-            FocusDir::Up => {
-                if ctx.portal_count > 0 {
-                    FocusId::NewsPortal(0)
-                } else {
-                    current
-                }
-            }
-            FocusDir::Down => FocusId::NewsTab(0),
-            FocusDir::Left | FocusDir::Right => current,
-        },
-        FocusId::NewsTab(tab) => match dir {
-            FocusDir::Up => FocusId::BannerCard,
-            FocusDir::Left => FocusId::NewsTab(0),
-            FocusDir::Right => FocusId::NewsTab((tab + 1).min(1)),
+        // --- Tab 0: Bento News (`Carousel`, `3x2 Quick link`, `News list`) ---
+        FocusId::NewsCarousel => match dir {
             FocusDir::Down => {
-                if ctx.news_count > 0 {
-                    FocusId::NewsItem(0)
+                if ctx.quick_link_count > 0 {
+                    FocusId::NewsQuickLink(0)
                 } else {
                     bottom_landing
                 }
             }
+            FocusDir::Right => FocusId::NewsList,
+            FocusDir::Up | FocusDir::Left => current,
         },
-        FocusId::NewsItem(idx) => match dir {
-            FocusDir::Up => {
-                if idx == 0 {
-                    FocusId::NewsTab(0)
-                } else {
-                    FocusId::NewsItem(idx - 1)
+        FocusId::NewsQuickLink(idx) => {
+            let clamped = idx.min(max_qlink);
+            let row = clamped / 3;
+            let col = clamped % 3;
+            match dir {
+                FocusDir::Up => {
+                    if row == 0 {
+                        FocusId::NewsCarousel
+                    } else {
+                        FocusId::NewsQuickLink(clamped.saturating_sub(3))
+                    }
+                }
+                FocusDir::Down => {
+                    if row == 0 && clamped + 3 <= max_qlink {
+                        FocusId::NewsQuickLink(clamped + 3)
+                    } else if col == 0 {
+                        FocusId::BottomQuit
+                    } else {
+                        bottom_landing
+                    }
+                }
+                FocusDir::Left => {
+                    if col > 0 {
+                        FocusId::NewsQuickLink(clamped - 1)
+                    } else {
+                        current
+                    }
+                }
+                FocusDir::Right => {
+                    if col < 2 && clamped < max_qlink {
+                        FocusId::NewsQuickLink(clamped + 1)
+                    } else {
+                        FocusId::NewsList
+                    }
                 }
             }
-            FocusDir::Down => {
-                if idx < max_news {
-                    FocusId::NewsItem(idx + 1)
+        }
+        FocusId::NewsList => match dir {
+            FocusDir::Left => {
+                if ctx.news_selected_in_lower_half && ctx.quick_link_count > 0 {
+                    FocusId::NewsQuickLink(2.min(max_qlink))
                 } else {
-                    bottom_landing
+                    FocusId::NewsCarousel
                 }
             }
-            FocusDir::Left | FocusDir::Right => current,
+            FocusDir::Down => bottom_landing,
+            FocusDir::Up | FocusDir::Right => current,
         },
 
         // --- Tab 1: SystemStat ---
@@ -338,6 +354,8 @@ pub fn next_dashboard_focus(current: FocusId, dir: FocusDir, ctx: DashboardFocus
             FocusDir::Down => {
                 if ctx.secondary_link_count > 0 {
                     FocusId::SettingsSecondaryLink(0)
+                } else if ctx.is_logged_in {
+                    FocusId::SettingsLogout
                 } else {
                     bottom_landing
                 }
@@ -348,7 +366,24 @@ pub fn next_dashboard_focus(current: FocusId, dir: FocusDir, ctx: DashboardFocus
             FocusDir::Left => FocusId::SettingsSecondaryLink(idx.saturating_sub(1)),
             FocusDir::Right => FocusId::SettingsSecondaryLink((idx + 1).min(max_sec_link)),
             FocusDir::Up => FocusId::SettingsToggleTheme,
+            FocusDir::Down => {
+                if ctx.is_logged_in {
+                    FocusId::SettingsLogout
+                } else {
+                    bottom_landing
+                }
+            }
+        },
+        FocusId::SettingsLogout => match dir {
+            FocusDir::Up => {
+                if ctx.secondary_link_count > 0 {
+                    FocusId::SettingsSecondaryLink(0)
+                } else {
+                    FocusId::SettingsToggleTheme
+                }
+            }
             FocusDir::Down => bottom_landing,
+            FocusDir::Left | FocusDir::Right => current,
         },
 
         _ => {
@@ -419,19 +454,19 @@ mod tests {
     }
 
     #[test]
-    fn bottom_bar_roams_all_clickable_items_and_supports_trigger_shortcuts() {
+    fn bento_news_and_bottom_bar_roam_cleanly_with_3x2_quick_link_exception() {
         let ctx_ready = DashboardFocusCtx {
             active_tab: DashboardTab::News,
             is_logged_in: true,
             can_launch_action: true,
-            portal_count: 4,
-            news_count: 6,
+            quick_link_count: 6,
+            news_selected_in_lower_half: false,
             area_tab_count: 4,
             active_area_idx: 0,
-            secondary_link_count: 3,
+            secondary_link_count: 4,
         };
 
-        // Roam right-to-left across Start -> Pref -> SystemStat -> News -> Account
+        // 1. Roam Bottom Bar right-to-left: Start -> Pref -> SystemStat -> News -> Quit
         let s = FocusId::BottomStartGame;
         let t2 = next_dashboard_focus(s, FocusDir::Left, ctx_ready);
         assert_eq!(t2, FocusId::BottomTab(DashboardTab::Pref));
@@ -439,40 +474,38 @@ mod tests {
         assert_eq!(t1, FocusId::BottomTab(DashboardTab::SystemStat));
         let t0 = next_dashboard_focus(t1, FocusDir::Left, ctx_ready);
         assert_eq!(t0, FocusId::BottomTab(DashboardTab::News));
-        let acc = next_dashboard_focus(t0, FocusDir::Left, ctx_ready);
-        assert_eq!(acc, FocusId::BottomAccount);
-        assert_eq!(next_dashboard_focus(acc, FocusDir::Left, ctx_ready), acc);
+        let quit = next_dashboard_focus(t0, FocusDir::Left, ctx_ready);
+        assert_eq!(quit, FocusId::BottomQuit);
+        assert_eq!(next_dashboard_focus(quit, FocusDir::Left, ctx_ready), quit);
 
-        // Hidden LT / RT jumps while focused on bottom bar
+        // 2. Up from Quit enters Quick Link row 1 col 0 (`3`); 3x2 grid navigates internally
+        let q3 = next_dashboard_focus(quit, FocusDir::Up, ctx_ready);
+        assert_eq!(q3, FocusId::NewsQuickLink(3));
+        let q0 = next_dashboard_focus(q3, FocusDir::Up, ctx_ready);
+        assert_eq!(q0, FocusId::NewsQuickLink(0));
+        let car = next_dashboard_focus(q0, FocusDir::Up, ctx_ready);
+        assert_eq!(car, FocusId::NewsCarousel);
+
+        // 3. D-Pad switches Bento between Carousel <-> NewsList without getting trapped in rows
+        let nl = next_dashboard_focus(car, FocusDir::Right, ctx_ready);
+        assert_eq!(nl, FocusId::NewsList);
+        assert_eq!(next_dashboard_focus(nl, FocusDir::Up, ctx_ready), nl);
+        assert_eq!(next_dashboard_focus(nl, FocusDir::Down, ctx_ready), t0);
+        assert_eq!(next_dashboard_focus(nl, FocusDir::Left, ctx_ready), car);
+
+        // 4. Right edge of Quick Link (`col == 2`) transitions to NewsList
+        let q2 = FocusId::NewsQuickLink(2);
+        assert_eq!(next_dashboard_focus(q2, FocusDir::Right, ctx_ready), nl);
+
+        // 5. LT / RT shortcuts on bottom bar
+        assert_eq!(bottom_bar_trigger_jump(t1, true, true), FocusId::BottomQuit);
         assert_eq!(
-            bottom_bar_trigger_jump(t1, true, true, true),
-            FocusId::BottomAccount
-        );
-        assert_eq!(
-            bottom_bar_trigger_jump(t1, false, true, true),
+            bottom_bar_trigger_jump(t1, false, true),
             FocusId::BottomStartGame
         );
-        // LT / RT is ignored when focus is in the upper page
         assert_eq!(
-            bottom_bar_trigger_jump(FocusId::BannerCard, true, true, true),
-            FocusId::BannerCard
+            bottom_bar_trigger_jump(FocusId::NewsCarousel, true, true),
+            FocusId::NewsCarousel
         );
-
-        // Unauthenticated + Maintenance/Loading: skips non-clickable Account & Start
-        let ctx_unauth_loading = DashboardFocusCtx {
-            is_logged_in: false,
-            can_launch_action: false,
-            ..ctx_ready
-        };
-        assert_eq!(
-            next_dashboard_focus(t0, FocusDir::Left, ctx_unauth_loading),
-            t0
-        );
-        assert_eq!(
-            next_dashboard_focus(t2, FocusDir::Right, ctx_unauth_loading),
-            t2
-        );
-        assert_eq!(bottom_bar_trigger_jump(t1, true, false, false), t1);
-        assert_eq!(bottom_bar_trigger_jump(t1, false, false, false), t1);
     }
 }

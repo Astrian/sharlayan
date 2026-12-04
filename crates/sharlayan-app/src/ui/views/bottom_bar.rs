@@ -1,15 +1,15 @@
-//! Figma `944 × 60` Floating Frosted-Glass Main Dashboard Bottom Bar (`ui/views/bottom_bar.rs`).
+//! Figma `944 × 60` Floating Acrylic Main Dashboard Bottom Bar (`ui/views/bottom_bar.rs`).
 //!
-//! Implements all 4 Figma `Main - *` bottom bar states (`58:3041`, `58:3219`, `58:3258`, `58:3351`)
-//! plus transitional `"请稍等"` status:
-//! - Left (`58:3058` / `58:3358`): `som***@example.com` + red `logout-box-r-line` (`16×16`) or `"未登录"`
-//! - Center (`58:3209`): `[L1]` + 3-Tab switcher (`news`, `systemstat` with Green/Yellow/Red DC bar, `pref`) + `[R1]`
-//! - Right (`58:3062` / `58:3236` / `58:3275`):
+//! Implements all Figma `Bottom bar` (`72:419`) states:
+//! - Left (`72:347`): Red `shut-down-line` (`24×24` Quit Launcher button) + `4×4` separator dot +
+//!   `som***@example.com` (or `"未登录"` when unauthenticated)
+//! - Center (`72:350`): `[L1]` + 3-Tab switcher (`news`, `systemstat` with Green/Yellow/Red DC bar, `pref`) + `[R1]`
+//! - Right (`72:357` / `72:376` / `72:395` / `72:415`):
 //!   - Ready & Logged In -> `174 × 60` emerald gradient `"启动游戏"` (`Noto Serif SC Bold 24px`)
 //!   - Unauthenticated -> `174 × 60` emerald gradient `"前往登录"` (`Noto Serif SC Bold 24px`)
 //!   - Selected DC Maintenance -> `174 × 60` neutral grey `"还没开门"` (`Noto Serif SC Bold 24px`)
-//!   - Transitional (`CheckingVersion` / `ApplyingPatch` / `Verifying` / `Launching`) -> `174 × 60` neutral grey `"请稍等"` (`MiSans 16px`)
-//!   - Asset / Patch Downloading -> `250 × 60` progress bar (`92 GB / 140 GB - 1h 05m 29s`, `MiSans 12px`)
+//!   - Transitional (`CheckingVersion` / `Verifying` / `Launching`) -> `174 × 60` neutral grey `"请稍等"` (`MiSans 16px`)
+//!   - Asset / Patch Downloading & Merging -> `228 × 60` progress bar (`92 GB / 140 GB - 1h 05m 29s`, `MiSans 12px`)
 
 use iced::border::Radius;
 use iced::widget::{button, column, container, horizontal_space, row, stack, text, vertical_space};
@@ -21,7 +21,8 @@ use crate::ui::theme::{
     figma_controller_prompt_button_style, figma_launch_cta_button_style,
     figma_right_disabled_surface_style, figma_tab_item_button_style, with_focus_outline,
     PaletteTokens, BOTTOM_BAR_HEIGHT, BOTTOM_BAR_MARGIN, FOCUS_OUTLINE_BLEED, FOCUS_OUTLINE_WIDTH,
-    FONT_BODY, FONT_LG, FONT_SERIF_BOLD, FONT_XS, LOADING_BOX_WIDTH, RADIUS_LG, START_BTN_WIDTH,
+    FONT_BODY, FONT_LG, FONT_SERIF_BOLD, FONT_XS, LOADING_BOX_WIDTH, RADIUS_LG, RADIUS_PILL,
+    START_BTN_WIDTH,
 };
 use crate::ui::views::{svg_icon, SvgIcon, UiMessage};
 
@@ -86,50 +87,64 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
         .can_launch_or_login(props.is_logged_in, props.selected_area_open);
 
     // ------------------------------------------------------------------------
-    // 1. Left: Account Info + Logout (`58:3058` / `58:3358`)
+    // 1. Left: Quit Launcher (`shut-down-line` `24×24`) + `4×4` Dot + Account (`72:347`)
     // ------------------------------------------------------------------------
-    let left_account: Element<'a, UiMessage> = if props.is_logged_in {
-        let acc_focused = props.focus == FocusId::BottomAccount;
-        let inner_btn = button(
-            row![
-                text(props.account_masked)
-                    .size(FONT_XS)
-                    .color(p.text_secondary),
-                svg_icon(SvgIcon::LogoutBoxRLine, 16.0, 16.0, Some(p.danger)),
-            ]
-            .spacing(4.0)
-            .align_y(Alignment::Center),
-        )
-        .padding(Padding::from([4.0, 6.0]))
+    let quit_focused = props.focus == FocusId::BottomQuit;
+    let quit_btn = button(svg_icon(SvgIcon::ShutDownLine, 24.0, 24.0, Some(p.danger)))
+        .padding(2.0)
         .style(figma_controller_prompt_button_style(p))
-        .on_press(UiMessage::ConfirmLogout);
+        .on_press(UiMessage::QuitLauncherPressed);
 
-        container(with_focus_outline(inner_btn, p, acc_focused, 4.0))
-            .padding(Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 0.0,
-                // `16px` Figma left inset minus `6px` button padding minus `4px` outline bleed = `6px`
-                left: 16.0 - 6.0 - FOCUS_OUTLINE_BLEED,
-            })
-            .align_y(Alignment::Center)
-            .height(Length::Fill)
-            .into()
+    let sep_dot = container(text(""))
+        .width(Length::Fixed(4.0))
+        .height(Length::Fixed(4.0))
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(if p.is_dark {
+                Color::from_rgb(100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0)
+            } else {
+                Color::from_rgb(203.0 / 255.0, 213.0 / 255.0, 225.0 / 255.0)
+            })),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: RADIUS_PILL.into(),
+            },
+            ..Default::default()
+        });
+
+    let account_display = if props.is_logged_in {
+        props.account_masked
     } else {
-        container(text("未登录").size(FONT_XS).color(p.text_secondary))
-            .padding(Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 16.0,
-            })
-            .align_y(Alignment::Center)
-            .height(Length::Fill)
-            .into()
+        "未登录"
     };
 
+    // `8px` Figma gap between `24×24` power icon and `4×4` dot:
+    // `2px` button padding + `4px` focus bleed + `2px` spacing = `8px` exact!
+    let left_slot: Element<'a, UiMessage> = container(
+        row![
+            with_focus_outline(quit_btn, p, quit_focused, 4.0),
+            row![
+                sep_dot,
+                text(account_display).size(FONT_XS).color(p.text_secondary),
+            ]
+            .spacing(8.0)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(2.0)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 16.0 - 2.0 - FOCUS_OUTLINE_BLEED,
+    })
+    .align_y(Alignment::Center)
+    .height(Length::Fill)
+    .into();
+
     // ------------------------------------------------------------------------
-    // 2. Center: `[L1]` + 3-Tab Bar (`news` / `systemstat` / `pref`) + `[R1]` (`58:3209`)
+    // 2. Center: `[L1]` + 3-Tab Bar (`news` / `systemstat` / `pref`) + `[R1]` (`72:350`)
     // ------------------------------------------------------------------------
     let l1_btn = button(svg_icon(
         SvgIcon::ControllerL1Outline,
@@ -164,8 +179,6 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
         ));
     }
 
-    // `8px` Figma gap between `16×16` L1/R1 icon and `40×40` Tab item:
-    // `2px` bumper button padding + `4px` tab focus bleed + `2px` row spacing = `8px` exact!
     let center_tabs = container(
         row![l1_btn, tabs_row, r1_btn]
             .spacing(2.0)
@@ -177,7 +190,7 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
     .align_y(Alignment::Center);
 
     // ------------------------------------------------------------------------
-    // 3. Right: Primary Action (`174 × 60`) or Download Progress (`250 × 60`)
+    // 3. Right: Primary Action (`174 × 60`) or Download/Merge Progress (`228 × 60`)
     // ------------------------------------------------------------------------
     let right_slot: Element<'a, UiMessage> = match props.action_state {
         BottomActionState::Downloading {
@@ -228,7 +241,7 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
     // ------------------------------------------------------------------------
     // 4. Assemble Full-Width (`0.5rem = 8px` Margin) Acrylic Bar + Shadow + Focus Ring
     // ------------------------------------------------------------------------
-    let bar_foreground = row![left_account, horizontal_space(), right_slot]
+    let bar_foreground = row![left_slot, horizontal_space(), right_slot]
         .width(Length::Fill)
         .height(Length::Fill)
         .align_y(Alignment::Center);
@@ -239,8 +252,6 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
         .style(figma_bottom_bar_shell_style(p, props.acrylic_stops))
         .into();
 
-    // Give the outer `stack!` full `0.5rem` (`8px` = `BOTTOM_BAR_MARGIN`) margin & shadow headroom
-    // on all 4 sides so the bar stretches fluidly across any viewport width without clipping its shadow.
     let shadow_layer: Element<'a, UiMessage> = container(
         container(text(""))
             .width(Length::Fill)
@@ -395,7 +406,6 @@ fn view_loading_progress_box<'a>(
 ) -> Element<'a, UiMessage> {
     let clamped = ratio_0_to_1.clamp(0.0, 1.0);
     let fill_w = (LOADING_BOX_WIDTH * clamped).round();
-    // Smoothly round the right edge only when the fill enters the final `12px` right corner curve!
     let right_r = (fill_w - (LOADING_BOX_WIDTH - RADIUS_LG)).clamp(0.0, RADIUS_LG);
 
     let fill_layer = row![
@@ -406,7 +416,6 @@ fn view_loading_progress_box<'a>(
                 background: Some(Background::Color(if p.is_dark {
                     Color::from_rgba(16.0 / 255.0, 185.0 / 255.0, 129.0 / 255.0, 0.34)
                 } else {
-                    // Slightly deepened pastel emerald (`emerald-300` @ 42%) per user feedback
                     Color::from_rgba(110.0 / 255.0, 231.0 / 255.0, 183.0 / 255.0, 0.42)
                 })),
                 border: Border {

@@ -24,7 +24,10 @@ pub enum UiMessage {
     Tick250ms,
     WindowOpened(iced::window::Id),
     QueryWindowScale(iced::window::Id),
-    WindowScaleDetected(f32),
+    WindowMetricsDetected {
+        os_logical_size: iced::Size,
+        os_scale: f32,
+    },
     ToggleFullscreen,
     Gamepad(GamepadAction),
 
@@ -48,18 +51,25 @@ pub enum UiMessage {
     SwitchPushToPassword,
     BackLoginStep,
 
-    // --- Main Dashboard: Links, News & Worlds ---
+    // --- Main Dashboard: Bento News, Links & Worlds ---
     OpenExternalUrl(String),
+    OpenActiveBanner,
+    PrevBanner,
     NextBanner,
-    SelectNewsTab(usize),
+    StepSelectedNews(isize),
+    HoverNewsCarousel,
+    HoverQuickLinkCard,
+    HoverQuickLink(usize),
+    HoverNewsRow(usize),
     SelectWorldAreaTab(usize),
     SelectDataCenter(String),
     RefreshDashboardData,
 
-    // --- Main Dashboard: Floating Bottom Bar (`58:3045`) ---
+    // --- Main Dashboard: Floating Bottom Bar (`72:419`) ---
     SelectDashboardTab(DashboardTab),
     PrevDashboardTab,
     NextDashboardTab,
+    QuitLauncherPressed,
     ConfirmLogout,
     StartGamePressed,
 
@@ -68,7 +78,7 @@ pub enum UiMessage {
     ToggleDarkMode,
 
     // --- Background Async Completions ---
-    MDefBackgroundLoaded(Option<(Vec<u8>, Option<[Color; 3]>)>),
+    MDefBackgroundLoaded(Option<crate::ui::qr_render::LoadedBackgroundBundle>),
     BootstrapLoaded {
         routes: Result<Vec<sharlayan_core::region::DataCenterRoute>, String>,
         feed: Result<sharlayan_cn::news::CnLauncherFeed, String>,
@@ -117,10 +127,17 @@ pub enum SvgIcon {
     KeyboardBoxLine,
     DaoyuConfirmPhone,
     LanAwaitHourglass,
+    ShutDownLine,
     LogoutBoxRLine,
     FileList3Line,
     PulseLine,
     Settings3Line,
+    GlobalLine,
+    Wallet3Line,
+    Store2Line,
+    CustomerService2Line,
+    PlantLine,
+    MedalLine,
     ControllerAOutline,
     ControllerBOutline,
     ControllerOptionsOutline,
@@ -128,6 +145,17 @@ pub enum SvgIcon {
     ControllerDpadLeftOutline,
     ControllerL1Outline,
     ControllerR1Outline,
+    ControllerStickRHorizontal,
+    RightStickHoverTag,
+    NewsNewBadge,
+    TagMaint,
+    TagIssue,
+    TagFix,
+    TagImp,
+    TagMaintImp,
+    TagIssueImp,
+    TagFixImp,
+    PageDiamond,
 }
 
 impl SvgIcon {
@@ -142,10 +170,19 @@ impl SvgIcon {
             Self::LanAwaitHourglass => {
                 include_bytes!("../../../assets/icons/lan_await_hourglass.svg")
             }
+            Self::ShutDownLine => include_bytes!("../../../assets/icons/shut_down_line.svg"),
             Self::LogoutBoxRLine => include_bytes!("../../../assets/icons/logout_box_r_line.svg"),
             Self::FileList3Line => include_bytes!("../../../assets/icons/file_list_3_line.svg"),
             Self::PulseLine => include_bytes!("../../../assets/icons/pulse_line.svg"),
             Self::Settings3Line => include_bytes!("../../../assets/icons/settings_3_line.svg"),
+            Self::GlobalLine => include_bytes!("../../../assets/icons/global_line.svg"),
+            Self::Wallet3Line => include_bytes!("../../../assets/icons/wallet_3_line.svg"),
+            Self::Store2Line => include_bytes!("../../../assets/icons/store_2_line.svg"),
+            Self::CustomerService2Line => {
+                include_bytes!("../../../assets/icons/customer_service_2_line.svg")
+            }
+            Self::PlantLine => include_bytes!("../../../assets/icons/plant_line.svg"),
+            Self::MedalLine => include_bytes!("../../../assets/icons/medal_line.svg"),
             Self::ControllerAOutline => {
                 include_bytes!("../../../assets/icons/controller_a_outline.svg")
             }
@@ -167,6 +204,21 @@ impl SvgIcon {
             Self::ControllerR1Outline => {
                 include_bytes!("../../../assets/icons/controller_r1_outline.svg")
             }
+            Self::ControllerStickRHorizontal => {
+                include_bytes!("../../../assets/icons/controller_stick_r_horizontal.svg")
+            }
+            Self::RightStickHoverTag => {
+                include_bytes!("../../../assets/icons/right_stick_hover_tag.svg")
+            }
+            Self::NewsNewBadge => include_bytes!("../../../assets/icons/news_new_badge.svg"),
+            Self::TagMaint => include_bytes!("../../../assets/icons/tag_maint.svg"),
+            Self::TagIssue => include_bytes!("../../../assets/icons/tag_issue.svg"),
+            Self::TagFix => include_bytes!("../../../assets/icons/tag_fix.svg"),
+            Self::TagImp => include_bytes!("../../../assets/icons/tag_imp.svg"),
+            Self::TagMaintImp => include_bytes!("../../../assets/icons/tag_maint_imp.svg"),
+            Self::TagIssueImp => include_bytes!("../../../assets/icons/tag_issue_imp.svg"),
+            Self::TagFixImp => include_bytes!("../../../assets/icons/tag_fix_imp.svg"),
+            Self::PageDiamond => include_bytes!("../../../assets/icons/page_diamond.svg"),
         }
     }
 }
@@ -326,6 +378,7 @@ pub fn svg_icon<'a>(
 }
 
 /// Renders a compact controller glyph pill such as `A`, `B`, `X`, `LB`, `RB`, or `≡`.
+#[allow(dead_code)]
 pub fn controller_badge<'a>(
     p: PaletteTokens,
     glyph: &'a str,
@@ -371,10 +424,17 @@ mod tests {
             SvgIcon::KeyboardBoxLine,
             SvgIcon::DaoyuConfirmPhone,
             SvgIcon::LanAwaitHourglass,
+            SvgIcon::ShutDownLine,
             SvgIcon::LogoutBoxRLine,
             SvgIcon::FileList3Line,
             SvgIcon::PulseLine,
             SvgIcon::Settings3Line,
+            SvgIcon::GlobalLine,
+            SvgIcon::Wallet3Line,
+            SvgIcon::Store2Line,
+            SvgIcon::CustomerService2Line,
+            SvgIcon::PlantLine,
+            SvgIcon::MedalLine,
             SvgIcon::ControllerAOutline,
             SvgIcon::ControllerBOutline,
             SvgIcon::ControllerOptionsOutline,
@@ -382,10 +442,34 @@ mod tests {
             SvgIcon::ControllerDpadLeftOutline,
             SvgIcon::ControllerL1Outline,
             SvgIcon::ControllerR1Outline,
+            SvgIcon::ControllerStickRHorizontal,
+            SvgIcon::RightStickHoverTag,
+            SvgIcon::NewsNewBadge,
+            SvgIcon::TagMaint,
+            SvgIcon::TagIssue,
+            SvgIcon::TagFix,
+            SvgIcon::TagImp,
+            SvgIcon::TagMaintImp,
+            SvgIcon::TagIssueImp,
+            SvgIcon::TagFixImp,
+            SvgIcon::PageDiamond,
         ];
 
         for icon in all_icons {
-            let tint = if matches!(icon, SvgIcon::DaoyuConfirmPhone | SvgIcon::LanAwaitHourglass) {
+            let tint = if matches!(
+                icon,
+                SvgIcon::DaoyuConfirmPhone
+                    | SvgIcon::LanAwaitHourglass
+                    | SvgIcon::RightStickHoverTag
+                    | SvgIcon::NewsNewBadge
+                    | SvgIcon::TagMaint
+                    | SvgIcon::TagIssue
+                    | SvgIcon::TagFix
+                    | SvgIcon::TagImp
+                    | SvgIcon::TagMaintImp
+                    | SvgIcon::TagIssueImp
+                    | SvgIcon::TagFixImp
+            ) {
                 None
             } else {
                 Some([15, 23, 42, 255])

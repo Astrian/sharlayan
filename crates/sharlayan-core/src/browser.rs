@@ -8,20 +8,28 @@
 use std::env;
 use std::process::{Command, Stdio};
 
-/// Detects whether Sharlayan is running inside Steam Gaming Mode (`gamescope` / Big Picture).
-pub fn is_steam_gaming_mode() -> bool {
+/// Detects whether the active display server is `gamescope` (Steam Gaming Mode compositor).
+pub fn is_gamescope_compositor() -> bool {
     if env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some() {
-        return true;
-    }
-    if env::var("SteamDeck").ok().as_deref() == Some("1")
-        || env::var("SteamTenfoot").ok().as_deref() == Some("1")
-    {
         return true;
     }
     if let Ok(desktop) = env::var("XDG_CURRENT_DESKTOP") {
         if desktop.to_ascii_lowercase().contains("gamescope") {
             return true;
         }
+    }
+    false
+}
+
+/// Detects whether Sharlayan is running inside Steam Gaming Mode (`gamescope` / Big Picture).
+pub fn is_steam_gaming_mode() -> bool {
+    if is_gamescope_compositor() {
+        return true;
+    }
+    if env::var("SteamDeck").ok().as_deref() == Some("1")
+        || env::var("SteamTenfoot").ok().as_deref() == Some("1")
+    {
+        return true;
     }
     false
 }
