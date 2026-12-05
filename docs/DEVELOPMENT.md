@@ -39,17 +39,19 @@ Bazzite 根分区只读且默认未安装 `systemd-devel`（无 `libudev.h`）�
 
 ## 2. 掌机原生 UI 手工微调指南 (`crates/sharlayan-app/src/ui/`)
 
-为了让界面视觉与交互细节可以随时手工修改而不触碰底层协议，UI 代码严格按职责拆分为互不耦合的小文件：
+完整的 Bento 模块化规范、Mica 光学配方与手柄交互约定请同步参阅 [docs/UI_CONVENTIONS.md](UI_CONVENTIONS.md)。UI 代码按职责拆分为互不耦合的小文件：
 
 | 文件路径 | 修改场景 | 注意事项 |
 | :--- | :--- | :--- |
-| `ui/theme.rs` | 修改色板（`PaletteTokens::light` / `dark`）、圆角、字号阶梯、底栏宽高与 `with_focus_outline` 描边 | 逻辑画布基准为 `960 × 540`（`gamescope` 下按 `@2x` 整数缩放至 `1920 × 1080`）；`with_focus_outline` 恒定占用 `4px` 外扩边距，外层间距需同步扣除 `FOCUS_OUTLINE_BLEED` |
-| `ui/focus.rs` | 调整十字键 / 左摇杆在登录页、三栏内容区与悬浮底栏的漫游路径及 `LT / RT` 快捷跳转 | 全文件均为无副作用纯函数（`next_login_focus`、`next_dashboard_focus`、`bottom_bar_trigger_jump`），可直接按网格直觉增删 `FocusId` 分支 |
-| `ui/qr_render.rs` | 调整二维码像素倍率或主界面 `944 × 60` 悬浮底栏的壁纸预模糊毛玻璃参数 | 底栏毛玻璃目前按 `1920 × 1080`（`16:9`）坐标预裁切并自带抗锯齿圆角 Alpha，无需运行时 GPU 多通道渲染 |
+| `ui/theme.rs` | 修改色板（`PaletteTokens::light` / `dark`）、圆角、字号阶梯、底栏宽高与 `with_focus_outline` 描边 | 逻辑画布基准为 `960 × 540`；`with_focus_outline` 恒定占用 `4px` 外扩边距，外层间距需同步扣除 `FOCUS_OUTLINE_BLEED` |
+| `ui/mica.rs` | 调整 Bento 卡片与悬浮底栏的分离高斯模糊半径、鲜艳度提亮系数、`@2x` SDF 圆角与高光内描边或 Hover 阴影深度 | 统一复用 `mica_bento_card` / `mica_carousel_card` / `mica_bento_card_with_overhang` / `mica_dock_backdrop`，切勿在视图层手写裸 `rgba` 半透明背景（会透出未模糊锐利线条）；修改后建议同步更新 Figma `components` 页的 `Mica Surface` 组件集 |
+| `ui/focus.rs` | 调整十字键 / 左摇杆在 Bento 模块间的漫游路径（`3×2` 快捷链接九宫格为例外）及底栏 `LT / RT` 快捷跳转 | 全文件均为无副作用纯函数（`next_login_focus`、`next_dashboard_focus`、`bottom_bar_trigger_jump`），可直接按网格直觉增删 `FocusId` 分支 |
+| `ui/gamepad.rs` | 调整 `/dev/input/event*` 左/右摇杆死区迟滞带、右摇杆连发间隔（`320ms / 125ms`）或模拟扳机阈值 | 打开设备时务必用 `EVIOCGABS` 播种静态初始值，避免静态微偏误触发 |
+| `ui/qr_render.rs` | 调整二维码像素倍率或轮播图横幅 `680 × 266`（`@2x`）居中裁切与顶角 SDF 圆角遮罩 | `iced::widget::Image` 在 `0.13.4` 无内置 `border_radius`，圆角图片需在此处预烘焙 SDF Alpha |
 | `ui/views/login.rs` | 调整《使用前须知》及三模登录页（叨鱼扫码、手机浏览器 4 位 SAS 配对、虚拟键盘向导与底部手柄提示栏） | 仅接收只读 Props 并返回 `Element<UiMessage>`，严禁在视图函数内发起 I/O |
-| `ui/views/dashboard.rs` | 调整主界面 `news`（资讯轮播）、`systemstat`（全服状态与进入大区切换）、`pref`（快速/深度校验与外观设置）三栏视图 | 上方内容区控制在 `y < 468` 且左置留白，避免遮挡右侧立绘或穿入底栏毛玻璃区域 |
-| `ui/views/bottom_bar.rs` | 调整 `944 × 60` 悬浮圆角底栏（左侧脱敏账号+登出、中间 `L1/R1` 三栏切换与大区绿黄红状态条、右侧主按钮与实时字节下载进度） | 新增 `Noto Serif SC Bold` 衬线字形时，需同步更新 `assets/fonts/NotoSerifSC-Bold-Subset.ttf` 静态 `glyf` 子集 |
-| `ui/app.rs` | 编排异步状态机、实时字节进度更新流水线、输入框编辑态解耦与进程退出交接 | **所有同步网络/磁盘调用必须经由 `perform_blocking` 在独立 OS 线程执行**，切勿直接放进 `Task::perform(async move { ... })` 阻塞 `futures-executor` |
+| `ui/views/dashboard.rs` | 调整主界面 `news`（Bento 轮播、九宫格快捷链接与二进制版本、新闻话题流与右摇杆角标）、`systemstat`、`pref`（含账号登出）视图 | 固定高度卡片内避免过多 `spacing` 挤压末端文本至 `< 15.6px`（会触发 `cosmic-text` 整行剔除）；单行版本号需加 `.wrapping(Wrapping::None)` |
+| `ui/views/bottom_bar.rs` | 调整悬浮底栏（左侧红色电源退出按钮+脱敏账号、中间 `L1/R1` 三栏切换与绿黄红状态条、右侧主按钮与下载/合并双阶段实时进度条） | 新增 `Noto Serif SC Bold` 衬线字形（如未来 `"安装游戏"`）时，必须同步重生成 `assets/fonts/NotoSerifSC-Bold-Subset.ttf` 静态 `glyf` 子集 |
+| `ui/app.rs` | 编排自适应视口缩放、客户端路径防污染自愈、异步状态机、实时进度流水线与进程退出交接 | **所有同步网络/磁盘调用必须经由 `perform_blocking` 在独立 OS 线程执行**，切勿直接放进 `Task::perform(async move { ... })` 阻塞 `futures-executor` |
 
 ---
 
@@ -62,23 +64,23 @@ Bazzite 根分区只读且默认未安装 `systemd-devel`（无 `libudev.h`）�
 sharlayan
 
 # 探测本机客户端版本、存储介质类型（NVMe / MicroSD）与 Proton 运行时路径
-sharlayan inspect --game-root <path/to/FF14> --compat-data <path/to/compatdata>
+sharlayan inspect <path/to/FF14>
 
 # 拉取国服四大区实时路由与开放状态
 sharlayan servers
 
-# 执行流式“一读三算”增量更新（支持 --dry-run 仅规划跳版本路径）
-sharlayan update --game-root <path/to/FF14>
+# 执行流式“一读三算”增量更新（支持 --check-only 仅规划跳版本路径）
+sharlayan update --game-dir <path/to/FF14>
 
-# 完整性校验：2 秒快速元数据校验 (--fast) 或 多核全量 MD5 校验并自动修复损坏文件 (--deep --repair)
-sharlayan verify --game-root <path/to/FF14> --fast
-sharlayan verify --game-root <path/to/FF14> --deep --repair
+# 完整性校验：2 秒快速元数据校验（默认）或 多核全量 MD5 校验并自动修复损坏文件 (--deep --repair)
+sharlayan verify --game-dir <path/to/FF14>
+sharlayan verify --game-dir <path/to/FF14> --deep --repair
 
 # 初始化独立 Proton Prefix 兼容层（只读提取官方 SdoLoginComServer.exe 修复版 .tlb 并编译 SdoComBridge.exe）
-sharlayan prepare-compat --game-root <path/to/FF14> --compat-data <path/to/compatdata>
+sharlayan prepare-compat --game-dir <path/to/FF14> --compat-data <path/to/compatdata>
 
-# 命令行直接认证并启动游戏（支持 --qr 叨鱼扫码 / --lan 手机网页辅助登录 / --area <大区名或ID>）
-sharlayan launch --game-root <path/to/FF14> --compat-data <path/to/compatdata> --lan
+# 命令行直接认证并启动游戏（支持 --auth qr|lan|otp|auto 及 --area <大区名或ID>）
+sharlayan launch --game-dir <path/to/FF14> --compat-data <path/to/compatdata> --auth lan
 
 # 注销并安全擦除本机 0600 会话缓存
 sharlayan logout
@@ -140,8 +142,9 @@ ssh <user>@<handheld-ip> "rm -f /tmp/sharlayan_check.png"
    - Figma 组件集导出的 SVG 若带画板/组件框背板 `<rect>`，单色着色时会将整张矩形染成实心色块；入库前务必确认 `assets/icons/*.svg` 仅含纯 `<path>` 轮廓。
    - `iced_wgpu 0.13` 内置 `svg` 组件硬编码使用 `FilterMode::Nearest`，在 KDE 分数缩放（如 `175%`）下会产生抽行/重复行锯齿；界面统一通过 `ui/views/mod.rs` 的 `svg_icon`（`resvg` `4x` 超采样 + `FilterMethod::Linear` 缓存管线）渲染所有 SVG 图标，新增图标请统一接入 `SvgIcon` 枚举而勿直接裸调 `iced::widget::svg`。
    - `iced 0.13`（`swash 0.1`）无法光栅化系统 `NotoSerifCJK-VF.ttc` 的 `CFF2` 轮廓；若界面新增了 `FONT_SERIF_BOLD` 或 `FONT_SANS_ITALIC` 中文字符，必须重新生成对应的静态 `glyf` TrueType 子集字体。
-6. **非 `16:9` 屏幕下登录页固定边距（已知待办）**：
-   - 主界面底栏已改为左右 `0.5rem` 自适应拉伸 + 亚克力三段取色渐变（无视口比例限制），且启动器默认以无边框全屏模式运行（支持 `F11` 切换窗口化）；登录页固定安全区偏移待主界面三栏定稿后统一改为弹性居中。
+6. **加入 Steam 自定义游戏后画面异常放大或丢失本地版本号**：
+   - `gamescope` Xwayland 暴露 `160×100mm` 物理尺寸会导致 `winit` 默认取 `3.0x` DPI，现已由父进程注入 `WINIT_X11_SCALE_FACTOR=1` + `compute_canvas_window_scale` 动态视口反解消除。
+   - Steam 启动非官方快捷方式时会注入指向空目录的 `STEAM_COMPAT_DATA_PATH`，务必使用 `sharlayan-cn::updater::discover_cn_client_root` 校验客户端特征文件后再采信或写盘，切勿直接拿未校验的 `STEAM_COMPAT_DATA_PATH` 覆盖 `config.json`。
 
 ---
 

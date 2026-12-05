@@ -24,7 +24,7 @@ use iced::keyboard::{self, Key};
 use iced::mouse;
 use iced::touch;
 use iced::widget::{column, container, image, stack, text_input};
-use iced::{window, Color, ContentFit, Element, Font, Length, Size, Subscription, Task, Theme};
+use iced::{window, ContentFit, Element, Font, Length, Size, Subscription, Task, Theme};
 use sharlayan_cn::auth::{
     LoginPollOutcome, PrimaryCredentialOutcome, PushLoginChallenge, QrLoginChallenge, SdoCasClient,
 };
@@ -35,9 +35,9 @@ use sharlayan_cn::news::{
 };
 use sharlayan_cn::updater::{
     build_patch_http_agent, check_cn_update_plan, default_verify_index_path,
-    execute_cn_update_plan_with_stats, format_patch_apply_status, format_patch_download_status,
-    repair_cn_damaged_files, resolve_client_root, verify_cn_client, PatchStageProgress,
-    PatchUpdatePlan,
+    discover_cn_client_root, execute_cn_update_plan_with_stats, format_patch_apply_status,
+    format_patch_download_status, is_valid_cn_client_root, read_local_binary_version_summary,
+    repair_cn_damaged_files, verify_cn_client, PatchStageProgress, PatchUpdatePlan,
 };
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::browser::{open_external_url, open_steam_onscreen_keyboard};
@@ -56,9 +56,9 @@ use crate::ui::focus::{
     DashboardFocusCtx, DashboardTab, FocusDir, FocusId, LocalWizardStep, LoginRailItem,
 };
 use crate::ui::gamepad::{GamepadAction, GamepadPoller};
+use crate::ui::mica::{DashboardMicaSet, LoadedWallpaperMicaBundle, MicaWallpaperSource};
 use crate::ui::qr_render::{
     render_carousel_banner_handle, render_daoyu_qr_handle, render_url_qr_handle,
-    sample_wallpaper_tints, BentoMicaTints, LoadedBackgroundBundle,
 };
 use crate::ui::theme::{app_root_style, PaletteTokens, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use crate::ui::views::bottom_bar::{
@@ -75,7 +75,8 @@ use crate::ui::views::{
 /// Initial paths & overrides passed into a single GUI window session.
 #[derive(Debug, Clone, Default)]
 pub struct GuiLaunchConfig {
-    pub client_root: Option<PathBuf>,
+    pub explicit_game_dir: Option<PathBuf>,
+    pub explicit_compat_data: Option<PathBuf>,
     pub lan_ip_override: Option<String>,
 }
 
@@ -227,6 +228,7 @@ fn query_window_metrics_task(id: window::Id) -> Task<UiMessage> {
 struct SharlayanGuiApp {
     decision_sink: Arc<Mutex<GuiExitDecision>>,
     window_scale: f64,
+    logical_viewport: Size,
     scale_sync_ticks_remaining: u8,
     is_fullscreen: bool,
     base_sans_font: Font,
@@ -238,8 +240,8 @@ struct SharlayanGuiApp {
     lan_ip_override: Option<String>,
     storage_summary: String,
     m_def_bg_image: Option<image::Handle>,
-    acrylic_bar_stops: Option<[Color; 3]>,
-    mica_tints: Option<BentoMicaTints>,
+    mica_wallpaper_src: Option<MicaWallpaperSource>,
+    mica_dashboard_set: Option<DashboardMicaSet>,
 
     screen: ScreenMode,
     focus: FocusId,
@@ -316,19 +318,33 @@ impl SharlayanGuiApp {
             .map(LauncherConfig::load_from)
             .unwrap_or_default();
 
-        let client_root = gui_cfg
-            .client_root
-            .or_else(|| launcher_cfg.game_root_path.clone())
-            .or_else(|| {
-                launcher_cfg
-                    .compat_data_path
-                    .as_ref()
-                    .map(|cd| cd.join("pfx/drive_c/FF14"))
-            })
-            .map(|p| resolve_client_root(&p));
+        let env_steam_cd = env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from);
+        let client_root = discover_cn_client_root(
+            gui_cfg.explicit_game_dir.as_deref(),
+            gui_cfg.explicit_compat_data.as_deref(),
+            launcher_cfg.game_root_path.as_deref(),
+            launcher_cfg.compat_data_path.as_deref(),
+            env_steam_cd.as_deref(),
+        );
 
+        let mut cfg_dirty = false;
+        if let Some(ref cd) = gui_cfg.explicit_compat_data {
+            if launcher_cfg.compat_data_path.as_ref() != Some(cd) {
+                launcher_cfg.compat_data_path = Some(cd.clone());
+                cfg_dirty = true;
+            }
+        }
         if let Some(ref root) = client_root {
-            launcher_cfg.game_root_path = Some(root.clone());
+            if (gui_cfg.explicit_game_dir.is_some()
+                || gui_cfg.explicit_compat_data.is_some()
+                || is_valid_cn_client_root(root))
+                && launcher_cfg.game_root_path.as_ref() != Some(root)
+            {
+                launcher_cfg.game_root_path = Some(root.clone());
+                cfg_dirty = true;
+            }
+        }
+        if cfg_dirty {
             if let Some(ref cp) = launcher_cfg_path {
                 let _ = launcher_cfg.save_to(cp);
             }
@@ -344,8 +360,8 @@ impl SharlayanGuiApp {
             .clone()
             .unwrap_or_else(|| "1".to_string());
 
-        let mut version_label = "正在读取本地版本...".to_string();
-        let mut binary_version_label = "正在读取...".to_string();
+        let mut version_label = "未检测到本地客户端".to_string();
+        let mut binary_version_label = "未安装".to_string();
         let mut storage_summary = "客户端路径未配置（可通过 --compat-data 或 --game-dir 指定）".to_string();
         if let Some(ref root) = client_root {
             let threads = thread::available_parallelism()
@@ -358,10 +374,9 @@ impl SharlayanGuiApp {
                 policy.storage_kind,
                 policy.file_concurrency
             );
-            let provider = CnSdoProvider;
-            if let Ok(ver) = provider.read_local_version(&root.join("game")) {
-                binary_version_label = ver.display_version.clone();
-                version_label = format!("{} ({})", ver.display_version, ver.internal_version);
+            if let Some((disp, full)) = read_local_binary_version_summary(root) {
+                binary_version_label = disp;
+                version_label = full;
             }
         }
 
@@ -383,6 +398,7 @@ impl SharlayanGuiApp {
         let app = Self {
             decision_sink,
             window_scale: 1.0,
+            logical_viewport: Size::new(LOGICAL_WIDTH, LOGICAL_HEIGHT),
             scale_sync_ticks_remaining: 8,
             is_fullscreen: true,
             base_sans_font,
@@ -394,8 +410,8 @@ impl SharlayanGuiApp {
             lan_ip_override: gui_cfg.lan_ip_override,
             storage_summary,
             m_def_bg_image: None,
-            acrylic_bar_stops: None,
-            mica_tints: None,
+            mica_wallpaper_src: None,
+            mica_dashboard_set: None,
 
             screen,
             focus: initial_focus,
@@ -889,6 +905,18 @@ impl SharlayanGuiApp {
                     if (self.window_scale - app_scale).abs() > 1e-4 {
                         self.window_scale = app_scale;
                     }
+                    let lw = ((os_logical_size.width as f64) / app_scale) as f32;
+                    let lh = ((os_logical_size.height as f64) / app_scale) as f32;
+                    self.logical_viewport = Size::new(lw, lh);
+                    if let (Some(src), Some(cur_set)) =
+                        (&self.mica_wallpaper_src, &self.mica_dashboard_set)
+                    {
+                        if (cur_set.viewport_w as f32 - lw).abs() > 2.0
+                            || (cur_set.viewport_h as f32 - lh).abs() > 2.0
+                        {
+                            self.mica_dashboard_set = Some(src.bake_dashboard_set(lw, lh));
+                        }
+                    }
                     set_svg_raster_scale(effective_phys_scale);
                 }
                 Task::none()
@@ -1232,9 +1260,19 @@ impl SharlayanGuiApp {
             // --- Async Completions ---
             UiMessage::MDefBackgroundLoaded(opt_bundle) => {
                 if let Some(bundle) = opt_bundle {
-                    self.m_def_bg_image = Some(image::Handle::from_bytes(bundle.bytes));
-                    self.acrylic_bar_stops = bundle.acrylic_stops;
-                    self.mica_tints = bundle.mica_tints;
+                    let bundle = *bundle;
+                    self.m_def_bg_image = Some(image::Handle::from_bytes(bundle.raw_bytes));
+                    let lw = self.logical_viewport.width;
+                    let lh = self.logical_viewport.height;
+                    let rebaked = if (lw - LOGICAL_WIDTH).abs() > 2.0
+                        || (lh - LOGICAL_HEIGHT).abs() > 2.0
+                    {
+                        bundle.source.as_ref().map(|s| s.bake_dashboard_set(lw, lh))
+                    } else {
+                        bundle.initial_set
+                    };
+                    self.mica_wallpaper_src = bundle.source;
+                    self.mica_dashboard_set = rebaked;
                 }
                 Task::none()
             }
@@ -1272,7 +1310,9 @@ impl SharlayanGuiApp {
                 self.reconcile_routes_with_world_status();
                 match update_plan {
                     Ok(plan) => {
-                        self.binary_version_label = plan.local_display_version.clone();
+                        if !plan.local_display_version.trim().is_empty() {
+                            self.binary_version_label = plan.local_display_version.clone();
+                        }
                         self.version_label = format!(
                             "{} ({})",
                             plan.local_display_version, plan.local_v3_version
@@ -2187,7 +2227,7 @@ impl SharlayanGuiApp {
                         active_tab: self.active_dashboard_tab,
                         version_label: &self.version_label,
                         binary_version_label: &self.binary_version_label,
-                        mica_tints: self.mica_tints,
+                        mica_set: self.mica_dashboard_set.as_ref(),
                         banners: &self.banners,
                         active_banner_idx: self.active_banner_idx,
                         active_banner_image: active_banner_img,
@@ -2214,7 +2254,7 @@ impl SharlayanGuiApp {
                         account_masked,
                         selected_area_open: self.selected_area_open(),
                         action_state: &self.action_state,
-                        acrylic_stops: self.acrylic_bar_stops,
+                        bottom_bar_mica: self.mica_dashboard_set.as_ref().map(|m| &m.bottom_bar),
                     }),
                 ]
                 .spacing(0.0)
@@ -2523,15 +2563,7 @@ fn spawn_m_def_bg_task(
                 compat_data.as_deref(),
                 wallpaper_key.as_deref(),
             )?;
-            let (acrylic_stops, mica_tints) = match sample_wallpaper_tints(&bytes) {
-                Some((s, m)) => (Some(s), Some(m)),
-                None => (None, None),
-            };
-            Some(LoadedBackgroundBundle {
-                bytes,
-                acrylic_stops,
-                mica_tints,
-            })
+            Some(Box::new(LoadedWallpaperMicaBundle::build(bytes)))
         },
         UiMessage::MDefBackgroundLoaded,
     )

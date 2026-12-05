@@ -8,7 +8,7 @@
 use iced::mouse;
 use iced::widget::{
     button, column, container, horizontal_rule, horizontal_space, image, mouse_area, row, rule,
-    scrollable, stack, text, vertical_space,
+    scrollable, text, vertical_space,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
 use sharlayan_cn::news::{
@@ -18,11 +18,14 @@ use sharlayan_cn::news::{
 use sharlayan_core::region::DataCenterRoute;
 
 use crate::ui::focus::{DashboardTab, FocusId};
-use crate::ui::qr_render::BentoMicaTints;
+use crate::ui::mica::{
+    mica_bento_card, mica_bento_card_with_overhang, mica_carousel_card, mica_panel_card,
+    DashboardMicaSet,
+};
 use crate::ui::theme::{
-    bento_card_style, card_style, figma_controller_prompt_button_style, focusable_ghost_button,
-    focusable_outline_button, with_focus_outline, PaletteTokens, FONT_BODY, FONT_LG, FONT_NEWS,
-    FONT_SM, FONT_XS, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    figma_controller_prompt_button_style, focusable_ghost_button, focusable_outline_button,
+    with_focus_outline, PaletteTokens, FONT_BODY, FONT_LG, FONT_NEWS, FONT_SM, FONT_XS, RADIUS_LG,
+    RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
 use crate::ui::views::{status_dot, svg_icon, SvgIcon, UiMessage};
 
@@ -32,7 +35,7 @@ pub struct DashboardUpperProps<'a> {
     pub active_tab: DashboardTab,
     pub version_label: &'a str,
     pub binary_version_label: &'a str,
-    pub mica_tints: Option<BentoMicaTints>,
+    pub mica_set: Option<&'a DashboardMicaSet>,
 
     // Tab 0: Bento News
     pub banners: &'a [CnBannerItem],
@@ -86,21 +89,6 @@ fn wrap_legacy_upper_tab<'a>(tab_body: Element<'a, UiMessage>) -> Element<'a, Ui
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
-}
-
-fn translucent_panel_style(
-    p: PaletteTokens,
-    radius: f32,
-) -> impl Fn(&iced::Theme) -> container::Style {
-    move |theme| {
-        let mut base = card_style(p, radius)(theme);
-        base.background = Some(Background::Color(if p.is_dark {
-            Color::from_rgba(26.0 / 255.0, 32.0 / 255.0, 44.0 / 255.0, 0.88)
-        } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.86)
-        }));
-        base
-    }
 }
 
 // ============================================================================
@@ -236,15 +224,16 @@ fn view_carousel_bento<'a>(
     .height(Length::Fixed(27.0))
     .align_y(Alignment::Center);
 
-    let card = container(column![image_slot, footer].spacing(0.0))
-        .width(Length::Fixed(340.0))
-        .height(Length::Fixed(160.0))
-        .style(bento_card_style(
-            p,
-            props.mica_tints.map(|m| m.carousel),
-            hovered,
-            RADIUS_MD,
-        ));
+    let card = mica_carousel_card(
+        image_slot,
+        footer,
+        p,
+        props.mica_set.map(|m| &m.carousel),
+        props.mica_set.map(|m| &m.carousel_footer),
+        RADIUS_MD,
+        hovered,
+        props.active_banner_image.is_some(),
+    );
 
     mouse_area(card)
         .on_enter(UiMessage::HoverNewsCarousel)
@@ -333,39 +322,54 @@ fn view_quick_links_bento<'a>(
     .padding(Padding::from([0.0, 16.0]))
     .width(Length::Fill);
 
+    let ver_color = if p.is_dark {
+        p.text_secondary
+    } else {
+        p.text_muted
+    };
     let version_row = container(
         row![
-            text("游戏二进制版本").size(FONT_XS).color(p.text_secondary),
+            text("游戏二进制版本")
+                .size(FONT_XS)
+                .color(p.text_secondary)
+                .wrapping(text::Wrapping::None),
             horizontal_space(),
             text(props.binary_version_label)
                 .size(FONT_XS)
-                .color(p.text_muted),
+                .color(ver_color)
+                .wrapping(text::Wrapping::None),
         ]
         .align_y(Alignment::Center)
         .width(Length::Fill),
     )
-    .padding(Padding {
-        top: 0.0,
-        right: 16.0,
-        bottom: 16.0,
-        left: 16.0,
-    })
+    .padding(Padding::from([0.0, 16.0]))
     .width(Length::Fill);
 
-    let card = container(
-        column![grid, vertical_space(), divider, version_row]
-            .spacing(14.0)
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fixed(340.0))
-    .height(Length::Fixed(288.0))
-    .style(bento_card_style(
+    // Exact Figma `78:3608` (`340 × 288`) vertical coordinates (`y_rel = y - 176`):
+    // - `0..217px`: `25px` top padding + `2 × 96px` grid (`192px`)
+    // - `241px`: `1px` horizontal rule (`24px` gap below grid)
+    // - `258px`: `12px` binary version row (`16px` gap below rule, leaving `30px` unconstrained
+    //   vertical room so `cosmic-text` never culls the `15.6px` line!)
+    let card_inner = column![
+        grid,
+        vertical_space().height(Length::Fixed(24.0)),
+        divider,
+        vertical_space().height(Length::Fixed(15.0)),
+        version_row,
+    ]
+    .spacing(0.0)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let card = mica_bento_card(
+        card_inner,
         p,
-        props.mica_tints.map(|m| m.quick_links),
-        card_elevated,
+        props.mica_set.map(|m| &m.quick_links),
+        340.0,
+        288.0,
         RADIUS_MD,
-    ));
+        card_elevated,
+    );
 
     mouse_area(card)
         .on_enter(UiMessage::HoverQuickLinkCard)
@@ -377,24 +381,6 @@ fn view_news_list_bento<'a>(
     p: PaletteTokens,
 ) -> Element<'a, UiMessage> {
     let hovered = props.focus == FocusId::NewsList;
-
-    // Layer 0: `400 × 456` Bento surface inside a `416 × 456` frame (`16px` right overhang room for
-    // `RightStickerHoverTag` at `x = 742..772px`). Layer 0 is unclipped in `iced` so the elevated
-    // `14px` drop shadow renders cleanly on all 4 sides!
-    let bg_layer = row![
-        container(text(""))
-            .width(Length::Fixed(400.0))
-            .height(Length::Fixed(456.0))
-            .style(bento_card_style(
-                p,
-                props.mica_tints.map(|m| m.news_list),
-                hovered,
-                RADIUS_MD,
-            )),
-        horizontal_space(),
-    ]
-    .width(Length::Fixed(416.0))
-    .height(Length::Fixed(456.0));
 
     let news_slice = &props.news_items[..props.news_items.len().min(7)];
     let topic_slice = &props.topic_items[..props.topic_items.len().min(4)];
@@ -448,22 +434,29 @@ fn view_news_list_bento<'a>(
     .width(Length::Fixed(416.0))
     .height(Length::Fixed(456.0));
 
-    mouse_area(
-        stack![bg_layer, fg_content]
-            .width(Length::Fixed(416.0))
-            .height(Length::Fixed(456.0)),
-    )
-    .on_scroll(|delta| {
-        let y = match delta {
-            mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => y,
-        };
-        if y < 0.0 {
-            UiMessage::StepSelectedNews(1)
-        } else {
-            UiMessage::StepSelectedNews(-1)
-        }
-    })
-    .into()
+    let card = mica_bento_card_with_overhang(
+        fg_content,
+        p,
+        props.mica_set.map(|m| &m.news_list),
+        400.0,
+        456.0,
+        16.0,
+        RADIUS_MD,
+        hovered,
+    );
+
+    mouse_area(card)
+        .on_scroll(|delta| {
+            let y = match delta {
+                mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => y,
+            };
+            if y < 0.0 {
+                UiMessage::StepSelectedNews(1)
+            } else {
+                UiMessage::StepSelectedNews(-1)
+            }
+        })
+        .into()
 }
 
 fn view_news_section_header<'a>(
@@ -748,7 +741,7 @@ fn view_system_stat_tab<'a>(
         }
     }
 
-    container(
+    let inner = container(
         column![
             row![
                 text("全区全服状态与进入大区").size(FONT_LG).color(p.text_primary),
@@ -784,9 +777,9 @@ fn view_system_stat_tab<'a>(
     )
     .padding(16.0)
     .width(Length::Fill)
-    .height(Length::Fill)
-    .style(translucent_panel_style(p, RADIUS_LG))
-    .into()
+    .height(Length::Fill);
+
+    mica_panel_card(inner, p, props.mica_set.map(|m| &m.legacy_panel), RADIUS_LG)
 }
 
 // ============================================================================
@@ -952,10 +945,10 @@ fn view_pref_tab<'a>(
             .push(logout_btn);
     }
 
-    container(scrollable(col).height(Length::Fill))
+    let inner = container(scrollable(col).height(Length::Fill))
         .padding(16.0)
         .width(Length::Fill)
-        .height(Length::Fill)
-        .style(translucent_panel_style(p, RADIUS_LG))
-        .into()
+        .height(Length::Fill);
+
+    mica_panel_card(inner, p, props.mica_set.map(|m| &m.legacy_panel), RADIUS_LG)
 }

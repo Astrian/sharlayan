@@ -51,6 +51,8 @@
 | **陆行鸟** | `1` | `ffxivlobby01.ff14.sdo.com` | `54994` | `ffxivgm01.ff14.sdo.com` | `ffxivsdb01.ff14.sdo.com` |
 
 > 注：莫古力大区 `AreaID` 为 `6`，而 Lobby/GM/SDB 域名编号为 `05`，必须以 `server.json` 动态下发的 `meta` 字段为准，不可硬编码拼接。
+>
+> **国服 `7.58`（2026-12-03 维护后）统一大区入口现象与合规约定**：自该次更新起，无论启动参数传入哪个大区的 Lobby，进入游戏后服务器列表均直接展示全部 28 个服务器（客户端 `sqpack` 内 `WorldDCGroupType` 表被统一设为 `101`），因此不再强制要求在启动器主界面前置切换大区才能跨区游玩（仅保留大区作为底层 Lobby 路由与维护态探测依据）。尽管社区存在通过锁死或修补内部 CSV 恢复游戏内大区折叠的做法，**Sharlayan 严格恪守不干涉红线，绝不提供任何修改 `sqpack`（`.dat`/`.index`）内部文件的补丁工具**。
 
 ### 2.2 `ffxiv_dx11.exe` 命令行参数拼接规则
 
@@ -105,6 +107,12 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   - **`apppc` 单文件 CDN 地址映射规则**（对照 `ClientAllFilesCheck.dll`）：将 `"{app_id}_{v3_ver}_{rel_win_path}"`（保留反斜杠 `\`）编码为 **UTF-16LE** 字节流并计算 **32 位大写十六进制 MD5** 作为远端文件名，拼接为 `<apppc_base_url>/<parent_dir_slash><UPPER_MD5_UTF16LE>`（其中 `791000814` 分支运行于 `No Auth` 直连模式，`100001900` 分支叠加下方 `v3ctrl.xml` 防盗链签名）。
 - **最新 `LocalVersion3.xml` 模板 URL**：
   `https://v3launcher.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/LocalVersion3.xml`
+- **零官方启动器从零全量安装流程约定（规划落地中）**：
+  由于 `791000814/8821` 与 `100001900/8847` 两份 `client_all_files_list.dat` 已完整覆盖运行时所需的 `sdo/sdologin/*` 组件与全部 `game/*` 客户端文件（约 `110 GiB`），Sharlayan 可在不安装官方盛趣启动器的纯净系统（如 `bazzite-deck`）中直接完成从零安装：
+  1. 预检目标分区剩余可用空间（`statvfs >= 115 GiB`）；
+  2. 从 `791000814/8821` 清单免签拉取 `sdo/sdologin/` 登录组件文件；
+  3. 从 `100001900/8847` 清单走 `v3ctrl.xml` Type 2 签名 + HTTP `Range` 断点续传流式拉取全部 `game/*` 文件并同步校验写入 `VerifyIndex`；
+  4. 所有数据文件校验落盘后，最后原子写入 `game/ffxivgame.ver` 与 `game/LocalVersion3.xml`，随后由 `prepare_prefix_compat` 自动生成独立 `.tlb` 与 `SdoComBridge.exe`。
 
 ### 3.4 CDN 防盗链鉴权签名 (`v3ctrl.xml` / `CDNAuth`)
 
@@ -244,8 +252,8 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 | 内容模块 | `CategoryCode` | 关键字段与过滤规则 |
 | :--- | :--- | :--- |
 | **顶部活动轮播横幅** | `8319` | `HomeImagePath` 为横幅图片 URL；跳转链接优先取非空 `OutLink`，否则拼接 `https://ff.web.sdo.com/web7/news/news.html?id=<Id>` |
-| **新闻公告 (`NEWS`)** | `8324,8325,8326,8327` | `8324`=普通、`8325`=`[维护]`、`8326`=`[故障]`、`8327`=`[修复]`；若 `TitleClass == "Strong"` 则标记 `[重要]`。**必须过滤掉 `Summary == "333"` 的内部隐藏占位条目** |
-| **活动话题 (`TOPICS`)** | `5310,5311,5312,5313,5316` | 同上，**必须过滤掉 `Summary == "333"` 的条目** |
+| **新闻公告 (`NEWS`)** | `8324,8325,8326,8327` | 展示前 `7` 条有效记录。前缀标签由两个正交字段组合决定：`CategoryCode`（`8324`=无分类、`8325`=`[维护]`、`8326`=`[故障]`、`8327`=`[修复]`）与 `TitleClass == "Strong"`（`[重要]`），在 `swp.js` 中独立判定，共可形成 **7 种单/双前缀标签**（`维护`、`故障`、`修复`、`重要`、`维护·重要`、`故障·重要`、`修复·重要`）。发布时间距当前北京时间 `< 24h` 显示 `NEW` 角标，否则显示 `MM-DD`。**必须过滤掉 `Summary == "333"` 的内部隐藏占位条目** |
+| **活动话题 (`TOPICS`)** | `5310,5311,5312,5313,5316` | 展示前 `4` 条有效记录（`swp.js` `topscrollFun`）。**不显示任何分类或 `[重要]` 前缀标签**；发布时间距当前北京时间 `< 72h` 显示 `NEW` 角标，否则显示 `MM-DD`。同样**必须过滤掉 `Summary == "333"` 的条目** |
 | **启动器可选背景壁纸** | `8322` | `HomeImagePath` 为 `1200×674` 高清背景原图 URL，`OutLink` 为 `128×72` 预览缩略图 URL |
 
 - **官方皮肤背景资源（运行时按需拉取缓存，禁止提交入库）**：

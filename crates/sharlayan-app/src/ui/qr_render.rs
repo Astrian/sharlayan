@@ -5,7 +5,6 @@
 //! with smooth anti-aliased rounded corners.
 
 use iced::widget::image;
-use iced::Color;
 use qrcode::QrCode;
 use sharlayan_cn::auth::QrBitmap;
 
@@ -62,101 +61,6 @@ fn paint_dark_block(rgba: &mut [u8], stride_px: usize, x0: usize, y0: usize, siz
             rgba[idx + 3] = 255;
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct BentoMicaTints {
-    pub carousel: Color,
-    pub quick_links: Color,
-    pub news_list: Color,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoadedBackgroundBundle {
-    pub bytes: Vec<u8>,
-    pub acrylic_stops: Option<[Color; 3]>,
-    pub mica_tints: Option<BentoMicaTints>,
-}
-
-fn sample_region_chroma_boosted(
-    decoded: &::image::RgbaImage,
-    x0_pct: u64,
-    x1_pct: u64,
-    y0_pct: u64,
-    y1_pct: u64,
-    boost: f32,
-) -> Option<Color> {
-    let (src_w, src_h) = decoded.dimensions();
-    let xa = ((src_w as u64 * x0_pct) / 100) as u32;
-    let xb = (((src_w as u64 * x1_pct) / 100) as u32)
-        .max(xa + 1)
-        .min(src_w);
-    let ya = ((src_h as u64 * y0_pct) / 100) as u32;
-    let yb = (((src_h as u64 * y1_pct) / 100) as u32)
-        .max(ya + 1)
-        .min(src_h);
-
-    let mut sum_r = 0.0_f64;
-    let mut sum_g = 0.0_f64;
-    let mut sum_b = 0.0_f64;
-    let mut count = 0_u64;
-
-    for y in ya..yb {
-        for x in xa..xb {
-            let p = decoded.get_pixel(x, y);
-            sum_r += p[0] as f64 / 255.0;
-            sum_g += p[1] as f64 / 255.0;
-            sum_b += p[2] as f64 / 255.0;
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return None;
-    }
-
-    let r = (sum_r / count as f64) as f32;
-    let g = (sum_g / count as f64) as f32;
-    let b = (sum_b / count as f64) as f32;
-    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    Some(Color::from_rgb(
-        (luma + (r - luma) * boost).clamp(0.0, 1.0),
-        (luma + (g - luma) * boost).clamp(0.0, 1.0),
-        (luma + (b - luma) * boost).clamp(0.0, 1.0),
-    ))
-}
-
-/// Decodes the launcher wallpaper once and samples both the 3-zone Bottom Bar Acrylic stops and
-/// the 3 Bento Mica region tints (`Carousel`, `Quick link`, `News list`).
-pub fn sample_wallpaper_tints(bg_bytes: &[u8]) -> Option<([Color; 3], BentoMicaTints)> {
-    let decoded = ::image::load_from_memory(bg_bytes).ok()?.to_rgba8();
-    let (src_w, src_h) = decoded.dimensions();
-    if src_w < 3 || src_h < 4 {
-        return None;
-    }
-
-    let front = sample_region_chroma_boosted(&decoded, 1, 34, 85, 96, 1.25)?;
-    let mid = sample_region_chroma_boosted(&decoded, 34, 67, 85, 96, 1.25)?;
-    let back = sample_region_chroma_boosted(&decoded, 67, 99, 85, 96, 1.25)?;
-
-    // Bento cards on `960x540`:
-    // - Carousel: `x = 8..348` (`1..36%`), `y = 8..168` (`2..31%`)
-    // - Quick link: `x = 8..348` (`1..36%`), `y = 176..464` (`33..86%`)
-    // - News list: `x = 356..756` (`37..79%`), `y = 8..464` (`2..86%`)
-    let mica = BentoMicaTints {
-        carousel: sample_region_chroma_boosted(&decoded, 1, 36, 2, 31, 1.20)?,
-        quick_links: sample_region_chroma_boosted(&decoded, 1, 36, 33, 86, 1.20)?,
-        news_list: sample_region_chroma_boosted(&decoded, 37, 79, 2, 86, 1.20)?,
-    };
-
-    Some(([front, mid, back], mica))
-}
-
-/// Samples the bottom horizontal strip of `m_def.jpg` into 3 zone colors (**前 / 中 / 后**, i.e.
-/// Left / Center / Right) with a subtle Windows 11 Acrylic chroma boost (`1.25x`), ready to drive
-/// an aspect-ratio-independent `iced::gradient::Linear` Oklab translucent bottom bar.
-#[allow(dead_code)]
-pub fn sample_bottom_bar_acrylic_stops(bg_bytes: &[u8]) -> Option<[Color; 3]> {
-    sample_wallpaper_tints(bg_bytes).map(|(stops, _)| stops)
 }
 
 /// Decodes a remote banner image (`JPEG`/`PNG`), center-crops (`object-cover`) to `680 × 266`
@@ -217,38 +121,4 @@ pub fn render_carousel_banner_handle(img_bytes: &[u8]) -> Option<image::Handle> 
     }
 
     Some(image::Handle::from_rgba(DST_W, DST_H, resized.into_raw()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ::image::{ImageBuffer, ImageFormat, Rgba};
-    use std::io::Cursor;
-
-    #[test]
-    fn samples_three_distinct_acrylic_zones_from_wallpaper_bottom_strip() {
-        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_fn(300, 180, |x, _y| {
-                if x < 100 {
-                    Rgba([70, 130, 220, 255]) // Front (Left): Cool Blue
-                } else if x < 200 {
-                    Rgba([220, 226, 232, 255]) // Mid (Center): Silver Mist
-                } else {
-                    Rgba([225, 145, 75, 255]) // Back (Right): Warm Amber
-                }
-            });
-        let mut png_bytes = Vec::new();
-        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
-            .unwrap();
-
-        let [front, mid, back] = sample_bottom_bar_acrylic_stops(&png_bytes)
-            .expect("should sample 3 zone colors from valid image bytes");
-
-        // Front zone preserves cool blue dominance
-        assert!(front.b > front.r + 0.35);
-        // Middle zone stays high-luminance neutral silver
-        assert!(mid.r > 0.80 && mid.g > 0.80 && mid.b > 0.80);
-        // Back zone preserves warm amber dominance
-        assert!(back.r > back.b + 0.35);
-    }
 }

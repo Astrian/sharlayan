@@ -10,6 +10,7 @@
 pub mod app;
 pub mod focus;
 pub mod gamepad;
+pub mod mica;
 pub mod qr_render;
 pub mod theme;
 pub mod views;

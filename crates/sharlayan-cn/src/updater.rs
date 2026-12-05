@@ -269,14 +269,133 @@ struct RawV2V3Entry {
 }
 
 /// Resolves the top-level FF14 client root directory (containing `game/ffxiv_dx11.exe`),
-/// gracefully handling callers who pass either `.../FF14` or `.../FF14/game`.
+/// gracefully handling callers who pass either `.../FF14` or `.../FF14/game` (including symlinks).
 pub fn resolve_client_root(input_dir: &Path) -> PathBuf {
-    if input_dir.join("ffxiv_dx11.exe").is_file() {
+    // Note: Shengqu V3 ALSO places a launcher-shell `LocalVersion3.xml` (`zone791000814_8821_v3`)
+    // directly inside the top-level client root (`.../FF14/LocalVersion3.xml`) alongside `game/`
+    // and `sdo/`. Check top-level markers first so `.../FF14` is never stripped to `.../drive_c`!
+    if input_dir.join("game").is_dir()
+        || input_dir.join("sdo").is_dir()
+        || input_dir.join("FFXIVBootV3.exe").is_file()
+    {
+        return input_dir.to_path_buf();
+    }
+
+    let is_game_subdir = input_dir.join("ffxiv_dx11.exe").is_file()
+        || input_dir.join("ffxivgame.ver").is_file()
+        || (input_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("game"))
+            && input_dir.join("LocalVersion3.xml").is_file());
+
+    if is_game_subdir {
         if let Some(parent) = input_dir.parent() {
+            if parent.join("game").is_dir() || parent.join("sdo").is_dir() {
+                return parent.to_path_buf();
+            }
+            if let Ok(canon) = fs::canonicalize(input_dir) {
+                if let Some(canon_parent) = canon.parent() {
+                    return canon_parent.to_path_buf();
+                }
+            }
             return parent.to_path_buf();
         }
     }
     input_dir.to_path_buf()
+}
+
+/// Returns `true` if `candidate` points to an existing Mainland China FF14 client installation.
+pub fn is_valid_cn_client_root(candidate: &Path) -> bool {
+    let root = resolve_client_root(candidate);
+    let game = root.join("game");
+    game.join("ffxiv_dx11.exe").is_file()
+        || game.join("LocalVersion3.xml").is_file()
+        || game.join("ffxivgame.ver").is_file()
+        || root.join("sdo/sdologin/sdologin.dll").is_file()
+}
+
+/// Expands a Proton `compat_data` (or `pfx`) directory into standard CN client root locations:
+/// `<drive_c>/FF14`, `<drive_c>/Program Files/上海数龙科技有限公司/最终幻想XIV`, and `(x86)`.
+pub fn expand_compat_data_client_candidates(compat_data: &Path) -> Vec<PathBuf> {
+    let drive_c = if compat_data.ends_with("drive_c") {
+        compat_data.to_path_buf()
+    } else if compat_data.ends_with("pfx") {
+        compat_data.join("drive_c")
+    } else {
+        compat_data.join("pfx/drive_c")
+    };
+    vec![
+        resolve_client_root(compat_data),
+        drive_c.join("FF14"),
+        drive_c.join("Program Files/上海数龙科技有限公司/最终幻想XIV"),
+        drive_c.join("Program Files (x86)/上海数龙科技有限公司/最终幻想XIV"),
+    ]
+}
+
+/// Discovers the active CN client root while protecting persisted `config.json` paths from being
+/// clobbered by empty Non-Steam shortcut `STEAM_COMPAT_DATA_PATH` directories under Steam Gaming Mode.
+pub fn discover_cn_client_root(
+    explicit_game_dir: Option<&Path>,
+    explicit_compat_data: Option<&Path>,
+    cfg_game_root: Option<&Path>,
+    cfg_compat_data: Option<&Path>,
+    env_steam_compat: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(gd) = explicit_game_dir {
+        return Some(resolve_client_root(gd));
+    }
+    if let Some(cd) = explicit_compat_data {
+        let cands = expand_compat_data_client_candidates(cd);
+        if let Some(found) = cands.into_iter().find(|p| is_valid_cn_client_root(p)) {
+            return Some(resolve_client_root(&found));
+        }
+        return Some(resolve_client_root(&cd.join("pfx/drive_c/FF14")));
+    }
+
+    let mut probe_list: Vec<PathBuf> = Vec::new();
+    if let Some(saved_gd) = cfg_game_root {
+        probe_list.push(resolve_client_root(saved_gd));
+    }
+    if let Some(saved_cd) = cfg_compat_data {
+        probe_list.extend(expand_compat_data_client_candidates(saved_cd));
+    }
+    if let Some(env_cd) = env_steam_compat {
+        probe_list.extend(expand_compat_data_client_candidates(env_cd));
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        probe_list.extend(expand_compat_data_client_candidates(
+            &home.join(".local/share/ff14-cn"),
+        ));
+    }
+
+    if let Some(valid) = probe_list.into_iter().find(|p| is_valid_cn_client_root(p)) {
+        return Some(resolve_client_root(&valid));
+    }
+
+    // Fallback when no client files exist yet (e.g. pre-install): honor saved config, NEVER empty Steam shortcut env
+    cfg_game_root
+        .map(resolve_client_root)
+        .or_else(|| cfg_compat_data.map(|cd| resolve_client_root(&cd.join("pfx/drive_c/FF14"))))
+}
+
+/// Reads `(binary_display_version, window_version_label)` synchronously (`< 0.1ms`), falling back
+/// cleanly to `game/ffxivgame.ver` when `game/LocalVersion3.xml` is absent.
+pub fn read_local_binary_version_summary(client_root: &Path) -> Option<(String, String)> {
+    let root = resolve_client_root(client_root);
+    let game_dir = root.join("game");
+    let provider = CnSdoProvider;
+    if let Ok(ver) = provider.read_local_version(&game_dir) {
+        if !ver.display_version.trim().is_empty() {
+            let full = format!("{} ({})", ver.display_version, ver.internal_version);
+            return Some((ver.display_version, full));
+        }
+    }
+    let eng = fs::read_to_string(game_dir.join("ffxivgame.ver"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    Some((eng.clone(), eng))
 }
 
 pub fn default_verify_index_path(client_root: &Path) -> PathBuf {
@@ -1551,5 +1670,91 @@ mod tests {
             "合并中 200 MB / 500 MB - 10s"
         );
         assert_eq!(format_patch_apply_status(0, 0, 3, 7, 0.0), "合并中 3 / 7");
+    }
+
+    #[test]
+    fn heals_poisoned_shortcut_client_root_and_reads_engine_ver_fallback() {
+        let base = PathBuf::from(format!("/tmp/sharlayan-discover-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Real Shengqu installation inside `cfg_compat_data/pfx/drive_c/Program Files/...`
+        let real_cd = base.join("real-ff14-prefix");
+        let real_root = real_cd.join("pfx/drive_c/Program Files/上海数龙科技有限公司/最终幻想XIV");
+        fs::create_dir_all(real_root.join("game")).unwrap();
+        fs::write(real_root.join("game/ffxivgame.ver"), "2026.11.25.0000.0000\n").unwrap();
+
+        // 2. Empty Steam Non-Steam shortcut `STEAM_COMPAT_DATA_PATH` (`compatdata/3999999999`)
+        let empty_shortcut_cd = base.join("Steam/steamapps/compatdata/3999999999");
+        let poisoned_root = empty_shortcut_cd.join("pfx/drive_c/FF14");
+        fs::create_dir_all(&empty_shortcut_cd).unwrap();
+
+        let resolved = discover_cn_client_root(
+            None,
+            None,
+            Some(&poisoned_root),
+            Some(&real_cd),
+            Some(&empty_shortcut_cd),
+        )
+        .expect("should heal poisoned game_root_path using real compat_data_path");
+        assert_eq!(resolved, real_root);
+
+        // `LocalVersion3.xml` absent -> falls back to `game/ffxivgame.ver`
+        let (bin_ver, full_ver) =
+            read_local_binary_version_summary(&resolved).expect("engine version fallback");
+        assert_eq!(bin_ver, "2026.11.25.0000.0000");
+        assert_eq!(full_ver, "2026.11.25.0000.0000");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preserves_symlinked_client_root_containing_shell_local_version3_xml() {
+        let base = PathBuf::from(format!(
+            "/tmp/sharlayan-symlink-root-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // External full CN V3 installation containing BOTH root shell `LocalVersion3.xml`
+        // (`zone791000814_8821_v3`) and `game/LocalVersion3.xml` (`zone100001900_8847_v3`)
+        let external_inst = base.join("external-storage/FF14-CN-Instance");
+        fs::create_dir_all(external_inst.join("game")).unwrap();
+        fs::create_dir_all(external_inst.join("sdo/sdologin")).unwrap();
+        fs::write(
+            external_inst.join("LocalVersion3.xml"),
+            r#"<?xmlversion="1.0"encoding="utf-8"?><Root><zone791000814_8821_v3>{"product_name":"zone791000814_8821_v3","version":{"v":"0.0.0.12","view":"3.0.1.2"}}</zone791000814_8821_v3></Root>"#,
+        )
+        .unwrap();
+        fs::write(
+            external_inst.join("game/LocalVersion3.xml"),
+            r#"<?xmlversion="1.0"encoding="utf-8"?><Root><zone100001900_8847_v3>{"product_name":"zone100001900_8847_v3","version":{"v":"0.0.0.31","view":"2026.11.25.0000.0000_7.58"}}</zone100001900_8847_v3></Root>"#,
+        )
+        .unwrap();
+
+        // Proton prefix symlinking `drive_c/FF14 -> external_inst`
+        let compat_data = base.join("compatdata");
+        let drive_c = compat_data.join("pfx/drive_c");
+        fs::create_dir_all(&drive_c).unwrap();
+        let symlink_ff14 = drive_c.join("FF14");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_inst, &symlink_ff14).unwrap();
+
+        let resolved = discover_cn_client_root(
+            None,
+            None,
+            Some(&symlink_ff14),
+            Some(&compat_data),
+            None,
+        )
+        .expect("should resolve symlinked drive_c/FF14 without stripping to drive_c");
+        assert_eq!(resolved, symlink_ff14);
+        assert!(is_valid_cn_client_root(&resolved));
+
+        let (bin_ver, full_ver) =
+            read_local_binary_version_summary(&resolved).expect("reads game LocalVersion3.xml");
+        assert_eq!(bin_ver, "2026.11.25.0000.0000_7.58");
+        assert_eq!(full_ver, "2026.11.25.0000.0000_7.58 (0.0.0.31)");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

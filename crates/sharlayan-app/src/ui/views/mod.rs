@@ -78,7 +78,7 @@ pub enum UiMessage {
     ToggleDarkMode,
 
     // --- Background Async Completions ---
-    MDefBackgroundLoaded(Option<crate::ui::qr_render::LoadedBackgroundBundle>),
+    MDefBackgroundLoaded(Option<Box<crate::ui::mica::LoadedWallpaperMicaBundle>>),
     BootstrapLoaded {
         routes: Result<Vec<sharlayan_core::region::DataCenterRoute>, String>,
         feed: Result<sharlayan_cn::news::CnLauncherFeed, String>,

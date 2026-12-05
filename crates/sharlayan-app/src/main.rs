@@ -16,7 +16,8 @@ use sharlayan_cn::com_bridge::{launch_cn_game, prepare_prefix_compat};
 use sharlayan_cn::lan_bridge::CnLanAuthBackend;
 use sharlayan_cn::updater::{
     build_patch_http_agent, check_cn_update_plan, default_verify_index_path,
-    execute_cn_update_plan, repair_cn_damaged_files, resolve_client_root, verify_cn_client,
+    discover_cn_client_root, execute_cn_update_plan, is_valid_cn_client_root,
+    repair_cn_damaged_files, resolve_client_root, verify_cn_client,
 };
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::browser::is_gamescope_compositor;
@@ -185,17 +186,22 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
             cfg.compat_data_path = Some(cd.clone());
             cfg_dirty = true;
         }
-        if flags.game_dir.is_none() && cfg.game_root_path.is_none() {
-            cfg.game_root_path = Some(resolve_client_root(&cd.join("pfx/drive_c/FF14")));
-            cfg_dirty = true;
+        if flags.game_dir.is_none() {
+            if let Some(found) = discover_cn_client_root(None, Some(cd), None, None, None) {
+                if cfg.game_root_path.as_ref() != Some(&found) {
+                    cfg.game_root_path = Some(found);
+                    cfg_dirty = true;
+                }
+            }
         }
     } else if cfg.compat_data_path.is_none() {
         if let Some(cd) = env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from) {
-            cfg.compat_data_path = Some(cd.clone());
-            cfg_dirty = true;
-            if flags.game_dir.is_none() && cfg.game_root_path.is_none() {
-                cfg.game_root_path = Some(resolve_client_root(&cd.join("pfx/drive_c/FF14")));
-                cfg_dirty = true;
+            if let Some(found) = discover_cn_client_root(None, None, None, None, Some(&cd)) {
+                if is_valid_cn_client_root(&found) {
+                    cfg.compat_data_path = Some(cd);
+                    cfg.game_root_path = Some(found);
+                    cfg_dirty = true;
+                }
             }
         }
     }
@@ -353,14 +359,9 @@ fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let client_root = game_dir.or_else(|| {
-        compat_data
-            .or_else(|| env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from))
-            .map(|cd| cd.join("pfx/drive_c/FF14"))
-    });
-
     let decision = run_gui_once(GuiLaunchConfig {
-        client_root,
+        explicit_game_dir: game_dir,
+        explicit_compat_data: compat_data,
         lan_ip_override: lan_ip,
     })?;
 
@@ -485,25 +486,26 @@ fn resolve_client_root_from_flags(
         .map(LauncherConfig::load_from)
         .unwrap_or_default();
 
-    let resolved = if let Some(gd) = game_dir {
-        resolve_client_root(&gd)
-    } else if let Some(cd) = compat_data
-        .or_else(|| env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from))
-        .or_else(|| cfg.compat_data_path.clone())
-    {
-        cfg.compat_data_path = Some(cd.clone());
-        resolve_client_root(&cd.join("pfx/drive_c/FF14"))
-    } else if let Some(saved_gd) = cfg.game_root_path.clone() {
-        resolve_client_root(&saved_gd)
-    } else {
-        return Err(
-            "未指定客户端目录，请传入 `--game-dir <path>` 或 `--compat-data <path>`".to_string(),
-        );
-    };
+    let env_cd = env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from);
+    let resolved = discover_cn_client_root(
+        game_dir.as_deref(),
+        compat_data.as_deref(),
+        cfg.game_root_path.as_deref(),
+        cfg.compat_data_path.as_deref(),
+        env_cd.as_deref(),
+    )
+    .ok_or_else(|| {
+        "未指定客户端目录，请传入 `--game-dir <path>` 或 `--compat-data <path>`".to_string()
+    })?;
 
-    cfg.game_root_path = Some(resolved.clone());
-    if let Some(ref p) = cfg_path {
-        let _ = cfg.save_to(p);
+    if let Some(ref cd) = compat_data {
+        cfg.compat_data_path = Some(cd.clone());
+    }
+    if game_dir.is_some() || compat_data.is_some() || is_valid_cn_client_root(&resolved) {
+        cfg.game_root_path = Some(resolved.clone());
+        if let Some(ref p) = cfg_path {
+            let _ = cfg.save_to(p);
+        }
     }
     Ok(resolved)
 }
@@ -785,20 +787,24 @@ fn resolve_environment(
     flags: &LaunchFlags,
     cfg: &mut LauncherConfig,
 ) -> Result<(ProtonInstallation, PathBuf, PathBuf), String> {
+    let env_cd = env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from);
     let compat_data = flags
         .compat_data
         .clone()
-        .or_else(|| env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from))
         .or_else(|| cfg.compat_data_path.clone())
+        .or_else(|| env_cd.clone())
         .ok_or_else(|| {
             "未指定 Proton compatdata 目录，首次运行请传入 `--compat-data <path>`".to_string()
         })?;
 
-    let game_dir = flags
-        .game_dir
-        .clone()
-        .or_else(|| cfg.game_root_path.clone())
-        .unwrap_or_else(|| compat_data.join("pfx/drive_c/FF14"));
+    let game_dir = discover_cn_client_root(
+        flags.game_dir.as_deref(),
+        flags.compat_data.as_deref(),
+        cfg.game_root_path.as_deref(),
+        Some(&compat_data),
+        env_cd.as_deref(),
+    )
+    .unwrap_or_else(|| compat_data.join("pfx/drive_c/FF14"));
 
     let proton =
         if let Some(ref sr) = flags.steam_root.clone().or_else(|| cfg.steam_root_path.clone()) {

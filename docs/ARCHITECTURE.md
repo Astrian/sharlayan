@@ -3,7 +3,7 @@
 ## 1. 设计目标与约束
 
 1. **掌机优先（Handheld-First）**：针对 Bazzite（Fedora Atomic）与 Steam Gaming Mode (`gamescope`) 优化，适配 7 吋 1080p 高 PPI 屏幕与标准 Xbox/Steam 手柄输入。
-2. **纯粹合规倾向（Clean Room & Zero Injection）**：无插件加载器、无内存读写、不篡改游戏目录内任何官方二进制文件。
+2. **纯粹合规倾向（Clean Room & Zero Injection）**：无插件加载器、无内存读写、绝不篡改游戏目录内任何官方可执行文件（`.exe`/`.dll`）或 `sqpack` 数据包（`.dat`/`.index`）。
 3. **跨区服可扩展（CN Primary, Global Ready）**：通过核心 Trait 隔离区服差异，首期完整落地国服盛趣 V3 体系，预埋国际服接口。
 4. **极致 I/O 性能**：解决官方启动器在 140GB+ `sqpack` 资产校验与差分合并时的严重读写放大与半双工闪存（MicroSD）掉速问题。
 
@@ -135,13 +135,14 @@
 
 为适应 Bazzite 不可变系统（宿主机默认无 `systemd-devel`/`libudev.h` 及 GTK `.pc` 开发头文件）并保持极低耦合的可手改体验，GUI 选用纯 Rust 可离线编译的 `iced 0.13`：
 
-- **职责切分（`crates/sharlayan-app/src/ui/`）**：
-  - `theme.rs`：集中管理语义化 `PaletteTokens`（浅色/深色）、`960 × 540` 逻辑画布（在 `1920 × 1080` `gamescope` 下按 `@2x` 整数倍率映射）、字号阶梯、悬浮磨砂底栏样式，以及零布局位移 `outline-2 outline-offset-2 outline-accent` 包装器（`with_focus_outline`，恒定预留 `4px` 外扩边距防止焦点切换抖动）；
-  - `focus.rs`：纯函数实现的 2D 十字键/摇杆焦点状态转移图（首次运行须知页、三模登录左栏与向导表单、主界面三栏内容区及悬浮底栏全可点击元素漫游、底栏 `LT / RT` 扳机隐藏跳转）；
-  - `qr_render.rs`：高清无白边整数倍 RGBA 二维码渲染，以及基于壁纸底部左/中/右三区均值与感知色度增强（Luminosity Boost）的 Windows 11 亚克力/云母三段取色（`sample_bottom_bar_acrylic_stops`，配合 `theme.rs` 的 Oklab `Gradient::Linear` 与独立抗裁剪 `8px` 投影层，彻底消除任意屏幕比例或分数缩放下的底栏接缝错位）；
+- **职责切分（`crates/sharlayan-app/src/ui/`，交互与设计约定详见 [UI_CONVENTIONS.md](UI_CONVENTIONS.md)）**：
+  - `theme.rs`：集中管理语义化 `PaletteTokens`（浅色/深色）、`960 × 540` 逻辑画布常量、字号阶梯、悬浮底栏阴影层，以及零布局位移 `outline-2 outline-offset-2 outline-accent` 包装器（`with_focus_outline`，恒定预留 `4px` 外扩边距防止焦点切换抖动）；
+  - `mica.rs`：独立的 Windows 11 Mica / 磨砂亚克力材质与容器封装模块。后台加载壁纸时按逻辑视口执行 `O(W × H)` 三趟分离滑动窗口高斯模糊、Rec.709 鲜艳度提亮、主题明度合成与防色带微噪点抖动，烘焙为内部 `alpha = 255`（零锐利线条透底）且带 `@2x` SDF 抗锯齿圆角与 `1px` 高光内描边的纹理，封装 `mica_bento_card`、`mica_carousel_card`、`mica_bento_card_with_overhang` 与 `mica_dock_backdrop`（默认透光 -> Hover/选中转 `100%` 纯色浮起加深阴影）；
+  - `focus.rs`：纯函数实现的 2D 十字键/左摇杆焦点状态转移图（首次运行须知页、三模登录左栏与向导表单、主界面 Bento 模块间漫游与 `3×2` 快捷链接九宫格例外、底栏退出按钮及 `LT / RT` 扳机快捷跳转）；
+  - `qr_render.rs`：高清无白边整数倍 RGBA 二维码渲染，以及活动轮播图 `680 × 266`（`@2x`）`object-cover` 居中裁切与顶角 SDF 抗锯齿圆角遮罩；
   - `views/mod.rs`：共享消息定义与 **`4x`（16 倍子像素）`resvg` 超采样图标光栅化缓存管线**（绕开 `iced_wgpu` 内置 `svg` 硬编码 `FilterMode::Nearest` 导致的分数缩放锯齿断层，改走物理分辨率对齐 + `FilterMethod::Linear` 双线性采样与深色细笔画 Gamma 补偿）；
-  - `views/{login,dashboard,bottom_bar}.rs`：零网络/磁盘副作用的纯视图渲染函数，覆盖首次运行《使用前须知》、10 状态登录流程、主界面 `news / systemstat / pref` 三栏视图（进入大区切换内聚于服务器状态页）与左右 `0.5rem` 自适应拉伸悬浮亚克力底栏（`启动游戏 / 前往登录 / 还没开门 / 请稍等 / 实时字节与 ETA 进度条`）；
-  - `app.rs`：默认无边框全屏（`F11` 可切换窗口模式）、官方角色壁纸按需拉取缓存（`wallpaper_key` 对应 `CategoryCode=8322`）、状态机编排、实时流式下载进度管道（`execute_cn_update_plan_with_stats`）、输入框焦点解耦与进程交接。
+  - `views/{login,dashboard,bottom_bar}.rs`：零网络/磁盘副作用的纯视图渲染函数，覆盖首次运行《使用前须知》、10 状态登录流程、主界面 Bento 化 `news` 页（轮播图 + 九宫格快捷链接与二进制版本号 + 7 种单/双标签公告流）/`systemstat` / `pref`（含账号登出）三栏视图，以及带左侧退出启动器按钮与右侧双阶段实时进度条（下载字节 + `xdelta3` 合并字节及 ETA）的悬浮底栏；
+  - `app.rs`：默认无边框全屏（`F11` 可切换窗口模式）、自适应视口缩放（`compute_canvas_window_scale` 精确抵消 `gamescope` `160×100mm` RandR EDID 高倍率）、客户端路径防污染自愈、状态机编排、实时流式更新进度管道（`execute_cn_update_plan_with_stats`）与进程交接。
 - **内嵌静态 TrueType（`glyf`）字体子集**：
   - Bazzite / Fedora 系统自带的 `NotoSerifCJK-VF.ttc` 采用 OpenType `CFF2` 可变轮廓，`iced 0.13` 底层 `swash 0.1` 尚不支持光栅化 `CFF2`（会回退成豆腐块）；同时 Linux 中文字体普遍缺失独立斜体字重。
   - 项目内嵌两份轻量静态 `glyf` 字体子集：`NotoSerifSC-Bold-Subset.ttf`（SIL OFL 1.1，用于标题与底栏主按钮衬线粗体）与 `SharlayanSans-Italic-Subset.ttf`（Apache 2.0，由 `DroidSansFallbackFull.ttf` 经 14° 几何斜切生成，用于中文斜体排版）。
@@ -152,22 +153,44 @@
 掌机环境（如搭载 `InputPlumber` 的 ROG Ally X）同时暴露物理 MCU、虚拟 Xbox 360 手柄、键鼠模拟（Lizard Mode）与陀螺仪等多个 `/dev/input/event*` 节点。`ui/gamepad.rs` 与 `ui/app.rs` 实施五重保障：
 
 1. **精准设备指纹过滤**：仅挂载同时具备 `BTN_SOUTH`、`BTN_EAST`、有效 `ABS_X`/`ABS_Y` 量程且**不含键盘按键 `KEY_Q`** 的真实/虚拟手柄节点，排除键鼠复合模拟设备干扰。
-2. **摇杆与模拟扳机初始位置播种（`EVIOCGABS`）**：打开设备时立即读取摇杆（`ABS_X/Y`）及左右模拟扳机（`ABS_Z/ABS_BRAKE`、`ABS_RZ/ABS_GAS`，兼容数字 `BTN_TL2/TR2`）当前静态值并施加重入迟滞带（`45%` 触发、`20%` 释放），防止静态微偏误触发动作。
+2. **双摇杆与模拟扳机初始位置播种（`EVIOCGABS`）**：打开设备时立即读取左摇杆（`ABS_X/Y`，用于 Bento 模块间导航）、右摇杆（`ABS_RX/RY`，用于轮播图左右切换与新闻列表上下选行，支持 `320ms` 首延 + `125ms` 连发）及左右模拟扳机（`ABS_Z/ABS_BRAKE`、`ABS_RZ/ABS_GAS`，兼容数字 `BTN_TL2/TR2`）当前静态值并施加重入迟滞带，防止静态微偏误触发动作。
 3. **跨节点 `45ms` 去重窗**：当物理设备与 `InputPlumber` 虚拟设备对同一按键先后上报事件时，在 `45ms` 窗口内自动合并，避免按一次十字键跳两格。
 4. **`0ms` 即时切栏与端口即刻回收**：登录左栏上下切换零延迟即时生效，一旦离开「手机浏览器登录」或「虚拟键盘登录」的一键推送阶段，立即销毁 `LanAuthServer` 监听端口或取消远端推送。
 5. **网格焦点与文本编辑态（`input_editing`）解耦**：虚拟键盘表单中，方向键漫游到输入框仅高亮外部 `outline` 而不锁定内部文本光标（通过聚焦隐藏哨兵释放 `text_input` 键盘捕获），直至按下 `A` 键或触屏点按输入框才进入编辑态，彻底避免桌面模式 Lizard Mode 映射的左方向键被空输入框吞掉导致无法退回左栏。
 
-### 5.4 已知局限与后续演进（非 `16:9` 登录固定坐标适配）
+### 5.4 自适应视口缩放与非 `16:9` 适配状态
 
-- 主界面悬浮底栏已升级为全宽（左右 `0.5rem` 外边距）亚克力三段 Oklab 线性渐变与独立阴影层，不再依赖固定分辨率切片；但登录页与首次运行须知页的部分安全区固定边距仍围绕标准 **`16:9`** 掌机视口（`960 × 540`）设定。
-- 在 **非 `16:9` 屏幕**（例如 `16:10` 的 Steam Deck `1280 × 800`、Legion Go `2560 × 1600`）中，登录页纵向绝对偏移可能略有偏差，后续完成主界面上方三栏定稿后统一做弹性居中布局。
+- **跨 DPI / 跨容器自适应缩放**：通过 `WINIT_X11_SCALE_FACTOR=1`（仅 `gamescope` 下）配合 `app_scale = min(os_logical_w / 960, os_logical_h / 540)`，消除 `gamescope` Xwayland 物理尺寸 EDID 引发的 `3.0x` 过缩放及 Steam 非全屏容器（如 `1280 × 800`）裁切；当视口比例偏离 `16:9` 时，`mica.rs` 会按实际逻辑宽高自动重烘焙透光贴图。
+- **已知待办**：登录页与首次运行须知页的部分安全区固定边距仍围绕标准 `16:9`（`960 × 540`）设定，在 `16:10` 掌机屏幕上纵向留白略有偏移，待主界面 `systemstat` 与 `pref` 页 Bento 重构完成后统一收口为弹性居中。
 
 ---
 
-## 6. Proton / SteamLinuxRuntime 容器挂载与显示环境自愈
+## 6. Proton / SteamLinuxRuntime 容器挂载与路径环境自愈
 
-在 Bazzite 掌机真机运行与远程 SSH / `systemd --user` 调测场景下，`sharlayan-core/src/proton.rs` 与 `browser.rs` 自动处理三类宿主环境差异：
+在 Bazzite 掌机真机运行、Steam 自定义游戏模式与远程 SSH / `systemd --user` 调测场景下，`sharlayan-core` 与 `sharlayan-cn` 自动处理四类宿主环境差异：
 
 1. **外置 MicroSD 卡容器挂载（`STEAM_COMPAT_MOUNTS`）**：当 `sharlayan` 安装于内置 SSD（如 `~/.local/opt/sharlayan`）而客户端与 Prefix 位于外置存储（`/run/media/<user>/<uuid>/...` 或 `/var/mnt/...`）时，自动向 `SteamLinuxRuntime_4`（`pressure-vessel`）注入外置挂载根路径，防止容器内找不到游戏目录。
 2. **图形会话环境变量自愈**：当通过无头终端或用户级服务启动且缺失 `DISPLAY`、`WAYLAND_DISPLAY` 或 KDE Wayland 动态生成的 `XAUTHORITY`（`/run/user/1000/xauth_*`）时，自动从活跃的 `gamescope` / `plasmashell` / `steam` 进程环境中补齐，避免 Wine X11/Wayland 静默建窗失败。
 3. **Steam Gaming Mode 与桌面模式双态外链路由**：自动检测 `SteamDeck=1` / `SteamTenfoot=1` / `GAMESCOPE_WAYLAND_DISPLAY`；在大屏幕游戏模式下通过 `steam steam://openurl/<url>` 唤起内嵌 Steam WebView、通过 `steam steam://open/keyboard` 弹出掌机屏幕键盘；在桌面模式下则自动回退至 `xdg-open`。
+4. **Steam 自定义游戏空 `STEAM_COMPAT_DATA_PATH` 防污染与自愈（`discover_cn_client_root`）**：将 `sharlayan` 添加为非 Steam 自定义游戏启动时，Steam 会注入指向空白 `compatdata/<shortcut_appid>` 的环境变量。启动器在采信环境变量或持久化 `config.json` 前严格校验客户端特征文件（`game/ffxiv_dx11.exe`、`LocalVersion3.xml`、`ffxivgame.ver`），优先识别顶层 `game/` 与 `sdo/` 目录（避免被盛趣根目录壳版本 `LocalVersion3.xml` 误剥离父路径），并自动扫描已配置 `compat_data_path` 下的 `FF14` 与 `Program Files/上海数龙科技有限公司/最终幻想XIV` 自愈历史路径。
+
+### 6.1 无官方客户端独立运行目录与 `game_bin` 软链收敛架构（规划约定）
+
+为彻底摆脱对盛趣官方安装器的依赖，同时无侵入兼容 XIVLauncher CN 等外部已有客户端，配置文件与登录会话继续遵循 XDG 规范（`~/.config/sharlayan/config.json`、`~/.local/share/sharlayan/session-cn.json`），而运行时环境与游戏二进制统一收敛至 `~/.sharlayan/`：
+
+```text
+~/.sharlayan/
+├── prefix/                     # Sharlayan 自管 Proton Prefix（自动初始化，独立于 Steam 随机 AppID）
+│   └── pfx/drive_c/
+│       ├── FF14Compat/         # 自动生成的兼容 SdoLoginComServer.tlb 与 SdoComBridge.exe
+│       └── FF14/               # Wine 视角固定纯英文根 C:\FF14
+│           ├── sdo  -> ~/.sharlayan/sdo
+│           └── game -> ~/.sharlayan/game_bin
+├── sdo/                        # 从盛趣 791000814/8821 清单免签独立拉取的原版 sdologin 组件 (~15 MB)
+└── game_bin                    # 纯 game 目录粒度（含 ffxiv_dx11.exe、sqpack/、ffxivgame.ver）
+```
+
+- **两条安装/接入路径统一收敛**：
+  1. **从零全量安装**：默认直接下载至实体目录 `~/.sharlayan/game_bin`；若用户选择安装至外置存储（`<sdcard>/.sharlayan/game_bin`）或自定义目录，则将 `~/.sharlayan/game_bin` 建为指向目标目录的软链接。
+  2. **关联已有客户端（如 XIVLauncher CN）**：在设置页选择已有目录（支持自动识别外层目录或内层 `game/` 目录），将 `~/.sharlayan/game_bin` 软链至实际 `game/` 目录；由于 `sdo/` 由 `~/.sharlayan/sdo` 独立提供并在 Prefix 内拼装为 `C:\FF14\{game,sdo}`，无需向外部客户端目录写入任何盛趣壳文件，且缺失或陈旧的 `LocalVersion3.xml` 可通过 `ffxivgame.ver` 对照 `v2v3Check.json` 自动推导。
+- **跨分区与容器穿透保障**：启动前以固定 Windows 路径 `C:\FF14\game\ffxiv_dx11.exe` 拉起进程（规避 `Z:\` 中文路径 ANSI 编码缺陷），同时对 `~/.sharlayan/game_bin` 执行 `canonicalize`，自动将外置挂载点注入 `STEAM_COMPAT_MOUNTS` 并交由 `IoSchedulePolicy` 识别真实块设备类型（NVMe / MicroSD）。

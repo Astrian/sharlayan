@@ -16,13 +16,13 @@ use iced::widget::{button, column, container, horizontal_space, row, stack, text
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use crate::ui::focus::{DashboardTab, FocusId};
+use crate::ui::mica::{mica_dock_backdrop, DualModeMicaSurface};
 use crate::ui::theme::{
-    figma_bottom_bar_shadow_style, figma_bottom_bar_shell_style,
-    figma_controller_prompt_button_style, figma_launch_cta_button_style,
-    figma_right_disabled_surface_style, figma_tab_item_button_style, with_focus_outline,
-    PaletteTokens, BOTTOM_BAR_HEIGHT, BOTTOM_BAR_MARGIN, FOCUS_OUTLINE_BLEED, FOCUS_OUTLINE_WIDTH,
-    FONT_BODY, FONT_LG, FONT_SERIF_BOLD, FONT_XS, LOADING_BOX_WIDTH, RADIUS_LG, RADIUS_PILL,
-    START_BTN_WIDTH,
+    figma_bottom_bar_shadow_style, figma_controller_prompt_button_style,
+    figma_launch_cta_button_style, figma_right_disabled_surface_style, figma_tab_item_button_style,
+    with_focus_outline, PaletteTokens, BOTTOM_BAR_HEIGHT, BOTTOM_BAR_MARGIN, FOCUS_OUTLINE_BLEED,
+    FOCUS_OUTLINE_WIDTH, FONT_BODY, FONT_LG, FONT_SERIF_BOLD, FONT_XS, LOADING_BOX_WIDTH,
+    RADIUS_LG, RADIUS_PILL, START_BTN_WIDTH,
 };
 use crate::ui::views::{svg_icon, SvgIcon, UiMessage};
 
@@ -77,7 +77,7 @@ pub struct BottomBarProps<'a> {
     pub account_masked: &'a str,
     pub selected_area_open: bool,
     pub action_state: &'a BottomActionState,
-    pub acrylic_stops: Option<[Color; 3]>,
+    pub bottom_bar_mica: Option<&'a DualModeMicaSurface>,
 }
 
 pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> {
@@ -246,11 +246,14 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
         .height(Length::Fill)
         .align_y(Alignment::Center);
 
-    let inner_bar: Element<'a, UiMessage> = container(stack![bar_foreground, center_tabs])
-        .width(Length::Fill)
-        .height(Length::Fixed(BOTTOM_BAR_HEIGHT))
-        .style(figma_bottom_bar_shell_style(p, props.acrylic_stops))
-        .into();
+    let inner_bar: Element<'a, UiMessage> = stack![
+        mica_dock_backdrop(p, props.bottom_bar_mica, BOTTOM_BAR_HEIGHT, RADIUS_LG),
+        bar_foreground,
+        center_tabs,
+    ]
+    .width(Length::Fill)
+    .height(Length::Fixed(BOTTOM_BAR_HEIGHT))
+    .into();
 
     let shadow_layer: Element<'a, UiMessage> = container(
         container(text(""))

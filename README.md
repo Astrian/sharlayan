@@ -10,12 +10,12 @@
 
 1. **萨雷安式“不干涉主义”（纯粹干净、零外挂）**
    - **绝不包含任何插件系统**（无 Dalamud / 卫月加载器，无第三方插件市场）。
-   - **绝不注入或篡改游戏进程与官方二进制文件**（不修改 `ffxiv_dx11.exe`、不覆盖劫持 `sdologinentry64.dll`）。
+   - **绝不注入或篡改游戏进程、官方二进制与数据包文件**（不修改 `ffxiv_dx11.exe`、不覆盖劫持 `sdologinentry64.dll`、绝不修补篡改 `sqpack` 内的 `.dat`/`.index` 文件）。
    - 国服认证通过独立 Proton 前缀内的标准进程外 COM 接口与独立兼容类型库（`.tlb`）完成干净交接。
 
 2. **为 7 吋 1080p 掌机与手柄交互而生**
-   - 针对 7 吋 `1920 × 1080`（`~315 PPI`）掌机屏幕采用 `960 × 540`（`@2x` 整数倍率缩放）逻辑画布与高对比度排版，告别传统桌面启动器在 `gamescope` 游戏模式下的微小字号、异形窗口黑边与焦点丢失问题。
-   - 原生手柄焦点图（`outline-2 outline-offset-2` 零位移高亮）导航：十字键/左摇杆直达所有控件，登录页配备触控友好的底部手柄按键提示栏，主界面悬浮磨砂底栏支持 `L1 / R1` 三栏切换与 `LT / RT` 扳机快捷跳转。
+   - 围绕 `960 × 540` 逻辑画布构建，内置自适应视口缩放（精确抵消 Steam `gamescope` `160×100mm` 物理 EDID 倍率，自适应 `720p`、`800p`、`1080p` 与桌面分数缩放）及独立 **Mica 云母材质引擎**（`ui/mica.rs`）。
+   - 主界面采用 **Bento 模块化交互**：默认 Mica 透光、选中时转为不透明浮起卡片；十字键/左摇杆专注在 Bento 模块间快速跳转（九宫格快捷链接除外），右摇杆负责模块内轮播切换与新闻选行，悬浮底栏提供一键退出启动器、`L1 / R1` 切栏、`LT / RT` 扳机跳转及下载/合并双阶段实时进度预估。
 
 3. **无键盘友好的“双二维码”登录体验**
    - **官方叨鱼 App 扫码登录**：掌机屏幕直接展示高清二维码，手机一扫即登。
@@ -46,6 +46,7 @@ sharlayan/
 │   └── lan-auth/             # Web Components + WebJSX + UnoCSS 移动端多阶段登录 UI 壳
 └── docs/
     ├── ARCHITECTURE.md       # 整体分层架构、守护进程、手柄导航与性能优化设计
+    ├── UI_CONVENTIONS.md     # 960×540 缩放、Mica 材质与 Figma 同步、Bento 与右摇杆交互约定
     ├── PROTOCOL_CN_V3.md     # 国服 V3 更新、CAS 认证、LAN v2、COM 交接与资讯状态接口规范
     └── DEVELOPMENT.md        # Bazzite 离线构建、UI 手改指南、掌机无损部署与真机排障手册
 ```
@@ -53,7 +54,7 @@ sharlayan/
 ## 快速上手与开发文档
 
 - **启动掌机原生界面**：直接运行 `sharlayan`（无子命令）即可进入零开销守护 + 原生手柄 GUI 模式；常用排障命令（`inspect`、`servers`、`update`、`verify`、`prepare-compat`、`launch`、`logout`）及掌机远程部署流程详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
-- **架构与协议细节**：参见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/PROTOCOL_CN_V3.md](docs/PROTOCOL_CN_V3.md)；手机端辅助登录前端说明参见 [web/lan-auth/readme.md](web/lan-auth/readme.md)。
+- **界面交互与架构协议细节**：参见 [docs/UI_CONVENTIONS.md](docs/UI_CONVENTIONS.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/PROTOCOL_CN_V3.md](docs/PROTOCOL_CN_V3.md)；手机端辅助登录前端说明参见 [web/lan-auth/readme.md](web/lan-auth/readme.md)。
 
 ## 开源与安全边界
 
