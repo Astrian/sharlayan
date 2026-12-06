@@ -13,3 +13,7 @@
       - `ssd_free - peak <= 1 GB`（或 `ssd_free - max_single_pkg <= 1 GB`）：报警并强制开启「兼容性资源写入模式」
   - 运行期流水线与双保险水位背压（开关关闭时）：已校验完成的包经有界 FIFO 通道（`sync_channel(2)`，将堆积上界锁死在 `top_3` 内，防止小包触发大 `.dat` 合并时无限囤包）在后台预先合并/写入 SD 卡（`.sharlayan.tmp` + `fsync` + 同盘 `rename`），完成后立即删除 SSD 上对应的暂存包；下载下一个包前实时检测 `ssd_free - next_pkg_size > 1 GB`，否则阻塞等待队首包写入完成并删除出队后再继续下载（若队列清空仍不足 1 GB 则在包边界静默降级至目标盘）
   - 进度条策略：下载未完成前永远优先显示下载进度，下载达 100% 后若后台仍有剩余写入/合并任务再无缝切换展示剩余合并进度
+- [] 轻量级 Proton 选择与兼容层 Prefix 维护（不做内置下载器与重型 Wine 管理）
+  - 扩展 `discover_proton` 同时扫描 `steamapps/common/Proton*` 与 `~/.local/share/Steam/compatibilitytools.d/*`（支持 `GE-Proton`），在设置页提供本机已安装 Proton 版本的下拉切换（默认「自动推荐」）
+  - 提供「修复/重建兼容层 Prefix」入口：仅重置 `compat_data/pfx` 并重新执行 `prepare_prefix_compat`（不动游戏本体，保护 `My Games/FINAL FANTASY XIV` 本地配置）
+  - 未检测到任何 Proton / SteamLinuxRuntime 时，给出清晰的引导提示而非底层报错
