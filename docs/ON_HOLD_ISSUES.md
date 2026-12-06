@@ -17,3 +17,4 @@
   - 扩展 `discover_proton` 同时扫描 `steamapps/common/Proton*` 与 `~/.local/share/Steam/compatibilitytools.d/*`（支持 `GE-Proton`），在设置页提供本机已安装 Proton 版本的下拉切换（默认「自动推荐」）
   - 提供「修复/重建兼容层 Prefix」入口：仅重置 `compat_data/pfx` 并重新执行 `prepare_prefix_compat`（不动游戏本体，保护 `My Games/FINAL FANTASY XIV` 本地配置）
   - 未检测到任何 Proton / SteamLinuxRuntime 时，给出清晰的引导提示而非底层报错
+- [] 叨鱼一键登录无法触发
