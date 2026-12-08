@@ -1402,10 +1402,11 @@ mod tests {
         let v2_md5 = Md5Hasher::digest_upper_hex(&v2);
         let v2_sha256 = sha256_hex(&v2);
 
-        // Test both default window sizing and small multi-window `-B 262144 -W 65536`!
+        // Test both default window sizing and multi-window `-B 524288 -W 65536`
+        // (note: xdelta3's minimum `-B` XD3_MINSRCWINSZ is 524288 = 512 KiB).
         let flag_sets: &[&[&str]] = &[
             &["-e", "-f", "-S", "none"],
-            &["-e", "-f", "-S", "none", "-B", "262144", "-W", "65536"],
+            &["-e", "-f", "-S", "none", "-B", "524288", "-W", "65536"],
         ];
 
         for (idx, flags) in flag_sets.iter().enumerate() {
