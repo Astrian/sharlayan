@@ -1,6 +1,6 @@
 # Sharlayan (萨雷安)
 
-> *“知识不求人” (Knowledge seeks no man)*
+> *「知识不求人」 (Knowledge seeks no man)*
 
 **Sharlayan** 是一款专为 **Bazzite** 及通用 **Linux 掌机**（如 ROG Ally X、Steam Deck、Legion Go）从零设计的《最终幻想 XIV》原生第三方启动器。
 

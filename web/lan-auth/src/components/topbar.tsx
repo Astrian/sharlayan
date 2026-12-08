@@ -16,7 +16,7 @@ class TopBarComp extends HTMLElement {
 	render = () => {
 		const content = (
 			<div class="p-4 flex items-center justify-between w-full">
-				<img src="https://placehold.co/50" alt="Sharlayan" />
+				<img src="/sharlayan.svg" alt="Sharlayan" class="w-12 h-12" />
 				<div class="color-gray">游戏登录</div>
 			</div>
 		)

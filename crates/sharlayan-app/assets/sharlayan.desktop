@@ -8,6 +8,6 @@ Comment[zh_CN]=面向 Linux 掌机的《最终幻想 XIV》国服原生启动器
 Exec=sharlayan
 Icon=sharlayan
 Terminal=false
-Categories=Game;Utility;
+Categories=Game;
 StartupNotify=true
 StartupWMClass=sharlayan
