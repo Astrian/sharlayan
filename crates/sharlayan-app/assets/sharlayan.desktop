@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Sharlayan
+Name[zh_CN]=萨雷安 (Sharlayan)
+Comment=Linux handheld launcher for Final Fantasy XIV (CN)
+Comment[zh_CN]=面向 Linux 掌机的《最终幻想 XIV》国服原生启动器
+Exec=sharlayan
+Icon=sharlayan
+Terminal=false
+Categories=Game;Utility;
+StartupNotify=true
+StartupWMClass=sharlayan

@@ -718,11 +718,11 @@ fn view_cat_information<'a>(
             p,
             props.focus,
             2,
-            "开源许可协议（GPL-3.0）",
+            "开源许可协议（Unlicense）",
             false,
             PrefRightWidget::ActionArrow,
             UiMessage::OpenExternalUrl(
-                "https://github.com/Astrian/sharlayan/blob/main/LICENSE".to_string(),
+                "https://github.com/Astrian/sharlayan/blob/main/UNLICENSE".to_string(),
             ),
         ),
         view_section_divider(p),

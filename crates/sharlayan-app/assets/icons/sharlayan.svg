@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="1024" height="1024">
+  <defs>
+    <!-- Deep midnight-indigo squircle backdrop -->
+    <radialGradient id="bgGrad" cx="50%" cy="32%" r="72%" fx="50%" fy="28%">
+      <stop offset="0%" stop-color="#1E295E"/>
+      <stop offset="52%" stop-color="#0F1738"/>
+      <stop offset="100%" stop-color="#070B1E"/>
+    </radialGradient>
+
+    <!-- Soft aether ambient halo behind the prism -->
+    <radialGradient id="aetherHalo" cx="50%" cy="50%" r="44%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.42"/>
+      <stop offset="48%" stop-color="#0284C7" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle top-left glass rim highlight -->
+    <linearGradient id="rimGrad" x1="12%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.52"/>
+      <stop offset="35%" stop-color="#60A5FA" stop-opacity="0.16"/>
+      <stop offset="72%" stop-color="#1E3A8A" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FDE68A" stop-opacity="0.28"/>
+    </linearGradient>
+
+    <!-- Celestial gold astrolabe gradient -->
+    <linearGradient id="goldRing" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FEF3C7"/>
+      <stop offset="38%" stop-color="#FCD34D"/>
+      <stop offset="75%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FDE68A"/>
+    </linearGradient>
+
+    <linearGradient id="goldOrbitA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FEF3C7" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#F59E0B" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FDE68A" stop-opacity="0.80"/>
+    </linearGradient>
+
+    <linearGradient id="goldOrbitB" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A" stop-opacity="0.78"/>
+      <stop offset="50%" stop-color="#D97706" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#FEF3C7" stop-opacity="0.85"/>
+    </linearGradient>
+
+    <!-- Crystal facet gradients -->
+    <linearGradient id="facetTopLeft" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#F0F9FF"/>
+      <stop offset="45%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+
+    <linearGradient id="facetTopRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#BAE6FD"/>
+      <stop offset="55%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+
+    <linearGradient id="facetMidLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="60%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+
+    <linearGradient id="facetMidRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#0369A1"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+
+    <linearGradient id="facetBotLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+
+    <linearGradient id="facetBotRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0369A1"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+
+    <linearGradient id="coreFacetTop" x1="30%" y1="0%" x2="70%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="55%" stop-color="#BAE6FD" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.72"/>
+    </linearGradient>
+
+    <linearGradient id="coreFacetBot" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0.92"/>
+    </linearGradient>
+
+    <radialGradient id="coreSpark" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="35%" stop-color="#E0F2FE" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <clipPath id="squircleClip">
+      <rect x="28" y="28" width="456" height="456" rx="106" ry="106"/>
+    </clipPath>
+  </defs>
+
+  <!-- Squircle Icon Base -->
+  <g clip-path="url(#squircleClip)">
+    <rect x="28" y="28" width="456" height="456" rx="106" ry="106" fill="url(#bgGrad)"/>
+
+    <!-- Subtle starfield micro-dots -->
+    <circle cx="114" cy="118" r="2.0" fill="#BAE6FD" opacity="0.45"/>
+    <circle cx="396" cy="112" r="2.2" fill="#FEF3C7" opacity="0.50"/>
+    <circle cx="102" cy="378" r="1.8" fill="#FEF3C7" opacity="0.38"/>
+    <circle cx="408" cy="392" r="2.0" fill="#7DD3FC" opacity="0.42"/>
+    <circle cx="148" cy="422" r="1.5" fill="#93C5FD" opacity="0.30"/>
+    <circle cx="372" cy="88" r="1.5" fill="#93C5FD" opacity="0.30"/>
+
+    <!-- Ambient aether glow -->
+    <circle cx="256" cy="256" r="205" fill="url(#aetherHalo)"/>
+
+    <!-- Astrolabe Outer & Degree Rings -->
+    <circle cx="256" cy="256" r="160" fill="none" stroke="url(#goldRing)" stroke-width="2.6" opacity="0.88"/>
+    <circle cx="256" cy="256" r="147" fill="none" stroke="#FDE68A" stroke-width="1.3" stroke-dasharray="3 9" opacity="0.48"/>
+    <circle cx="256" cy="256" r="118" fill="none" stroke="#7DD3FC" stroke-width="1.1" opacity="0.24"/>
+
+    <!-- Back half of tilted celestial orbits -->
+    <ellipse cx="256" cy="256" rx="178" ry="64" fill="none" stroke="url(#goldOrbitA)" stroke-width="2.6" transform="rotate(-30 256 256)"/>
+    <ellipse cx="256" cy="256" rx="178" ry="64" fill="none" stroke="url(#goldOrbitB)" stroke-width="2.6" transform="rotate(30 256 256)"/>
+
+    <!-- Cardinal Astrolabe Star Glints (N, S, E, W) -->
+    <!-- North -->
+    <path d="M256 80 L260.5 91.5 L272 96 L260.5 100.5 L256 112 L251.5 100.5 L240 96 L251.5 91.5 Z" fill="#FEF3C7"/>
+    <!-- South -->
+    <path d="M256 400 L260.5 411.5 L272 416 L260.5 420.5 L256 432 L251.5 420.5 L240 416 L251.5 411.5 Z" fill="#FDE68A" opacity="0.92"/>
+    <!-- West -->
+    <path d="M96 244 L99.5 252.5 L108 256 L99.5 259.5 L96 268 L92.5 259.5 L84 256 L92.5 252.5 Z" fill="#FDE68A" opacity="0.90"/>
+    <!-- East -->
+    <path d="M416 244 L419.5 252.5 L428 256 L419.5 259.5 L416 268 L412.5 259.5 L404 256 L412.5 252.5 Z" fill="#FDE68A" opacity="0.90"/>
+
+    <!-- Orbital Gold Nodes -->
+    <circle cx="114" cy="184" r="5.2" fill="#FEF3C7"/>
+    <circle cx="114" cy="184" r="9.5" fill="#FDE68A" opacity="0.22"/>
+    <circle cx="398" cy="328" r="5.2" fill="#FCD34D"/>
+    <circle cx="398" cy="328" r="9.5" fill="#F59E0B" opacity="0.22"/>
+
+    <!-- Central Faceted Aether Crystal Prism -->
+    <g>
+      <!-- Outer soft crystal outline shadow -->
+      <polygon points="256,112 322,202 322,310 256,400 190,310 190,202" fill="#020617" opacity="0.38" transform="translate(0, 8)"/>
+
+      <!-- Upper Left Outer Facet -->
+      <polygon points="256,112 190,202 224,214 256,154" fill="url(#facetTopLeft)"/>
+      <!-- Upper Right Outer Facet -->
+      <polygon points="256,112 322,202 288,214 256,154" fill="url(#facetTopRight)"/>
+
+      <!-- Mid Left Outer Facet -->
+      <polygon points="190,202 190,310 224,298 224,214" fill="url(#facetMidLeft)"/>
+      <!-- Mid Right Outer Facet -->
+      <polygon points="322,202 322,310 288,298 288,214" fill="url(#facetMidRight)"/>
+
+      <!-- Bottom Left Outer Facet -->
+      <polygon points="190,310 256,400 256,358 224,298" fill="url(#facetBotLeft)"/>
+      <!-- Bottom Right Outer Facet -->
+      <polygon points="322,310 256,400 256,358 288,298" fill="url(#facetBotRight)"/>
+
+      <!-- Inner Crystal Core Table (Top Half + Bottom Half) -->
+      <polygon points="256,154 288,214 256,256 224,214" fill="url(#coreFacetTop)"/>
+      <polygon points="224,214 256,256 224,298" fill="#7DD3FC" opacity="0.86"/>
+      <polygon points="288,214 288,298 256,256" fill="#0EA5E9" opacity="0.88"/>
+      <polygon points="256,256 288,298 256,358 224,298" fill="url(#coreFacetBot)"/>
+
+      <!-- Crisp Specular Bevel Lines -->
+      <polyline points="256,112 256,154 224,214 190,202" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-opacity="0.72" stroke-linejoin="round"/>
+      <polyline points="256,154 288,214 322,202" fill="none" stroke="#E0F2FE" stroke-width="1.5" stroke-opacity="0.58" stroke-linejoin="round"/>
+      <polyline points="224,214 256,256 288,214" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-opacity="0.75" stroke-linejoin="round"/>
+      <polyline points="224,214 224,298 256,358 288,298 288,214" fill="none" stroke="#BAE6FD" stroke-width="1.3" stroke-opacity="0.48" stroke-linejoin="round"/>
+      <line x1="256" y1="256" x2="256" y2="358" stroke="#E0F2FE" stroke-width="1.3" stroke-opacity="0.45"/>
+
+      <!-- Outer Crystal Rim -->
+      <polygon points="256,112 322,202 322,310 256,400 190,310 190,202" fill="none" stroke="#E0F2FE" stroke-width="2.0" stroke-opacity="0.65" stroke-linejoin="round"/>
+
+      <!-- Luminous Inner Heart Glint -->
+      <circle cx="256" cy="236" r="42" fill="url(#coreSpark)"/>
+      <path d="M256 218 L259.2 232.8 L274 236 L259.2 239.2 L256 254 L252.8 239.2 L238 236 L252.8 232.8 Z" fill="#FFFFFF" opacity="0.96"/>
+    </g>
+  </g>
+
+  <!-- Outer Squircle Glass Rim Stroke -->
+  <rect x="29" y="29" width="454" height="454" rx="105" ry="105" fill="none" stroke="url(#rimGrad)" stroke-width="2.5"/>
+</svg>

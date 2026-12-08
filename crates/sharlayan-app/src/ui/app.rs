@@ -215,6 +215,33 @@ fn default_home_game_bin_path() -> PathBuf {
         .join(".sharlayan/game_bin")
 }
 
+const SHARLAYAN_APP_ICON_SVG: &[u8] = include_bytes!("../../assets/icons/sharlayan.svg");
+
+fn load_sharlayan_window_icon() -> Option<window::Icon> {
+    const ICON_PX: u32 = 128;
+    let tree =
+        resvg::usvg::Tree::from_data(SHARLAYAN_APP_ICON_SVG, &resvg::usvg::Options::default())
+            .ok()?;
+    let size = tree.size();
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(ICON_PX, ICON_PX)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(
+        ICON_PX as f32 / size.width().max(1.0),
+        ICON_PX as f32 / size.height().max(1.0),
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // Convert premultiplied RGBA from tiny-skia into straight RGBA for X11/Wayland window icons.
+    let mut rgba = Vec::with_capacity((ICON_PX * ICON_PX * 4) as usize);
+    for px in pixmap.pixels() {
+        let c = px.demultiply();
+        rgba.push(c.red());
+        rgba.push(c.green());
+        rgba.push(c.blue());
+        rgba.push(c.alpha());
+    }
+    window::icon::from_rgba(rgba, ICON_PX, ICON_PX).ok()
+}
+
 /// Runs a single GUI window instance and returns [`GuiExitDecision`] once closed or launching game.
 pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String> {
     let shared_decision = Arc::new(Mutex::new(GuiExitDecision::QuitLauncher));
@@ -227,6 +254,11 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
         // `compute_canvas_window_scale` fits `960x540` proportionally to any viewport size.
         min_size: None,
         decorations: false,
+        icon: load_sharlayan_window_icon(),
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "sharlayan".to_string(),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -3303,7 +3335,7 @@ impl SharlayanGuiApp {
                 let url = match idx {
                     0 => "https://github.com/Astrian/sharlayan",
                     1 => "https://github.com/Astrian/sharlayan/blob/main/README.md",
-                    2 => "https://github.com/Astrian/sharlayan/blob/main/LICENSE",
+                    2 => "https://github.com/Astrian/sharlayan/blob/main/UNLICENSE",
                     3 => "https://ff.web.sdo.com/",
                     4 => "https://ff14risingstones.web.sdo.com/pc/index.html#/post",
                     5 => "https://ff.web.sdo.com/web8/index.html#/newstab/newscont/217463",
