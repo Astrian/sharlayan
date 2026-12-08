@@ -77,6 +77,16 @@ impl PrefCategory {
     }
 }
 
+/// Embedded 5-piece Steam Library custom artwork exported from Figma (`marketing assets` `205:7463`).
+pub const EMBEDDED_STEAM_GRID_ARTWORK: sharlayan_core::steam_shortcut::SteamGridArtwork<'static> =
+    sharlayan_core::steam_shortcut::SteamGridArtwork {
+        icon_png: include_bytes!("../../../assets/steam-grid/icon.png"),
+        header_png: include_bytes!("../../../assets/steam-grid/header.png"),
+        capsule_png: include_bytes!("../../../assets/steam-grid/capsule.png"),
+        hero_png: include_bytes!("../../../assets/steam-grid/hero.png"),
+        logo_png: include_bytes!("../../../assets/steam-grid/logo.png"),
+    };
+
 /// Active popup `Context menu` (`181:349` / `188:6911`) on the Preferences page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrefContextMenuKind {
@@ -88,6 +98,7 @@ pub enum PrefContextMenuKind {
     ProtonVersion,
     EntryDataCenter,
     GameRepair,
+    SteamShortcut,
     ControllerStyle,
 }
 
@@ -356,8 +367,17 @@ pub enum UiMessage {
     ReinstallKeyPressed(ReinstallChallengeKey),
     CustomStoragePathInputChanged(String),
     SubmitCustomStoragePathModal,
+    SteamShortcutRowPressed,
+    LauncherUpdateActionPressed,
+    ToggleAutoCheckLauncherUpdate,
 
     // --- Background Async Completions ---
+    SteamShortcutInstallFinished(Result<String, String>),
+    LauncherUpdateChecked {
+        res: Result<crate::self_update::UpdateCheckOutcome, String>,
+        manual: bool,
+    },
+    SelfUpdateApplyFinished(Result<PathBuf, String>),
     MDefBackgroundLoaded(Option<Box<crate::ui::mica::LoadedWallpaperMicaBundle>>),
     WallpaperThumbLoaded {
         slot_idx: usize,

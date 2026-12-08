@@ -58,6 +58,8 @@ pub enum ContextMenuAction {
     RunFastVerify,
     RunDeepRepair,
     OpenReinstallModal,
+    ConfirmSteamShortcutWithRestart,
+    ConfirmSteamShortcutDirectWrite,
     SelectControllerStyle(ControllerPromptStyle),
 }
 
@@ -96,6 +98,12 @@ pub struct PreferencesTabProps<'a> {
     pub proton_display_label: &'a str,
     pub proton_repairing: bool,
     pub selected_dc_name: &'a str,
+    pub steam_shortcut_label: &'a str,
+    pub steam_shortcut_busy: bool,
+    pub launcher_update_row_title: String,
+    pub launcher_update_right_label: String,
+    pub launcher_update_busy: bool,
+    pub auto_check_launcher_update: bool,
     pub controller_style: ControllerPromptStyle,
     pub wallpaper_thumbs: &'a [Option<image::Handle>; 8],
     pub selected_wallpaper_slot: usize,
@@ -105,7 +113,7 @@ pub struct PreferencesTabProps<'a> {
 /// Authoritative interactive `FocusId::PrefItem(idx)` count per category, shared with `app.rs` & `focus.rs`.
 pub fn pref_item_count_for_category(cat: PrefCategory, is_sdcard_target: bool) -> usize {
     match cat {
-        PrefCategory::GameAndEnv => 7,
+        PrefCategory::GameAndEnv => 8,
         PrefCategory::NetworkAndUpdate => {
             if is_sdcard_target {
                 2
@@ -114,7 +122,7 @@ pub fn pref_item_count_for_category(cat: PrefCategory, is_sdcard_target: bool) -
             }
         }
         PrefCategory::Personalization => 1,
-        PrefCategory::Information => 7,
+        PrefCategory::Information => 9,
     }
 }
 
@@ -408,6 +416,25 @@ fn view_cat_game_and_env<'a>(
     .spacing(2.0)
     .width(Length::Fill);
 
+    let steam_shortcut_row: Element<'a, UiMessage> = if props.steam_shortcut_busy {
+        view_disabled_pref_text_row(p, props.focus, 7, "添加到 Steam 游戏库", "正在写入")
+    } else {
+        let right_widget = if props.steam_shortcut_label.is_empty() {
+            PrefRightWidget::ActionArrow
+        } else {
+            PrefRightWidget::PlainText(props.steam_shortcut_label)
+        };
+        view_interactive_pref_row(
+            p,
+            props.focus,
+            7,
+            "添加到 Steam 游戏库",
+            false,
+            right_widget,
+            UiMessage::SteamShortcutRowPressed,
+        )
+    };
+
     let sec_advanced = column![
         view_section_title(p, props.base_sans_font, "高级"),
         view_section_divider(p),
@@ -430,6 +457,8 @@ fn view_cat_game_and_env<'a>(
             PrefRightWidget::ActionArrow,
             UiMessage::OpenPrefContextMenu(PrefContextMenuKind::GameRepair),
         ),
+        view_section_divider(p),
+        steam_shortcut_row,
         view_section_divider(p),
         view_section_footer(
             p,
@@ -680,22 +709,64 @@ fn view_cat_personalization<'a>(
         .into()
 }
 
-/// Category 3: `关于` (`180:6572`) — 7 interactive external link items (`0..7`).
+/// Category 3: `关于` (`180:6572`) — 9 interactive items (`0..9`): self-update + auto-check + 7 links.
 fn view_cat_information<'a>(
     props: &PreferencesTabProps<'a>,
     p: PaletteTokens,
 ) -> Element<'a, UiMessage> {
     const VERSION_STR: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
+    let update_action_row: Element<'a, UiMessage> = if props.launcher_update_busy {
+        view_disabled_pref_text_row(
+            p,
+            props.focus,
+            0,
+            props.launcher_update_row_title.clone(),
+            props.launcher_update_right_label.clone(),
+        )
+    } else {
+        let right = if props.launcher_update_right_label.is_empty() {
+            PrefRightWidget::ActionArrow
+        } else {
+            PrefRightWidget::OwnedText(props.launcher_update_right_label.clone())
+        };
+        view_interactive_pref_row(
+            p,
+            props.focus,
+            0,
+            props.launcher_update_row_title.clone(),
+            false,
+            right,
+            UiMessage::LauncherUpdateActionPressed,
+        )
+    };
+
+    let auto_check_row = view_interactive_pref_row(
+        p,
+        props.focus,
+        1,
+        "启动时自动检查更新",
+        false,
+        PrefRightWidget::Switch {
+            checked: props.auto_check_launcher_update,
+            enabled: true,
+        },
+        UiMessage::ToggleAutoCheckLauncherUpdate,
+    );
+
     let sec_about = column![
         view_section_title(p, props.base_sans_font, "关于 SHARLAYAN"),
         view_section_divider(p),
         view_static_pref_row(p, "版本", VERSION_STR),
         view_section_divider(p),
+        update_action_row,
+        view_section_divider(p),
+        auto_check_row,
+        view_section_divider(p),
         view_interactive_pref_row(
             p,
             props.focus,
-            0,
+            2,
             "GitHub 仓库",
             false,
             PrefRightWidget::ActionArrow,
@@ -705,7 +776,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            1,
+            3,
             "使用前须知与帮助文档",
             false,
             PrefRightWidget::ActionArrow,
@@ -717,7 +788,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            2,
+            4,
             "开源许可协议（Unlicense）",
             false,
             PrefRightWidget::ActionArrow,
@@ -740,7 +811,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            3,
+            5,
             "国服官方网站",
             false,
             PrefRightWidget::ActionArrow,
@@ -750,7 +821,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            4,
+            6,
             "石之家官方社区",
             false,
             PrefRightWidget::ActionArrow,
@@ -762,7 +833,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            5,
+            7,
             "最终幻想 XIV 用户协议",
             false,
             PrefRightWidget::ActionArrow,
@@ -774,7 +845,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            6,
+            8,
             "哔哩哔哩",
             false,
             PrefRightWidget::ActionArrow,
@@ -797,6 +868,7 @@ fn view_cat_information<'a>(
 
 enum PrefRightWidget<'a> {
     PlainText(&'a str),
+    OwnedText(String),
     ActionArrow,
     Switch { checked: bool, enabled: bool },
 }
@@ -873,8 +945,8 @@ fn view_disabled_pref_text_row<'a>(
     p: PaletteTokens,
     current_focus: FocusId,
     item_idx: usize,
-    title: &'static str,
-    status_label: &'a str,
+    title: impl Into<std::borrow::Cow<'a, str>>,
+    status_label: impl Into<std::borrow::Cow<'a, str>>,
 ) -> Element<'a, UiMessage> {
     let focused = current_focus == FocusId::PrefItem(item_idx);
     let dim_title = Color {
@@ -887,9 +959,9 @@ fn view_disabled_pref_text_row<'a>(
     };
     let inner = container(
         row![
-            text(title).size(FONT_NEWS).color(dim_title),
+            text(title.into()).size(FONT_NEWS).color(dim_title),
             horizontal_space(),
-            text(status_label).size(FONT_NEWS).color(dim_val),
+            text(status_label.into()).size(FONT_NEWS).color(dim_val),
         ]
         .align_y(Alignment::Center)
         .width(Length::Fill)
@@ -931,7 +1003,7 @@ fn view_interactive_pref_row<'a>(
     p: PaletteTokens,
     current_focus: FocusId,
     item_idx: usize,
-    title: &'static str,
+    title: impl Into<std::borrow::Cow<'a, str>>,
     dangerous: bool,
     right: PrefRightWidget<'a>,
     on_press: UiMessage,
@@ -941,6 +1013,7 @@ fn view_interactive_pref_row<'a>(
 
     let right_el: Element<'a, UiMessage> = match right {
         PrefRightWidget::PlainText(val) => text(val).size(FONT_NEWS).color(p.text_muted).into(),
+        PrefRightWidget::OwnedText(val) => text(val).size(FONT_NEWS).color(p.text_muted).into(),
         PrefRightWidget::ActionArrow => {
             svg_icon(SvgIcon::ArrowRightLine, 18.0, 18.0, Some(p.text_muted))
         }
@@ -949,7 +1022,7 @@ fn view_interactive_pref_row<'a>(
 
     let btn = button(
         row![
-            text(title).size(FONT_NEWS).color(title_color),
+            text(title.into()).size(FONT_NEWS).color(title_color),
             horizontal_space(),
             right_el,
         ]

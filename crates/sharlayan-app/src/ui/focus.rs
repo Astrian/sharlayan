@@ -601,12 +601,11 @@ mod tests {
             for can_launch_action in [false, true] {
                 for progress_bento_visible in [false, true] {
                     for active_pref_cat in pref_cats {
-                        let pref_item_count = match active_pref_cat {
-                            PrefCategory::GameAndEnv => 4,
-                            PrefCategory::NetworkAndUpdate => 2,
-                            PrefCategory::Personalization => 1,
-                            PrefCategory::Information => 7,
-                        };
+                        let pref_item_count =
+                            crate::ui::views::preferences::pref_item_count_for_category(
+                                active_pref_cat,
+                                true,
+                            );
                         let ctx = DashboardFocusCtx {
                             active_tab,
                             can_launch_action,

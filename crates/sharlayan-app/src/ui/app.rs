@@ -49,7 +49,8 @@ use sharlayan_cn::updater::{
 };
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::browser::{
-    open_external_url, open_steam_onscreen_keyboard, try_pick_directory_native,
+    is_gamescope_compositor, open_external_url, open_steam_onscreen_keyboard,
+    try_pick_directory_native,
 };
 use sharlayan_core::config::{ControllerPromptStyle, LauncherConfig, SavedAuthSession};
 use sharlayan_core::proton::{
@@ -57,6 +58,11 @@ use sharlayan_core::proton::{
     discover_all_installed_protons, discover_proton_with_preference,
 };
 use sharlayan_core::region::{DataCenterRoute, RegionProvider, SensitiveTicket};
+use sharlayan_core::steam_shortcut::{
+    detect_steam_shortcut_status, graceful_shutdown_steam_and_wait,
+    install_sharlayan_steam_shortcut, is_steam_client_running, relaunch_steam_background,
+    SteamShortcutStatus,
+};
 use sharlayan_core::storage::{
     detect_storage_kind, discover_external_cn_game_dirs, discover_partition_volumes,
     format_free_space_gb, statvfs_free_bytes, IoSchedulePolicy, StorageKind,
@@ -68,6 +74,10 @@ use sharlayan_lan_auth::{
 };
 use zeroize::Zeroize;
 
+use crate::self_update::{
+    check_for_launcher_update, download_and_apply_self_update, ReleaseUpdateCandidate,
+    UpdateCheckOutcome,
+};
 use crate::ui::focus::{
     bottom_bar_trigger_jump, entry_focus_for_upper_tab, next_dashboard_focus, next_login_focus,
     DashboardFocusCtx, DashboardTab, FocusDir, FocusId, LocalWizardStep, LoginRailItem,
@@ -97,6 +107,7 @@ use crate::ui::views::preferences::{
 use crate::ui::views::{
     set_svg_raster_scale, LocalAccountStepOutcome, LocalPasswordStepOutcome, PrefCategory,
     PrefContextMenuKind, ProgressBentoState, ReinstallChallengeKey, UiMessage,
+    EMBEDDED_STEAM_GRID_ARTWORK,
 };
 
 const QUIT_HOLD_DURATION: Duration = Duration::from_millis(900);
@@ -113,6 +124,9 @@ pub struct GuiLaunchConfig {
 #[derive(Debug)]
 pub enum GuiExitDecision {
     QuitLauncher,
+    RestartLauncher {
+        exec_path: PathBuf,
+    },
     LaunchGame {
         area_id: String,
         ticket: SensitiveTicket,
@@ -154,6 +168,15 @@ enum MigrationWorkerMsg {
         bytes_per_sec: f64,
     },
     Finished(Result<(PathBuf, String), String>),
+}
+
+enum SelfUpdateWorkerMsg {
+    Progress {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        bytes_per_sec: f64,
+    },
+    Finished(Result<PathBuf, String>),
 }
 
 fn detect_system_cjk_sans_font() -> Font {
@@ -418,6 +441,14 @@ struct SharlayanGuiApp {
     proton_repairing: bool,
     verify_running: bool,
     verify_deep_mode: bool,
+    steam_shortcut_status: SteamShortcutStatus,
+    steam_shortcut_busy: bool,
+    self_update_checking: bool,
+    self_update_applying: bool,
+    self_update_rx: Option<mpsc::Receiver<SelfUpdateWorkerMsg>>,
+    self_update_progress: Option<(f32, String, String)>,
+    self_update_checked_once: bool,
+    available_self_update: Option<ReleaseUpdateCandidate>,
     modal_pulse_tick: u32,
     wallpaper_items: Vec<CnBannerItem>,
     wallpaper_thumbs: [Option<image::Handle>; 8],
@@ -631,13 +662,23 @@ impl SharlayanGuiApp {
             proton_repairing: false,
             verify_running: false,
             verify_deep_mode: false,
+            steam_shortcut_status: SteamShortcutStatus::NoSteamUserdata,
+            steam_shortcut_busy: false,
+            self_update_checking: false,
+            self_update_applying: false,
+            self_update_rx: None,
+            self_update_progress: None,
+            self_update_checked_once: false,
+            available_self_update: None,
             modal_pulse_tick: 0,
             wallpaper_items: Vec::new(),
             wallpaper_thumbs: std::array::from_fn(|_| None),
             selected_wallpaper_slot: 0,
         };
         app.refresh_storage_telemetry();
+        app.refresh_steam_shortcut_telemetry();
 
+        let auto_check_on_boot = app.launcher_cfg.auto_check_launcher_update;
         let mut tasks = vec![
             spawn_m_def_bg_task(
                 client_root.clone(),
@@ -646,6 +687,13 @@ impl SharlayanGuiApp {
             ),
             spawn_bootstrap_task(client_root.filter(|p| is_valid_cn_client_root(p))),
         ];
+        if auto_check_on_boot {
+            app.self_update_checking = true;
+            tasks.push(perform_blocking(
+                check_for_launcher_update,
+                |res| UiMessage::LauncherUpdateChecked { res, manual: false },
+            ));
+        }
         // Ensure slot 0 (`m_def.jpg`) thumbnail loads even if startup wallpaper is a custom `bg*` key
         if wallpaper_key_for_bg
             .as_deref()
@@ -756,8 +804,65 @@ impl SharlayanGuiApp {
             .unwrap_or("自动")
     }
 
+    fn refresh_steam_shortcut_telemetry(&mut self) {
+        self.steam_shortcut_status =
+            detect_steam_shortcut_status(self.launcher_cfg.steam_root_path.as_deref());
+    }
+
+    fn steam_shortcut_right_label(&self) -> &'static str {
+        match self.steam_shortcut_status {
+            SteamShortcutStatus::NoSteamUserdata => "未检测到 Steam",
+            SteamShortcutStatus::NotAdded { .. } => "",
+            SteamShortcutStatus::Added {
+                exe_matches_current: true,
+                ..
+            } => "已添加",
+            SteamShortcutStatus::Added {
+                exe_matches_current: false,
+                ..
+            } => "路径待同步",
+        }
+    }
+
+    fn launcher_update_row_labels(&self) -> (String, String, bool) {
+        if self.self_update_applying {
+            let title = match self.available_self_update {
+                Some(ref c) => format!("更新至 v{}", c.version),
+                None => "更新启动器".to_string(),
+            };
+            return (title, "正在更新".to_string(), true);
+        }
+        if self.self_update_checking {
+            return ("检查启动器更新".to_string(), "正在检查".to_string(), true);
+        }
+        if let Some(ref cand) = self.available_self_update {
+            if cand.install_mode.can_self_update_in_place() {
+                return (
+                    format!("更新至 v{}", cand.version),
+                    "立即更新".to_string(),
+                    false,
+                );
+            }
+            return (
+                format!("发现新版本 v{}", cand.version),
+                "前往下载".to_string(),
+                false,
+            );
+        }
+        let right = if self.self_update_checked_once {
+            "已是最新".to_string()
+        } else {
+            String::new()
+        };
+        ("检查启动器更新".to_string(), right, false)
+    }
+
     fn has_blocking_task_modal(&self) -> bool {
-        self.storage_migrating || self.proton_repairing || self.verify_running
+        self.storage_migrating
+            || self.proton_repairing
+            || self.verify_running
+            || self.steam_shortcut_busy
+            || self.self_update_applying
     }
 
     fn has_critical_background_task(&self) -> bool {
@@ -1472,6 +1577,44 @@ impl SharlayanGuiApp {
                 });
             }
 
+            PrefContextMenuKind::SteamShortcut => {
+                let steam_running = is_steam_client_running();
+                if steam_running && !is_gamescope_compositor() {
+                    title = Some("检测到 Steam 客户端正在运行".to_string());
+                    items.push(PrefContextMenuItem {
+                        section_header_above: None,
+                        divider_above: false,
+                        label: "安全重启 Steam 并添加".to_string(),
+                        sublabel: Some(
+                            "自动关闭 Steam 后写入快捷方式与全套封面，并重新启动 Steam".to_string(),
+                        ),
+                        checked: false,
+                        dangerous: false,
+                        action: ContextMenuAction::ConfirmSteamShortcutWithRestart,
+                    });
+                    items.push(PrefContextMenuItem {
+                        section_header_above: None,
+                        divider_above: false,
+                        label: "仅写入文件（稍后手动重启 Steam）".to_string(),
+                        sublabel: None,
+                        checked: false,
+                        dangerous: false,
+                        action: ContextMenuAction::ConfirmSteamShortcutDirectWrite,
+                    });
+                } else {
+                    title = Some("Steam 游戏库快捷方式".to_string());
+                    items.push(PrefContextMenuItem {
+                        section_header_above: None,
+                        divider_above: false,
+                        label: "同步快捷方式路径与全套封面".to_string(),
+                        sublabel: Some("更新 shortcuts.vdf 与五件套库艺术作品".to_string()),
+                        checked: false,
+                        dangerous: false,
+                        action: ContextMenuAction::ConfirmSteamShortcutDirectWrite,
+                    });
+                }
+            }
+
             PrefContextMenuKind::ControllerStyle => {
                 let current = self.controller_style();
                 for style in [
@@ -1653,6 +1796,12 @@ impl SharlayanGuiApp {
             }),
             ContextMenuAction::OpenReinstallModal => {
                 self.update(UiMessage::OpenReinstallConfirmModal)
+            }
+            ContextMenuAction::ConfirmSteamShortcutWithRestart => {
+                self.start_steam_shortcut_install_task(true)
+            }
+            ContextMenuAction::ConfirmSteamShortcutDirectWrite => {
+                self.start_steam_shortcut_install_task(false)
             }
             ContextMenuAction::SelectControllerStyle(style) => {
                 self.launcher_cfg.controller_prompt_style = Some(style);
@@ -2295,8 +2444,72 @@ impl SharlayanGuiApp {
                 let switch_task = self.handle_storage_target_choice(expanded, label);
                 Task::batch([unfocus_all_text_inputs(), switch_task])
             }
+            UiMessage::SteamShortcutRowPressed => self.handle_steam_shortcut_row_pressed(),
+            UiMessage::LauncherUpdateActionPressed => self.handle_launcher_update_action_pressed(),
+            UiMessage::ToggleAutoCheckLauncherUpdate => {
+                self.launcher_cfg.auto_check_launcher_update =
+                    !self.launcher_cfg.auto_check_launcher_update;
+                self.save_config();
+                Task::none()
+            }
 
             // --- Async Completions ---
+            UiMessage::SteamShortcutInstallFinished(res) => {
+                self.steam_shortcut_busy = false;
+                self.refresh_steam_shortcut_telemetry();
+                match res {
+                    Ok(msg) => self.verify_banner = msg,
+                    Err(err) => self.verify_banner = format!("添加到 Steam 游戏库失败: {err}"),
+                }
+                Task::none()
+            }
+            UiMessage::LauncherUpdateChecked { res, manual } => {
+                self.self_update_checking = false;
+                match res {
+                    Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
+                        self.self_update_checked_once = true;
+                        self.available_self_update = None;
+                        if manual {
+                            self.verify_banner =
+                                format!("✓ Sharlayan 当前已是最新版本 (v{current_version})");
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UpdateAvailable(cand)) => {
+                        self.self_update_checked_once = true;
+                        let ver = cand.version.clone();
+                        self.available_self_update = Some(cand);
+                        if manual {
+                            self.verify_banner =
+                                format!("发现新版本 v{ver}，再次点击即可开始自动更新。");
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.verify_banner = err;
+                        }
+                    }
+                }
+                Task::none()
+            }
+            UiMessage::SelfUpdateApplyFinished(res) => {
+                self.self_update_applying = false;
+                self.self_update_rx = None;
+                self.self_update_progress = None;
+                match res {
+                    Ok(exec_path) => {
+                        self.stop_lan_session();
+                        self.cancel_local_push_if_any();
+                        if let Ok(mut guard) = self.decision_sink.lock() {
+                            *guard = GuiExitDecision::RestartLauncher { exec_path };
+                        }
+                        return iced::exit();
+                    }
+                    Err(err) => {
+                        self.verify_banner = format!("自动更新失败: {err}");
+                    }
+                }
+                Task::none()
+            }
             UiMessage::MDefBackgroundLoaded(opt_bundle) => {
                 if let Some(bundle) = opt_bundle {
                     let bundle = *bundle;
@@ -2885,6 +3098,37 @@ impl SharlayanGuiApp {
             tasks.push(self.update(UiMessage::StorageMigrationFinished(res)));
         }
 
+        // 0c. Poll background self-update download & atomic replacement channel
+        let mut self_upd_done: Option<Result<PathBuf, String>> = None;
+        let mut latest_self_upd_prog: Option<(u64, u64, f64)> = None;
+        if let Some(ref rx) = self.self_update_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    SelfUpdateWorkerMsg::Progress {
+                        downloaded_bytes,
+                        total_bytes,
+                        bytes_per_sec,
+                    } => latest_self_upd_prog = Some((downloaded_bytes, total_bytes, bytes_per_sec)),
+                    SelfUpdateWorkerMsg::Finished(res) => self_upd_done = Some(res),
+                }
+            }
+        }
+        if let Some((dl, tot, bps)) = latest_self_upd_prog {
+            let ratio = if tot > 0 {
+                (dl as f64 / tot as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            self.self_update_progress = Some((
+                ratio,
+                format_bento_bytes_and_speed(dl, tot, bps),
+                format_bento_eta(dl, tot, bps),
+            ));
+        }
+        if let Some(res) = self_upd_done {
+            tasks.push(self.update(UiMessage::SelfUpdateApplyFinished(res)));
+        }
+
         if self.scale_sync_ticks_remaining > 0 {
             self.scale_sync_ticks_remaining -= 1;
             tasks.push(window::get_latest().and_then(query_window_metrics_task));
@@ -3319,6 +3563,13 @@ impl SharlayanGuiApp {
                 6 => self.update(UiMessage::OpenPrefContextMenu(
                     PrefContextMenuKind::GameRepair,
                 )),
+                7 => {
+                    if self.steam_shortcut_busy {
+                        Task::none()
+                    } else {
+                        self.update(UiMessage::SteamShortcutRowPressed)
+                    }
+                }
                 _ => Task::none(),
             },
             PrefCategory::NetworkAndUpdate => match idx {
@@ -3332,19 +3583,29 @@ impl SharlayanGuiApp {
                 )),
                 _ => Task::none(),
             },
-            PrefCategory::Information => {
-                let url = match idx {
-                    0 => "https://github.com/Astrian/sharlayan",
-                    1 => "https://github.com/Astrian/sharlayan/blob/main/README.md",
-                    2 => "https://github.com/Astrian/sharlayan/blob/main/UNLICENSE",
-                    3 => "https://ff.web.sdo.com/",
-                    4 => "https://ff14risingstones.web.sdo.com/pc/index.html#/post",
-                    5 => "https://ff.web.sdo.com/web8/index.html#/newstab/newscont/217463",
-                    6 => "https://space.bilibili.com/6655514",
-                    _ => return Task::none(),
-                };
-                self.update(UiMessage::OpenExternalUrl(url.to_string()))
-            }
+            PrefCategory::Information => match idx {
+                0 => {
+                    if self.self_update_checking || self.self_update_applying {
+                        Task::none()
+                    } else {
+                        self.update(UiMessage::LauncherUpdateActionPressed)
+                    }
+                }
+                1 => self.update(UiMessage::ToggleAutoCheckLauncherUpdate),
+                other => {
+                    let url = match other {
+                        2 => "https://github.com/Astrian/sharlayan",
+                        3 => "https://github.com/Astrian/sharlayan/blob/main/README.md",
+                        4 => "https://github.com/Astrian/sharlayan/blob/main/UNLICENSE",
+                        5 => "https://ff.web.sdo.com/",
+                        6 => "https://ff14risingstones.web.sdo.com/pc/index.html#/post",
+                        7 => "https://ff.web.sdo.com/web8/index.html#/newstab/newscont/217463",
+                        8 => "https://space.bilibili.com/6655514",
+                        _ => return Task::none(),
+                    };
+                    self.update(UiMessage::OpenExternalUrl(url.to_string()))
+                }
+            },
         }
     }
 
@@ -3523,6 +3784,126 @@ impl SharlayanGuiApp {
 
             LocalWizardStep::DaoyuPushConfirm | LocalWizardStep::BlockedRiskControl => Task::none(),
         }
+    }
+
+    fn handle_steam_shortcut_row_pressed(&mut self) -> Task<UiMessage> {
+        if self.steam_shortcut_busy {
+            return Task::none();
+        }
+        self.refresh_steam_shortcut_telemetry();
+        if matches!(self.steam_shortcut_status, SteamShortcutStatus::NoSteamUserdata) {
+            self.verify_banner = "未在当前系统中检测到已登录过的 Steam 用户目录 (userdata)。".to_string();
+            return Task::none();
+        }
+
+        // Under Steam Gaming Mode (`gamescope`), NEVER invoke `steam -shutdown` (it terminates gamescope!).
+        if is_gamescope_compositor() {
+            return match self.steam_shortcut_status {
+                SteamShortcutStatus::Added {
+                    exe_matches_current: true,
+                    ..
+                } => self.start_steam_shortcut_install_task(false),
+                _ => {
+                    self.verify_banner =
+                        "当前处于 Steam 游戏模式，请切换至桌面模式添加快捷方式（避免中断当前会话）。"
+                            .to_string();
+                    Task::none()
+                }
+            };
+        }
+
+        if is_steam_client_running()
+            || matches!(
+                self.steam_shortcut_status,
+                SteamShortcutStatus::Added {
+                    exe_matches_current: true,
+                    ..
+                }
+            )
+        {
+            return self.update(UiMessage::OpenPrefContextMenu(
+                PrefContextMenuKind::SteamShortcut,
+            ));
+        }
+
+        self.start_steam_shortcut_install_task(false)
+    }
+
+    fn start_steam_shortcut_install_task(&mut self, restart_steam: bool) -> Task<UiMessage> {
+        if self.steam_shortcut_busy {
+            return Task::none();
+        }
+        self.steam_shortcut_busy = true;
+        let steam_root = self.launcher_cfg.steam_root_path.clone();
+
+        perform_blocking(
+            move || {
+                let was_running = is_steam_client_running();
+                if was_running && restart_steam && !is_gamescope_compositor() {
+                    graceful_shutdown_steam_and_wait(Duration::from_secs(18))?;
+                }
+                let out = install_sharlayan_steam_shortcut(
+                    steam_root.as_deref(),
+                    &EMBEDDED_STEAM_GRID_ARTWORK,
+                )?;
+                if was_running && restart_steam && !is_gamescope_compositor() {
+                    relaunch_steam_background();
+                }
+                if out.was_updated_in_place {
+                    Ok(format!(
+                        "✓ 已同步 Steam 游戏库快捷方式路径与五件套封面 (AppID={})",
+                        out.app_id
+                    ))
+                } else {
+                    Ok(format!(
+                        "✓ 已将 Sharlayan 与五件套封面添加至 Steam 游戏库 (AppID={})",
+                        out.app_id
+                    ))
+                }
+            },
+            UiMessage::SteamShortcutInstallFinished,
+        )
+    }
+
+    fn handle_launcher_update_action_pressed(&mut self) -> Task<UiMessage> {
+        if self.self_update_checking || self.self_update_applying {
+            return Task::none();
+        }
+        if let Some(cand) = self.available_self_update.clone() {
+            if !cand.install_mode.can_self_update_in_place() {
+                return self.update(UiMessage::OpenExternalUrl(cand.html_url));
+            }
+            return self.start_self_update_apply_task(cand);
+        }
+        self.self_update_checking = true;
+        perform_blocking(
+            check_for_launcher_update,
+            |res| UiMessage::LauncherUpdateChecked { res, manual: true },
+        )
+    }
+
+    fn start_self_update_apply_task(&mut self, cand: ReleaseUpdateCandidate) -> Task<UiMessage> {
+        if self.self_update_applying || self.has_critical_background_task() {
+            return Task::none();
+        }
+        let (tx, rx) = mpsc::channel::<SelfUpdateWorkerMsg>();
+        self.self_update_applying = true;
+        self.self_update_rx = Some(rx);
+        self.self_update_progress = None;
+
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let res = download_and_apply_self_update(&cand, move |dl, tot, bps| {
+                let _ = tx_prog.send(SelfUpdateWorkerMsg::Progress {
+                    downloaded_bytes: dl,
+                    total_bytes: tot,
+                    bytes_per_sec: bps,
+                });
+            });
+            let _ = tx.send(SelfUpdateWorkerMsg::Finished(res));
+        });
+
+        Task::none()
     }
 
     fn start_proton_prefix_repair_task(&mut self) -> Task<UiMessage> {
@@ -3789,6 +4170,9 @@ impl SharlayanGuiApp {
                 .width(Length::Fixed(0.0))
                 .height(Length::Fixed(0.0));
 
+                let steam_shortcut_label = self.steam_shortcut_right_label();
+                let (upd_row_title, upd_right_label, upd_busy) = self.launcher_update_row_labels();
+
                 let foreground = column![
                     hidden_sentinel,
                     view_upper_content(DashboardUpperProps {
@@ -3824,6 +4208,12 @@ impl SharlayanGuiApp {
                             proton_display_label: proton_label,
                             proton_repairing: self.proton_repairing,
                             selected_dc_name: self.selected_area_name(),
+                            steam_shortcut_label,
+                            steam_shortcut_busy: self.steam_shortcut_busy,
+                            launcher_update_row_title: upd_row_title,
+                            launcher_update_right_label: upd_right_label,
+                            launcher_update_busy: upd_busy,
+                            auto_check_launcher_update: self.launcher_cfg.auto_check_launcher_update,
                             controller_style,
                             wallpaper_thumbs: &self.wallpaper_thumbs,
                             selected_wallpaper_slot: self.selected_wallpaper_slot,
@@ -3893,7 +4283,36 @@ impl SharlayanGuiApp {
                 }
                 if self.has_blocking_task_modal() {
                     let pulse_phase = (self.modal_pulse_tick as f32) * 0.08;
-                    let (title, detail, ratio, left_txt, right_txt) = if self.storage_migrating {
+                    let (title, detail, ratio, left_txt, right_txt) = if self.self_update_applying
+                    {
+                        let ver = self
+                            .available_self_update
+                            .as_ref()
+                            .map(|c| c.version.as_str())
+                            .unwrap_or("新版本");
+                        let detail =
+                            format!("正在下载并校验 Sharlayan v{ver}，更新完成后将自动重启启动器。");
+                        match self.self_update_progress {
+                            Some((r, ref l, ref rt)) => {
+                                ("正在更新 Sharlayan", detail, Some(r), l.clone(), rt.clone())
+                            }
+                            None => (
+                                "正在更新 Sharlayan",
+                                detail,
+                                None,
+                                "正在获取 SHA-256 校验文件并连接下载源...".to_string(),
+                                String::new(),
+                            ),
+                        }
+                    } else if self.steam_shortcut_busy {
+                        (
+                            "正在添加到 Steam 游戏库",
+                            "正在安全同步 shortcuts.vdf 与五件套库艺术作品，请稍候...".to_string(),
+                            None,
+                            "请稍候...".to_string(),
+                            String::new(),
+                        )
+                    } else if self.storage_migrating {
                         let detail = format!("目标位置：{}", self.migration_target_display);
                         match self.migration_progress {
                             Some((r, ref l, ref rt)) => {

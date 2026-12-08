@@ -1,3 +1,4 @@
+pub mod self_update;
 mod ui;
 
 use std::env;
@@ -5,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -28,6 +30,10 @@ use sharlayan_core::proton::{
     discover_proton_with_preference, ProtonInstallation,
 };
 use sharlayan_core::region::{DataCenterRoute, RegionProvider, SensitiveTicket};
+use sharlayan_core::steam_shortcut::{
+    graceful_shutdown_steam_and_wait, install_sharlayan_steam_shortcut, is_steam_client_running,
+    relaunch_steam_background,
+};
 use sharlayan_core::storage::IoSchedulePolicy;
 use sharlayan_core::verify::{FileIssueKind, VerifyIndex, VerifyMode};
 use sharlayan_lan_auth::{
@@ -69,6 +75,8 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         Some("prepare-compat") => cmd_prepare_compat(&args[1..]),
         Some("launch") => cmd_launch(&args[1..]),
         Some("logout") => cmd_logout(),
+        Some("add-to-steam") => cmd_add_to_steam(&args[1..]),
+        Some("self-update") => cmd_self_update(&args[1..]),
         Some("--help") | Some("-h") | Some("help") => {
             print_help();
             Ok(())
@@ -95,6 +103,8 @@ fn print_help() {
     println!("  sharlayan prepare-compat [选项]              只读提取生成兼容 .tlb 并在 Prefix 内编译 SdoComBridge.exe");
     println!("  sharlayan launch [选项]                      命令行模式：认证、COM 凭据交接并拉起 ffxiv_dx11.exe");
     println!("  sharlayan logout                             清除本机 0600 权限保存的盛趣登录态");
+    println!("  sharlayan add-to-steam [--restart-steam]     将 Sharlayan 与全套封面添加至本地 Steam 游戏库");
+    println!("  sharlayan self-update [--check-only]         检查并原子更新 Sharlayan 启动器自身");
     println!();
     println!("通用路径选项:");
     println!("  --compat-data <dir>   指定 STEAM_COMPAT_DATA_PATH (如 .../ff14-cn/compatdata)");
@@ -116,10 +126,26 @@ fn print_help() {
 
 #[derive(Serialize, Deserialize)]
 struct SupervisorHandoffPayload {
+    #[serde(default)]
+    restart_exec_path: Option<PathBuf>,
+    #[serde(default)]
     area_id: String,
+    #[serde(default)]
     ticket: String,
+    #[serde(default)]
     snda_id: String,
+    #[serde(default)]
     account_masked: String,
+}
+
+enum SupervisorNextAction {
+    LaunchGame {
+        area_id: String,
+        ticket: SensitiveTicket,
+    },
+    RestartUpdatedLauncher {
+        exec_path: PathBuf,
+    },
 }
 
 impl Drop for SupervisorHandoffPayload {
@@ -258,17 +284,31 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
             return Err(format!("GUI 窗口进程异常退出 (状态码: {status})"));
         }
 
-        let Some((area_id, ticket)) = handoff_opt else {
+        let Some(next_action) = handoff_opt else {
             // User closed the launcher window normally -> exit back to Steam / Desktop!
             return Ok(());
         };
 
-        // At this point the GUI process has 100% exited:
-        // 0 MB wgpu VRAM, 0 X11/Wayland windows, 0 /dev/input gamepad fds held!
-        if let Err(err) = supervisor_launch_game_blocking(&flags, &area_id, &ticket) {
-            eprintln!("启动游戏遇到错误: {err}");
+        match next_action {
+            SupervisorNextAction::RestartUpdatedLauncher { exec_path } => {
+                // Replace the running Supervisor process image in place via POSIX `execv`
+                // so our PID stays identical under Steam Gaming Mode (`gamescope`)!
+                let orig_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+                let err = Command::new(&exec_path).args(&orig_args).exec();
+                return Err(format!(
+                    "热重启新版本启动器 ({}) 失败: {err}",
+                    exec_path.display()
+                ));
+            }
+            SupervisorNextAction::LaunchGame { area_id, ticket } => {
+                // At this point the GUI process has 100% exited:
+                // 0 MB wgpu VRAM, 0 X11/Wayland windows, 0 /dev/input gamepad fds held!
+                if let Err(err) = supervisor_launch_game_blocking(&flags, &area_id, &ticket) {
+                    eprintln!("启动游戏遇到错误: {err}");
+                }
+                drop(ticket);
+            }
         }
-        drop(ticket);
 
         if run_once_only {
             return Ok(());
@@ -276,7 +316,7 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn read_and_shred_handoff(path: &Path) -> Result<Option<(String, SensitiveTicket)>, String> {
+fn read_and_shred_handoff(path: &Path) -> Result<Option<SupervisorNextAction>, String> {
     if !path.exists() {
         return Ok(None);
     }
@@ -290,6 +330,11 @@ fn read_and_shred_handoff(path: &Path) -> Result<Option<(String, SensitiveTicket
     raw_bytes.zeroize();
 
     let payload = parsed_res.map_err(|_| "解析 GUI 启动交接凭据失败".to_string())?;
+    if let Some(ref exec_path) = payload.restart_exec_path {
+        return Ok(Some(SupervisorNextAction::RestartUpdatedLauncher {
+            exec_path: exec_path.clone(),
+        }));
+    }
     let area_id = payload.area_id.clone();
     let ticket = SensitiveTicket::new(
         payload.ticket.clone(),
@@ -297,7 +342,7 @@ fn read_and_shred_handoff(path: &Path) -> Result<Option<(String, SensitiveTicket
         payload.area_id.clone(),
         payload.account_masked.clone(),
     );
-    Ok(Some((area_id, ticket)))
+    Ok(Some(SupervisorNextAction::LaunchGame { area_id, ticket }))
 }
 
 fn supervisor_launch_game_blocking(
@@ -396,13 +441,25 @@ fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
         lan_ip_override: lan_ip,
     })?;
 
-    if let GuiExitDecision::LaunchGame { area_id, ticket } = decision {
-        let payload = SupervisorHandoffPayload {
+    let payload_opt = match decision {
+        GuiExitDecision::QuitLauncher => None,
+        GuiExitDecision::RestartLauncher { exec_path } => Some(SupervisorHandoffPayload {
+            restart_exec_path: Some(exec_path),
+            area_id: String::new(),
+            ticket: String::new(),
+            snda_id: String::new(),
+            account_masked: String::new(),
+        }),
+        GuiExitDecision::LaunchGame { area_id, ticket } => Some(SupervisorHandoffPayload {
+            restart_exec_path: None,
             area_id,
             ticket: ticket.ticket().to_string(),
             snda_id: ticket.snda_id().to_string(),
             account_masked: ticket.account_masked().to_string(),
-        };
+        }),
+    };
+
+    if let Some(payload) = payload_opt {
         let mut serialized =
             serde_json::to_vec(&payload).map_err(|_| "序列化交接数据失败".to_string())?;
         drop(payload);
@@ -420,6 +477,76 @@ fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn cmd_add_to_steam(args: &[String]) -> Result<(), String> {
+    let restart_steam = args.iter().any(|a| a == "--restart-steam");
+    let cfg = LauncherConfig::default_path()
+        .as_deref()
+        .map(LauncherConfig::load_from)
+        .unwrap_or_default();
+
+    let was_running = is_steam_client_running();
+    if was_running && restart_steam && !is_gamescope_compositor() {
+        println!("正在安全关闭运行中的 Steam 客户端以写入快捷方式...");
+        graceful_shutdown_steam_and_wait(Duration::from_secs(18))?;
+    } else if was_running {
+        eprintln!(
+            "提示: 检测到 Steam 正在运行，若写入后未立即生效请重启 Steam（或传入 --restart-steam）。"
+        );
+    }
+
+    let out = install_sharlayan_steam_shortcut(
+        cfg.steam_root_path.as_deref(),
+        &ui::views::EMBEDDED_STEAM_GRID_ARTWORK,
+    )?;
+    println!(
+        "✓ 已将 Sharlayan 添加至 {} 个 Steam 账号库 (AppID={}, 路径={})",
+        out.profiles_updated,
+        out.app_id,
+        out.exe_path.display()
+    );
+
+    if was_running && restart_steam && !is_gamescope_compositor() {
+        println!("正在后台重新拉起 Steam 客户端...");
+        relaunch_steam_background();
+    }
+    Ok(())
+}
+
+fn cmd_self_update(args: &[String]) -> Result<(), String> {
+    let check_only = args.iter().any(|a| a == "--check-only");
+    println!(
+        "正在检查 Sharlayan 最新版本 (当前 v{})...",
+        env!("CARGO_PKG_VERSION")
+    );
+    match self_update::check_for_launcher_update()? {
+        self_update::UpdateCheckOutcome::UpToDate { current_version } => {
+            println!("✓ 当前已是最新版本 (v{current_version})");
+            Ok(())
+        }
+        self_update::UpdateCheckOutcome::UpdateAvailable(cand) => {
+            println!("发现新版本: {} ({})", cand.tag_name, cand.html_url);
+            if check_only {
+                return Ok(());
+            }
+            if !cand.install_mode.can_self_update_in_place() {
+                return Err(format!(
+                    "当前安装方式不支持原地覆盖，请前往 {} 下载更新",
+                    cand.html_url
+                ));
+            }
+            println!("正在下载并校验 {} ...", cand.asset_name);
+            let exec_path = self_update::download_and_apply_self_update(&cand, |dl, tot, _bps| {
+                if tot > 0 {
+                    print!("\r  已下载 {:.1}% ({} / {} bytes)   ", (dl as f64 / tot as f64) * 100.0, dl, tot);
+                    let _ = io::stdout().flush();
+                }
+            })?;
+            println!("\n✓ 已完成原子更新: {}", exec_path.display());
+            Ok(())
+        }
+    }
 }
 
 fn cmd_inspect(ff14_dir: &Path) -> Result<(), String> {

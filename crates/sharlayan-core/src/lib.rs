@@ -9,5 +9,6 @@ pub mod md5;
 pub mod patch;
 pub mod proton;
 pub mod region;
+pub mod steam_shortcut;
 pub mod storage;
 pub mod verify;

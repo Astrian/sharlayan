@@ -14,6 +14,7 @@ path = "src/main.rs"
 sharlayan-core = { path = "../sharlayan-core" }
 sharlayan-cn = { path = "../sharlayan-cn" }
 sharlayan-lan-auth = { path = "../sharlayan-lan-auth" }
+flate2.workspace = true
 iced.workspace = true
 image.workspace = true
 libc.workspace = true
@@ -22,5 +23,7 @@ rand.workspace = true
 resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
 zeroize.workspace = true
 

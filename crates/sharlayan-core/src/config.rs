@@ -91,6 +91,13 @@ pub struct LauncherConfig {
     /// Explicit Proton tool directory name (`None` or `"auto"` = `"自动"`).
     #[serde(default)]
     pub preferred_proton_name: Option<String>,
+    /// Automatically check GitHub Releases for a newer Sharlayan version on startup (`true` by default).
+    #[serde(default = "default_true")]
+    pub auto_check_launcher_update: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl LauncherConfig {
