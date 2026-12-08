@@ -27,8 +27,9 @@ Bazzite 根分区只读且默认未安装 `systemd-devel`（无 `libudev.h`）�
    # 本地热重载预览（支持 ?mock=default | push-wait | push-fallback | nopush | 2fa | locked | expired）
    pnpm --filter lan-auth dev
 
-   # 运行 @sharlayan/lan-client 密码学与状态机测试 + Biome 格式检查
+   # 运行 @sharlayan/lan-client 密码学与状态机测试 + Biome 只读检查（check 脚本带 --write 自动格式化）
    pnpm -r test
+   pnpm --filter lan-auth exec biome ci .
    pnpm --filter lan-auth check
 
    # 构建静态资源至 web/lan-auth/dist
@@ -86,6 +87,12 @@ sharlayan launch --game-dir <path/to/FF14> --compat-data <path/to/compatdata> --
 
 # 注销并安全擦除本机 0600 会话缓存
 sharlayan logout
+
+# 一键将 Sharlayan 及全套封面写入本地 Steam 游戏库（可选 --restart-steam）
+sharlayan add-to-steam
+
+# 检查并原子更新 Sharlayan 启动器自身（支持 .tar.gz 与 .AppImage）
+sharlayan self-update --check-only
 ```
 
 ---

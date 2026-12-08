@@ -498,7 +498,8 @@ fn view_progress_bento<'a>(
                     text("游戏需要更新").size(FONT_LG).color(p.text_primary),
                     text(target_version.as_str())
                         .size(FONT_XS)
-                        .color(p.text_muted),
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None),
                 ]
                 .spacing(4.0),
                 horizontal_space(),
@@ -548,7 +549,7 @@ fn view_progress_bento<'a>(
             p,
             Some("下载暂停"),
             percent_text,
-            Some(SvgIcon::DownloadLine),
+            Some(SvgIcon::PlayLine),
             *ratio_0_to_1,
             false,
             bytes_text,
@@ -560,9 +561,9 @@ fn view_progress_bento<'a>(
             reason,
         } => view_progress_bento_column(
             p,
-            Some("下载暂停"),
+            Some("下载出错"),
             "出现错误",
-            Some(SvgIcon::DownloadLine),
+            Some(SvgIcon::RefreshLine),
             *ratio_0_to_1,
             true,
             reason,
@@ -592,7 +593,7 @@ fn view_progress_bento<'a>(
             p,
             None,
             "资源整理出错",
-            Some(SvgIcon::PlayLine),
+            Some(SvgIcon::RefreshLine),
             *ratio_0_to_1,
             true,
             reason,
@@ -1002,32 +1003,37 @@ fn view_world_tile<'a>(
     special_tag: &'static str,
 ) -> Element<'a, UiMessage> {
     let tile_bg = if operational { p.accent } else { p.danger };
+    let restricted_tint = Color::from_rgba(1.0, 1.0, 1.0, 0.30);
+    let icon_tint = |allowed: bool| {
+        if allowed {
+            Color::WHITE
+        } else {
+            restricted_tint
+        }
+    };
 
-    let mut icons_row = row![].spacing(2.0).align_y(Alignment::Center);
-    if transfer_out {
-        icons_row = icons_row.push(svg_icon(
+    let icons_row = row![
+        svg_icon(
             SvgIcon::UserSharedLine,
             14.0,
             14.0,
-            Some(Color::WHITE),
-        ));
-    }
-    if transfer_in {
-        icons_row = icons_row.push(svg_icon(
+            Some(icon_tint(transfer_out)),
+        ),
+        svg_icon(
             SvgIcon::UserReceivedLine,
             14.0,
             14.0,
-            Some(Color::WHITE),
-        ));
-    }
-    if can_create_char {
-        icons_row = icons_row.push(svg_icon(
+            Some(icon_tint(transfer_in)),
+        ),
+        svg_icon(
             SvgIcon::UserAddLine,
             14.0,
             14.0,
-            Some(Color::WHITE),
-        ));
-    }
+            Some(icon_tint(can_create_char)),
+        ),
+    ]
+    .spacing(2.0)
+    .align_y(Alignment::Center);
 
     let bottom_row = row![
         icons_row,
@@ -1043,7 +1049,7 @@ fn view_world_tile<'a>(
     container(
         column![
             text(world_name)
-                .size(FONT_BODY)
+                .size(FONT_NEWS)
                 .color(Color::WHITE)
                 .wrapping(text::Wrapping::None),
             vertical_space(),

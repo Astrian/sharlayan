@@ -43,8 +43,8 @@
 │              使用最短路径算法规划跳版本更新链                     │
 │  - 流式更新引擎：HTTP 分片 + CDN 鉴权 -> 内存流式一读三算管道     │
 │                  (Old MD5 + XDelta3 RingBuf + New MD5 同步完成)   │
-│  - 快速校验索引：维护 (inode, size, mtime_nsec, md5) 秒级排障     │
-│  - CAS 认证与 LAN 桥接：扫码、叨鱼一键推送、动态码、二次验证保护  │
+│  - 快速校验索引：维护 (inode, size, mtime, ctime, md5) 秒级排障   │
+│  - CAS 认证与 LAN 桥接：扫码、叨鱼一键推送、动态码、额外验证拦截  │
 │  - 登录与 COM 交接：管理独立 .tlb 注册 + Proton Prefix 瞬态桥接器 │
 └───────────────────────────────────────────────────────────────────┘
 ```
@@ -68,14 +68,13 @@
 
 ### 3.2 存储介质自适应调度器（Storage-Aware Scheduler）
 
-通过解析文件所在挂载点对应的块设备 `/sys/block/<dev>/` 特征识别介质：
+通过解析 `/proc/mounts`（支持 `\040` 空格等八进制转义）并沿 `/sys/class/block/<dev>/slaves/*` 穿透 LUKS / LVM（`dm-*`）识别底层物理块设备特征：
 
-| 介质类型 | 识别特征 | 下载暂存目录 | 文件并发度 | I/O 策略 |
+| 介质类型 | 识别特征 | 下载暂存目录 | 文件并发度 | I/O 与空间预检策略 |
 | :--- | :--- | :--- | :--- | :--- |
-| **MicroSD / USB 闪存（默认 SSD 暂存）** | `mmcblk*` 或外置 USB 存储，且 `sdcard_direct_write == false` | 内置 SSD 持久化缓存目录（或内存 `/tmp/sharlayan-staging`） | **严格单文件串行 (`concurrency = 1`)** | 8MB 顺序流式读写，规避半双工闪存并发读写掉速，暂存包合并落盘后即刻清理 |
-| **MicroSD / USB 闪存（SD 卡直接写入）** | `mmcblk*` 且偏好设置开启 `sdcard_direct_write == true` | 目标 SD 卡同分区 `.sharlayan-staging` | **严格单文件串行 (`concurrency = 1`)** | 跳过内置 SSD 暂存以降低内置盘空间占用与写入磨损（内置 SSD 剩余空间不足时的兜底回退模式） |
-| **NVMe / 内置 SSD** | `nvme*` 且 `rotational == 0` | 游戏目录同分区 `.sharlayan-staging`（支持同盘原子 `rename`） | **多核并发 (`concurrency = min(CPU核数, 8)`)** | 多文件并行计算 MD5 与并行应用补丁，充分跑满 PCIe 带宽与多核性能 |
-| **Btrfs 分区（可选增强）** | `statfs` 识别 `BTRFS_SUPER_MAGIC` | 同子卷暂存 | 同底座介质 | 支持 `FICLONE` reflink 快照备份与秒级无损回滚 |
+| **MicroSD / USB 闪存（默认内置 SSD 暂存）** | `mmcblk*`（`device/type != MMC`）或可移动 USB 闪存（`sd*`），且 `sdcard_direct_write == false` | 内置 SSD 持久化缓存目录 `~/.cache/sharlayan/staging` | **严格单文件串行 (`concurrency = 1`)** | 8MB 顺序流式读写；按整条更新链待下载总体积 `peak` 预检内置盘空间：`ssd_free - peak <= 1 GiB` 阻断并提示开启 `SD 卡直接写入`，`1 ~ 5 GiB` 给出空间偏紧提示 |
+| **MicroSD / USB 闪存（SD 卡直接写入）** | 同上，且偏好设置开启 `sdcard_direct_write == true` | 目标 SD 卡同分区 `.sharlayan-staging` | **严格单文件串行 (`concurrency = 1`)** | 跳过内置 SSD 暂存以降低内置盘空间占用与写入磨损（内置 SSD 剩余空间不足时的回退模式） |
+| **NVMe / 内置 SSD / 焊接 eMMC** | `nvme*`、内置 `sd*`（`rotational == 0 && !removable`）或内置 eMMC（`mmcblk*` 且 `device/type == MMC`） | 游戏目录同分区 `.sharlayan-staging`（支持同盘原子 `rename` + 父目录 `fsync`） | **校验 `min(CPU, 8)` / 补丁水合 `min(CPU, 4)`** | 全局一次下载（`0→100%`）后全局一次按目标文件分桶多核并行水合（`0→100%`，EMA 平滑速率），跑满多核性能且峰值内存可控 |
 
 - **全局下载速率限制（`download_speed_limit_kbps`）**：
   - `LauncherConfig::download_speed_limit_kbps` 以 `kB/s` 为单位持久化（`0` 表示不限速）；流式下载器在读取网络分块时通过共享令牌桶（Token Bucket）平滑节流，在掌机边玩其他联机游戏或使用手机热点下载补丁时避免占满上/下行带宽。
@@ -115,7 +114,7 @@
   - **Stage `1`（账号输入）**：输入手机号/邮箱/盛趣通行证；后端自动预检 `getPushMessageStatus` 并尝试触发叨鱼一键推送，未开通推送则直达 Stage `3`。
   - **Stage `2`（叨鱼一键登录）**：展示推送确认码 `serialNum` 并自动轮询确认结果；支持随时取消推送或超时平滑回落至 Stage `3`。
   - **Stage `3`（密码 / 动态码输入）**：自动识别 6 位字母数字叨鱼动态密码与静态密码，配合隐藏 `username` 字段唤醒手机系统密码管理器自动填充。
-  - **Stage `4`（异地/新设备保护二次验证）**：当静态密码触发盛趣安全保护（`need_secondary_otp`）时，收集 6 位叨鱼动态密码完成二阶段校验。
+  - **Stage `4`（额外验证无法直接登录提示）**：当静态密码触发盛趣额外安全验证或异地/设备风控（`need_secondary_otp`）时，不再跟进短信 OTP 输入，直接展示与掌机端一致的「无法登录」说明页，引导玩家改用叨鱼 App 扫码或 6 位动态密码登录。
   - **Stage `5`（登录完成）**：提示安全关闭网页，掌机端同步销毁临时端口并交接游戏启动。
   - **两级错误分流**：表单校验、密码/动态码输错（`retry_error`）与瞬时抖动归为 `recoverable` 页内错误，在当前表单内联提示且保留输入上下文；二维码过期/端口已关闭（`403`/`410`）、单设备锁冲突（`409`）、公钥指纹异常与倒计时归零归为 `fatal` 会话级错误，切入 Stage `-1` 错误页并隐藏返回按钮引导重新扫码。
   - **关键前端实现约束**：

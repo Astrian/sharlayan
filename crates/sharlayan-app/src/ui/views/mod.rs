@@ -449,6 +449,7 @@ pub enum SvgIcon {
     PauseLine,
     DownloadLine,
     PlayLine,
+    RefreshLine,
     UserSharedLine,
     UserReceivedLine,
     UserAddLine,
@@ -546,6 +547,7 @@ impl SvgIcon {
             Self::PauseLine => include_bytes!("../../../assets/icons/pause_line.svg"),
             Self::DownloadLine => include_bytes!("../../../assets/icons/download_line.svg"),
             Self::PlayLine => include_bytes!("../../../assets/icons/play_line.svg"),
+            Self::RefreshLine => include_bytes!("../../../assets/icons/refresh_line.svg"),
             Self::UserSharedLine => include_bytes!("../../../assets/icons/user_shared_line.svg"),
             Self::UserReceivedLine => {
                 include_bytes!("../../../assets/icons/user_received_line.svg")
@@ -946,6 +948,7 @@ mod tests {
             SvgIcon::TagIssueImp,
             SvgIcon::TagFixImp,
             SvgIcon::PageDiamond,
+            SvgIcon::RefreshLine,
         ];
 
         for icon in all_icons {

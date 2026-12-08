@@ -231,7 +231,7 @@ pub fn check_for_launcher_update_with_endpoint(
         .get(api_url)
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("检查启动器更新失败: {e}"))?;
+        .map_err(|e| sharlayan_cn::auth::format_redacted_ureq_error("检查启动器更新失败", e))?;
     let dto: GithubReleaseDto = resp
         .into_json()
         .map_err(|e| format!("解析版本发布信息失败: {e}"))?;
@@ -346,7 +346,7 @@ where
     let sums_text = agent
         .get(&candidate.sha256sums_url)
         .call()
-        .map_err(|e| format!("拉取 SHA256SUMS.txt 失败: {e}"))?
+        .map_err(|e| sharlayan_cn::auth::format_redacted_ureq_error("拉取 SHA256SUMS.txt 失败", e))?
         .into_string()
         .map_err(|e| format!("读取 SHA256SUMS.txt 失败: {e}"))?;
     let expected_sha256 = find_expected_sha256(&sums_text, &candidate.asset_name).ok_or_else(|| {
@@ -379,7 +379,7 @@ where
         let resp = agent
             .get(&candidate.asset_download_url)
             .call()
-            .map_err(|e| format!("下载更新包失败: {e}"))?;
+            .map_err(|e| sharlayan_cn::auth::format_redacted_ureq_error("下载更新包失败", e))?;
         let total = resp
             .header("Content-Length")
             .and_then(|s| s.parse::<u64>().ok())

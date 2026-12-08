@@ -155,15 +155,63 @@ impl Drop for SupervisorHandoffPayload {
     }
 }
 
-fn runtime_handoff_path(seq: u64) -> PathBuf {
-    let base = env::var_os("XDG_RUNTIME_DIR")
+fn secure_runtime_handoff_path(seq: u64) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let euid = unsafe { libc::geteuid() };
+    let is_private_owned_dir = |dir: &Path| -> bool {
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            return false;
+        };
+        let ft = meta.file_type();
+        !ft.is_symlink() && ft.is_dir() && meta.uid() == euid && (meta.mode() & 0o077) == 0
+    };
+
+    let base_dir = match env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(env::temp_dir);
-    base.join(format!(
-        "sharlayan-handoff-{}-{seq}.json",
+        .filter(|p| is_private_owned_dir(p))
+    {
+        Some(xdg) => xdg,
+        None => {
+            let fallback = env::temp_dir().join(format!("sharlayan-runtime-{euid}"));
+            if !fallback.exists() {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&fallback)
+                    .map_err(|e| format!("无法创建安全运行时目录 {}: {e}", fallback.display()))?;
+            }
+            let meta = fs::symlink_metadata(&fallback)
+                .map_err(|e| format!("无法校验运行时目录 {}: {e}", fallback.display()))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != euid {
+                return Err(format!(
+                    "拒绝使用所有权异常的运行时目录: {}",
+                    fallback.display()
+                ));
+            }
+            if (meta.mode() & 0o077) != 0 {
+                fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("无法收紧运行时目录 0700 权限: {e}"))?;
+            }
+            if !is_private_owned_dir(&fallback) {
+                return Err(format!(
+                    "运行时目录权限不符合 0700 安全约束: {}",
+                    fallback.display()
+                ));
+            }
+            fallback
+        }
+    };
+
+    let mut nonce_bytes = [0u8; 16];
+    use rand::RngCore as _;
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
+
+    Ok(base_dir.join(format!(
+        "sharlayan-handoff-{}-{seq}-{nonce}.json",
         std::process::id()
-    ))
+    )))
 }
 
 fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
@@ -254,7 +302,7 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
 
     loop {
         seq += 1;
-        let handoff_file = runtime_handoff_path(seq);
+        let handoff_file = secure_runtime_handoff_path(seq)?;
         let _ = fs::remove_file(&handoff_file);
 
         let mut child_cmd = Command::new(&exe_path);
@@ -460,20 +508,25 @@ fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
     };
 
     if let Some(payload) = payload_opt {
+        use std::os::unix::fs::PermissionsExt;
         let mut serialized =
             serde_json::to_vec(&payload).map_err(|_| "序列化交接数据失败".to_string())?;
         drop(payload);
 
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&handoff_path)
-            .map_err(|e| format!("写入 0600 内存交接文件失败: {e}"))?;
+            .map_err(|e| format!("创建 0600 独占交接文件失败: {e}"))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("锁定交接文件 0600 权限失败: {e}"))?;
         let write_res = file.write_all(&serialized);
         serialized.zeroize();
         write_res.map_err(|e| format!("写入交接数据失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("同步交接文件落盘失败: {e}"))?;
+        sharlayan_core::patch::sync_parent_dir(&handoff_path);
     }
 
     Ok(())

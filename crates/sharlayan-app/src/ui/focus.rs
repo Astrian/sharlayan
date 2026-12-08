@@ -601,10 +601,11 @@ mod tests {
             for can_launch_action in [false, true] {
                 for progress_bento_visible in [false, true] {
                     for active_pref_cat in pref_cats {
+                        for is_sdcard in [false, true] {
                         let pref_item_count =
                             crate::ui::views::preferences::pref_item_count_for_category(
                                 active_pref_cat,
-                                true,
+                                is_sdcard,
                             );
                         let ctx = DashboardFocusCtx {
                             active_tab,
@@ -694,6 +695,7 @@ mod tests {
                                 reached_bottom,
                                 "FOCUS DEADLOCK: node {node:?} cannot return to bottom bar ({ctx:?})"
                             );
+                        }
                         }
                     }
                 }

@@ -132,7 +132,9 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   - `<DeltaPathInfo>` / `<OriginMD5Info>` / `<ResultMD5Info>`：使用 `xdelta3`（RFC 3284 VCDIFF + `VCD_ADLER32 (0x04)` 窗口校验和）对本地旧文件做差分合并，包内路径形如 `Pkg\game\...\*.delta`。
   - `<NewPathInfo>` / `<NewMD5Info>`：整包新增或替换文件（`Pkg\game\...`）。
   - `<EmptyPathInfo>` / `<DelPathInfo>`：空文件占位与废弃旧文件清理。
-- **掉电安全提交顺序**：必须先完成所有普通数据文件的“一读三算”流式合并与 `.sharlayan.tmp -> fsync -> rename` 原子替换，**最后**再更新 `game/ffxivgame.ver` 与 `game/LocalVersion3.xml`，并在 `DeltaPathInfo` 合并失败但现有磁盘文件 MD5 已匹配 `ResultMD5` 时支持幂等跳过续传。
+- **掉电安全提交顺序与 MD5 fail-closed 约束**：
+  - `DeltaPathInfo` 条目必须具备有效的 `OriginMD5Info` 与 `ResultMD5Info`（若存在 `DeltaMD5Info` 则在读取 `.delta` 流时同步校验），`NewPathInfo` 条目必须具备有效的 `NewMD5Info`，缺失或校验失败直接中止，严禁写入未校验文件。
+  - 当单跳补丁包含多个 `.zip` 分卷时，**版本标记延迟提交在整个跳（Step）级别生效**：必须先完成该跳全部 `.zip` 分卷中所有普通数据文件的流式合并、`.sharlayan.tmp -> fsync -> rename -> fsync(parent_dir)` 原子替换与废弃文件清理，**最后**才落盘 `game/ffxivgame.ver` 与 `game/LocalVersion3.xml`，防止前序分卷提前写新 `ffxivgame.ver` 导致后续分卷失败后误判“已最新”。
 
 ---
 
@@ -184,9 +186,9 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
    - 携带 `Cookie: CAS_PUSHMSG_SESSIONKEY=<key>` 轮询 `pushMessageLogin.json`，若用户手动切换或返回则调用 `cancelPushMessage.json` 取消推送。
 3. **6 位叨鱼动态密码登录**：
    - 将手机叨鱼 App 展示的 6 位字母/数字动态密码去空白并转为大写，携带申请到的 `guid` 调用 `staticLogin.json`；若返回 `nextAction != 0`，在同一 `guid` 上自动串联 `dynamicLogin.json` (`loginType=2`) 完成校验。
-4. **静态密码 + 异地/设备保护二次动态码验证**：
+4. **静态密码登录与额外安全验证报错拦截**：
    - 提交 `(inputUserId, password, guid)` 至 `staticLogin.json`；
-   - 当账号开启登录保护或触发异地风控返回 `return_code=0 && nextAction != 0` 时，服务端保留该次握手的 `PendingSecondaryOtp { guid, account, area_id }` 上下文，通知前端进入二次验证阶段收集短信验证码，再调用 `dynamicLogin.json` (`loginType=2`) 换取最终票据。
+   - 当账号开启登录保护、触发异地风控或需短信/滑块额外校验（返回 `return_code=0 && nextAction != 0` 或风控错误码）时，Sharlayan **不跟进短信 OTP 二次验证**，直接返回 `NeedSecondaryOtp` 并在掌机端及手机网页端统一展示「无法登录」引导页，提示玩家改用叨鱼 App 扫码或 6 位动态密码。
 5. **长效会话续期与单次票据（Single-Use Ticket）换票规则**：
    - 本机以 `0600` 权限保存 `CASTGC` / `tgt` 会话态，下次启动或每次点击「启动游戏」时，必须通过 `ssoLogin.json` / `autoLogin.json` 按当前目标 `AreaID` **实时换取全新的单次游戏 `ticket`**（已交接给游戏消耗过的 `ticket` 不可二次复用），失败再回落交互式登录。
 
@@ -229,7 +231,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   - `{"type": "submit_account", "account": "..."}`：提交通行证账号，触发后端一键推送预检与下发。
   - `{"type": "poll_push"}`：轮询叨鱼一键推送结果。
   - `{"type": "cancel_push"}`：取消一键推送并主动切换至密码/动态码输入。
-  - `{"type": "submit_credential", "channel": "auto" | "daoyu_otp" | "password" | "secondary_otp", "secret": "..."}`：提交静态密码、6 位动态码或短信验证码。
+  - `{"type": "submit_credential", "channel": "auto" | "daoyu_otp" | "password", "secret": "..."}`：提交静态密码或 6 位叨鱼动态密码。
 - **服务端响应状态 (`LanServerResponse`)**：
   - `{"type": "sas_confirmed"}`
   - `{"type": "push_sent", "accountMasked": "...", "serialNum": "..."}`

@@ -1029,25 +1029,7 @@ impl SharlayanGuiApp {
     }
 
     fn reconcile_routes_with_world_status(&mut self) {
-        if self.world_groups.is_empty() {
-            return;
-        }
-        for route in &mut self.routes {
-            if let Some(grp) = self
-                .world_groups
-                .iter()
-                .find(|g| g.area_name == route.name && !g.worlds.is_empty())
-            {
-                let any_world_running = grp.worlds.iter().any(|w| w.running);
-                if !any_world_running {
-                    route.is_open = false;
-                    route.status_label = "维护中".to_string();
-                } else {
-                    route.is_open = true;
-                    route.status_label = "开放".to_string();
-                }
-            }
-        }
+        reconcile_routes_one_way_maintenance(&mut self.routes, &self.world_groups);
     }
 
     fn cancel_local_push_if_any(&mut self) {
@@ -2244,7 +2226,7 @@ impl SharlayanGuiApp {
                 if inside && self.screen == ScreenMode::Dashboard && !self.has_active_pref_overlay()
                 {
                     self.focus = FocusId::BottomQuit;
-                } else if !inside && self.focus != FocusId::BottomQuit {
+                } else if !inside {
                     self.quit_hold_started_at = None;
                 }
                 Task::none()
@@ -5044,6 +5026,26 @@ fn default_fallback_routes() -> Vec<DataCenterRoute> {
     .collect()
 }
 
+fn reconcile_routes_one_way_maintenance(
+    routes: &mut [DataCenterRoute],
+    world_groups: &[sharlayan_cn::news::CnAreaWorldGroup],
+) {
+    if world_groups.is_empty() {
+        return;
+    }
+    for route in routes {
+        if let Some(grp) = world_groups
+            .iter()
+            .find(|g| g.area_name == route.name && !g.worlds.is_empty())
+        {
+            if !grp.worlds.iter().any(|w| w.running) {
+                route.is_open = false;
+                route.status_label = "维护中".to_string();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5280,5 +5282,76 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_way_maintenance_reconciliation_never_reopens_closed_datacenter() {
+        use sharlayan_cn::news::{CnAreaWorldGroup, CnWorldStatus};
+        use std::collections::BTreeMap;
+
+        let mut routes = vec![
+            DataCenterRoute {
+                id: "8".into(),
+                name: "豆豆柴".into(),
+                is_open: false,
+                status_label: "停机维护".into(),
+                launch_params: BTreeMap::new(),
+            },
+            DataCenterRoute {
+                id: "1".into(),
+                name: "陆行鸟".into(),
+                is_open: true,
+                status_label: "开放".into(),
+                launch_params: BTreeMap::new(),
+            },
+        ];
+
+        let groups = vec![
+            CnAreaWorldGroup {
+                area_name: "豆豆柴".into(),
+                worlds: vec![
+                    CnWorldStatus {
+                        name: "水晶塔".into(),
+                        running: true,
+                        transfer_out: true,
+                        transfer_in: true,
+                        can_create_char: true,
+                        is_new_preferred: false,
+                        is_preferred: false,
+                    },
+                    CnWorldStatus {
+                        name: "银泪湖".into(),
+                        running: false,
+                        transfer_out: false,
+                        transfer_in: false,
+                        can_create_char: false,
+                        is_new_preferred: false,
+                        is_preferred: false,
+                    },
+                ],
+            },
+            CnAreaWorldGroup {
+                area_name: "陆行鸟".into(),
+                worlds: vec![CnWorldStatus {
+                    name: "拉诺西亚".into(),
+                    running: false,
+                    transfer_out: true,
+                    transfer_in: true,
+                    can_create_char: false,
+                    is_new_preferred: false,
+                    is_preferred: false,
+                }],
+            },
+        ];
+
+        reconcile_routes_one_way_maintenance(&mut routes, &groups);
+
+        // 1. Closed DC (`server.json` `open = 0`) MUST stay closed even if a sub-world reports `running = true`!
+        assert!(!routes[0].is_open, "closed DC must never be reopened by partial world running state");
+        assert_eq!(routes[0].status_label, "停机维护");
+
+        // 2. Open DC (`server.json` `open = 1`) with 0 running worlds MUST be forced to `维护中`!
+        assert!(!routes[1].is_open);
+        assert_eq!(routes[1].status_label, "维护中");
     }
 }
