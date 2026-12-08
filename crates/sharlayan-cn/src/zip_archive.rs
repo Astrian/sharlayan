@@ -28,6 +28,10 @@ pub struct PatchZipArchive {
     entries_by_norm_name: HashMap<String, ZipEntryMeta>,
 }
 
+/// Maximum uncompressed byte size permitted for in-memory manifest reads (`read_entry_to_vec`),
+/// preventing crafted ZIP headers or decompression bombs from exhausting handheld RAM.
+pub const MAX_IN_MEMORY_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+
 impl PatchZipArchive {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut f =
@@ -130,11 +134,24 @@ impl PatchZipArchive {
     }
 
     pub fn read_entry_to_vec(&self, name: &str) -> Result<Vec<u8>, String> {
-        let mut reader = self.open_entry_stream(name)?;
+        if let Some(uncomp) = self.entry_uncompressed_size(name) {
+            if uncomp > MAX_IN_MEMORY_ZIP_ENTRY_BYTES {
+                return Err(format!(
+                    "ZIP entry `{name}` uncompressed size ({uncomp} bytes) exceeds 32 MiB in-memory cap"
+                ));
+            }
+        }
+        let reader = self.open_entry_stream(name)?;
         let mut out = Vec::new();
         reader
+            .take(MAX_IN_MEMORY_ZIP_ENTRY_BYTES + 1)
             .read_to_end(&mut out)
             .map_err(|e| format!("failed reading ZIP entry `{name}`: {e}"))?;
+        if out.len() as u64 > MAX_IN_MEMORY_ZIP_ENTRY_BYTES {
+            return Err(format!(
+                "ZIP entry `{name}` exceeded 32 MiB in-memory decompression limit"
+            ));
+        }
         Ok(out)
     }
 

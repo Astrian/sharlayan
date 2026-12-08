@@ -57,11 +57,14 @@ pub fn prepare_prefix_compat(
     let exe_path = host_compat_dir.join("SdoComBridge.exe");
 
     let needs_compile = match fs::read_to_string(&cs_path) {
-        Ok(existing_cs) => existing_cs != EMBEDDED_SDO_COM_BRIDGE_CS || !exe_path.is_file(),
+        Ok(existing_cs) => {
+            existing_cs != EMBEDDED_SDO_COM_BRIDGE_CS || !is_valid_pe_executable(&exe_path)
+        }
         Err(_) => true,
     };
 
     if needs_compile {
+        let _ = fs::remove_file(&exe_path);
         fs::write(&cs_path, EMBEDDED_SDO_COM_BRIDGE_CS)
             .map_err(|e| format!("failed writing {}: {e}", cs_path.display()))?;
 
@@ -83,9 +86,13 @@ pub fn prepare_prefix_compat(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|e| format!("failed to execute Wine Mono csc.exe via Proton: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&exe_path);
+                format!("failed to execute Wine Mono csc.exe via Proton: {e}")
+            })?;
 
-        if !status.success() || !exe_path.is_file() {
+        if !status.success() || !is_valid_pe_executable(&exe_path) {
+            let _ = fs::remove_file(&exe_path);
             return Err(format!(
                 "SdoComBridge.cs compilation failed (status={status})"
             ));
@@ -295,6 +302,21 @@ fn resolve_pfx_drive_c(compat_data_path: &Path) -> PathBuf {
     } else {
         compat_data_path.join("drive_c")
     }
+}
+
+fn is_valid_pe_executable(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 512 {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut mz = [0u8; 2];
+    f.read_exact(&mut mz).is_ok() && &mz == b"MZ"
 }
 
 fn write_ephemeral_handoff_file(path: &Path, ticket: &SensitiveTicket) -> Result<(), String> {

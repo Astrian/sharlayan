@@ -10,24 +10,27 @@
 //!    supporting idempotent crash recovery and committing `ffxivgame.ver` & `LocalVersion3.xml` LAST.
 //! 5. Parses `client_all_files_list.dat` for `< 2s` Fast Verify, Deep Verify, and targeted single-file repair.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sharlayan_core::md5::Md5Hasher;
 use sharlayan_core::patch::{
-    apply_xdelta3_file_1read3compute_with_hook, temp_patch_path_for,
+    apply_xdelta3_file_1read3compute_with_hook, sync_parent_dir, temp_patch_path_for,
     write_verified_new_file_with_hook,
 };
 use sharlayan_core::region::RegionProvider;
-use sharlayan_core::storage::{format_free_space_gb, statvfs_free_bytes, IoSchedulePolicy};
+use sharlayan_core::storage::{
+    format_free_space_gb, statvfs_free_and_fsid, statvfs_free_bytes, IoSchedulePolicy, StorageKind,
+};
 use sharlayan_core::verify::{
     compute_file_md5_upper, normalize_rel_path, verify_manifest_files, ManifestFileEntry,
     VerifyIndex, VerifyMode, VerifyReport,
@@ -584,6 +587,7 @@ pub fn parse_all_files_list(text: &str) -> Result<RemoteAllFilesManifest, String
         else {
             return Err(format!("malformed line {} in client_all_files_list.dat", idx + 2));
         };
+        validate_safe_rel_path(rel_raw)?;
         let size = sz_str
             .trim()
             .parse::<u64>()
@@ -735,7 +739,21 @@ pub fn check_cn_update_plan(
     let ver2_text = fetch_text_with_fallback(agent, CN_VER2_DAT_URL, CN_VER2_DAT_BACKUP_URL)?;
     let ver2 = parse_ver2_dat(&ver2_text)?;
 
-    let planned_refs = plan_shortest_patch_chain(&local_v3, &ver2.must_version, &ver2.edges)?;
+    let planned_refs = match plan_shortest_patch_chain(&local_v3, &ver2.must_version, &ver2.edges) {
+        Ok(chain) => chain,
+        Err(err) => {
+            if !ver2.min_version.is_empty()
+                && compare_dotted_v3_versions(&local_v3, &ver2.min_version)
+                    == Some(CmpOrdering::Less)
+            {
+                return Err(format!(
+                    "本地客户端版本 ({local_v3}) 低于当前增量更新最低版本 ({})，无法通过增量补丁升级；请前往「偏好设置 → 游戏与环境 → 游戏资源修复」执行全量校验修复或重新安装。",
+                    ver2.min_version
+                ));
+            }
+            return Err(err);
+        }
+    };
     let steps: Vec<PatchEdge> = planned_refs.into_iter().cloned().collect();
 
     Ok(PatchUpdatePlan {
@@ -746,6 +764,27 @@ pub fn check_cn_update_plan(
         backup_base_url: ver2.backup_base_url,
         steps,
     })
+}
+
+fn compare_dotted_v3_versions(a: &str, b: &str) -> Option<CmpOrdering> {
+    let parse = |s: &str| -> Option<Vec<u64>> {
+        s.trim()
+            .split('.')
+            .map(|seg| seg.parse::<u64>().ok())
+            .collect()
+    };
+    let va = parse(a)?;
+    let vb = parse(b)?;
+    let max_len = va.len().max(vb.len());
+    for i in 0..max_len {
+        let xa = va.get(i).copied().unwrap_or(0);
+        let xb = vb.get(i).copied().unwrap_or(0);
+        match xa.cmp(&xb) {
+            CmpOrdering::Equal => continue,
+            non_eq => return Some(non_eq),
+        }
+    }
+    Some(CmpOrdering::Equal)
 }
 
 /// Executes all planned patch steps sequentially onto `client_root`, staging `.zip` downloads in
@@ -870,9 +909,22 @@ where
 
     // Pre-fetch all planned `FileList.dat` manifests (typically 1–3 tiny JSONs) so `total_bytes`
     // across the entire patch chain is known accurately before byte streaming begins.
-    let mut step_manifests: Vec<RawFileListDat> = Vec::with_capacity(plan.steps.len());
+    struct PlannedZipDownload {
+        zip_url: String,
+        zip_backup: String,
+        expected_size: Option<u64>,
+        md5: String,
+        display_name: String,
+        staged_path: PathBuf,
+        already_staged_bytes: u64,
+    }
+
+    let mut step_downloads: Vec<Vec<PlannedZipDownload>> = Vec::with_capacity(plan.steps.len());
     let mut total_plan_bytes = 0u64;
-    for edge in &plan.steps {
+    let mut remaining_staging_bytes = 0u64;
+    let mut stage_chk_buf = vec![0u8; 256 * 1024];
+
+    for (step_idx, edge) in plan.steps.iter().enumerate() {
         let fl_url = join_url_path(&plan.base_url, &edge.file_list_url);
         let fl_backup = if plan.backup_base_url.is_empty() {
             fl_url.clone()
@@ -893,31 +945,8 @@ where
 
         let fl_dat: RawFileListDat = serde_json::from_slice(&fl_bytes)
             .map_err(|e| format!("failed parsing FileList.dat for {}: {e}", edge.name))?;
-        for item in &fl_dat.file_list {
-            total_plan_bytes = total_plan_bytes.saturating_add(json_val_to_u64(&item.size).unwrap_or(0));
-        }
-        step_manifests.push(fl_dat);
-    }
-
-    let mut summaries = Vec::with_capacity(plan.steps.len());
-    let mut completed_archive_bytes = 0u64;
-    let mut net_transferred_bytes = 0u64;
-    let mut net_transfer_elapsed = Duration::ZERO;
-
-    for (step_idx, (edge, fl_dat)) in plan.steps.iter().zip(step_manifests.iter()).enumerate() {
-        let step_msg = format!(
-            "[{}/{}] 准备增量补丁 {} ({} -> {}, 展示版本 {})...",
-            step_idx + 1,
-            plan.steps.len(),
-            edge.name,
-            edge.from,
-            edge.to,
-            edge.version_view
-        );
-        on_progress(&step_msg);
-
-        let mut downloaded_zips = Vec::with_capacity(fl_dat.file_list.len());
-        for item in &fl_dat.file_list {
+        let mut zips_for_step = Vec::with_capacity(fl_dat.file_list.len());
+        for (zip_idx, item) in fl_dat.file_list.iter().enumerate() {
             let zip_url = join_url_path(&fl_dat.base_url, &item.url);
             let zip_backup = if fl_dat.backup_base_url.is_empty() {
                 zip_url.clone()
@@ -925,17 +954,140 @@ where
                 join_url_path(&fl_dat.backup_base_url, &item.url)
             };
             let expected_size = json_val_to_u64(&item.size);
-            let file_name = item
+            let sz_val = expected_size.unwrap_or(0);
+            total_plan_bytes = total_plan_bytes.saturating_add(sz_val);
+
+            let raw_leaf = item
                 .url
                 .rsplit('/')
                 .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("patch.zip");
-            let staged_zip = policy.staging_dir.join(file_name);
+            let safe_leaf: String = raw_leaf
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            // Collision-free staged filename across multi-ZIP & multi-hop plans
+            let staged_name = format!("step{step_idx:02}_part{zip_idx:03}_{safe_leaf}");
+            let staged_path = policy.staging_dir.join(staged_name);
 
+            let mut already_bytes = 0u64;
+            if staged_path.is_file() {
+                let sz_ok = match expected_size {
+                    Some(exp) => fs::metadata(&staged_path).map(|m| m.len() == exp).unwrap_or(false),
+                    None => true,
+                };
+                if sz_ok {
+                    let md5_ok = if item.md5.trim().is_empty() {
+                        true
+                    } else {
+                        compute_file_md5_upper(&staged_path, &mut stage_chk_buf)
+                            .map(|m| m.eq_ignore_ascii_case(item.md5.trim()))
+                            .unwrap_or(false)
+                    };
+                    if md5_ok {
+                        already_bytes =
+                            expected_size.or_else(|| fs::metadata(&staged_path).ok().map(|m| m.len())).unwrap_or(0);
+                    }
+                }
+            } else {
+                let part_path = PathBuf::from(format!("{}.part", staged_path.display()));
+                if let Ok(meta) = fs::metadata(&part_path) {
+                    already_bytes = meta.len().min(sz_val);
+                }
+            }
+            remaining_staging_bytes =
+                remaining_staging_bytes.saturating_add(sz_val.saturating_sub(already_bytes));
+
+            zips_for_step.push(PlannedZipDownload {
+                zip_url,
+                zip_backup,
+                expected_size,
+                md5: item.md5.clone(),
+                display_name: raw_leaf.to_string(),
+                staged_path,
+                already_staged_bytes: already_bytes,
+            });
+        }
+        step_downloads.push(zips_for_step);
+    }
+
+    // Dual-disk free-space pre-check & `SD 卡直接写入` threshold (updated for global Stage-1 download:
+    // peak staging footprint on internal SSD is the full remaining planned download size `remaining_staging_bytes`).
+    const ONE_GIB: u64 = 1024 * 1024 * 1024;
+    const FIVE_GIB: u64 = 5 * ONE_GIB;
+    let staging_stat = statvfs_free_and_fsid(&policy.staging_dir);
+    let target_stat = statvfs_free_and_fsid(&root);
+    let separate_staging_disk = match (staging_stat, target_stat) {
+        (Some((_, s_fsid)), Some((_, t_fsid))) if s_fsid != 0 && t_fsid != 0 => s_fsid != t_fsid,
+        _ => policy.storage_kind == StorageKind::RemovableFlash
+            && !policy.staging_dir.starts_with(&root),
+    };
+
+    if policy.storage_kind == StorageKind::RemovableFlash && separate_staging_disk {
+        if let Some((ssd_free, _)) = staging_stat {
+            let peak = remaining_staging_bytes;
+            if ssd_free <= peak.saturating_add(ONE_GIB) {
+                return Err(format!(
+                    "内置 SSD 暂存空间不足：待下载补丁包总计 {}（需至少保留 1 GB 安全余量），当前内置缓存盘仅剩 {}。请前往「偏好设置 → 网络与更新」开启「SD 卡直接写入」后重试。",
+                    format_free_space_gb(peak),
+                    format_free_space_gb(ssd_free)
+                ));
+            } else if ssd_free <= peak.saturating_add(FIVE_GIB) {
+                on_progress(&format!(
+                    "提示: 内置 SSD 缓存剩余空间偏紧（下载暂存需 {}，当前可用 {}），建议关注空间或在「偏好设置 → 网络与更新」开启「SD 卡直接写入」。",
+                    format_free_space_gb(peak),
+                    format_free_space_gb(ssd_free)
+                ));
+            }
+        }
+    } else if let Some((disk_free, _)) = staging_stat.or(target_stat) {
+        let margin = if remaining_staging_bytes >= ONE_GIB {
+            ONE_GIB
+        } else {
+            64 * 1024 * 1024
+        };
+        if remaining_staging_bytes > 0 && disk_free < remaining_staging_bytes.saturating_add(margin) {
+            return Err(format!(
+                "目标磁盘剩余空间不足：下载补丁需 {}，当前仅剩 {}。",
+                format_free_space_gb(remaining_staging_bytes.saturating_add(margin)),
+                format_free_space_gb(disk_free)
+            ));
+        }
+    }
+
+    // =========================================================================
+    // Global Stage 1 (`正在下载 0% → 100%`): Download all planned `.zip` packages
+    // across all hops continuously so the UI never bounces back and forth!
+    // =========================================================================
+    let mut completed_archive_bytes = 0u64;
+    let mut net_transferred_bytes = 0u64;
+    let mut net_transfer_elapsed = Duration::ZERO;
+    let mut downloaded_step_zips: Vec<Vec<PathBuf>> = Vec::with_capacity(plan.steps.len());
+
+    for (step_idx, (edge, zips)) in plan.steps.iter().zip(step_downloads.iter()).enumerate() {
+        on_progress(&format!(
+            "[{}/{}] 正在下载补丁包 {} ({} -> {}, 展示版本 {})...",
+            step_idx + 1,
+            plan.steps.len(),
+            edge.name,
+            edge.from,
+            edge.to,
+            edge.version_view
+        ));
+        let mut step_paths = Vec::with_capacity(zips.len());
+        for z in zips {
+            let _ = z.already_staged_bytes;
             on_progress(&format!(
-                "  正在下载补丁包 {file_name} (暂存至 {})...",
-                policy.staging_dir.display()
+                "  下载分卷 {} (暂存至 {})...",
+                z.display_name,
+                z.staged_path.display()
             ));
             let base_done = completed_archive_bytes;
             let dl_t0 = Instant::now();
@@ -946,11 +1098,11 @@ where
             let paused_dur = download_file_resumable_with_control(
                 agent,
                 Some(&signer),
-                &zip_url,
-                &zip_backup,
-                &staged_zip,
-                expected_size,
-                Some(&item.md5),
+                &z.zip_url,
+                &z.zip_backup,
+                &z.staged_path,
+                z.expected_size,
+                Some(&z.md5),
                 policy.stream_buffer_bytes,
                 control,
                 |cur_file_bytes, net_delta, cur_paused| {
@@ -975,125 +1127,834 @@ where
                 net_transferred_bytes = net_transferred_bytes.saturating_add(file_net_bytes);
                 net_transfer_elapsed += dl_t0.elapsed().saturating_sub(paused_dur);
             }
-            let finished_sz = expected_size
-                .or_else(|| fs::metadata(&staged_zip).ok().map(|m| m.len()))
+            let finished_sz = z
+                .expected_size
+                .or_else(|| fs::metadata(&z.staged_path).ok().map(|m| m.len()))
                 .unwrap_or(0);
             completed_archive_bytes = completed_archive_bytes.saturating_add(finished_sz);
-            downloaded_zips.push(staged_zip);
+            step_paths.push(z.staged_path.clone());
         }
+        downloaded_step_zips.push(step_paths);
+    }
 
-        let mut total_summary = PackageApplySummary {
-            from_ver: edge.from.clone(),
-            to_ver: edge.to.clone(),
-            version_view: edge.version_view.clone(),
-            delta_applied: 0,
-            idempotent_skipped: 0,
-            new_written: 0,
-            deleted: 0,
-            fallback_seeks_total: 0,
+    // =========================================================================
+    // Global Stage 2 (`资源整理中 0% → 100%`): Pre-scan all downloaded `.zip`
+    // manifests upfront for exact global merge byte total + fail-closed MD5,
+    // then run NVMe bucketed parallel hydration hop-by-hop with deferred markers!
+    // =========================================================================
+    let mut global_merge_total_bytes = 0u64;
+    let mut global_merge_total_files = 0usize;
+    let mut preloaded_steps: Vec<Vec<(PatchZipArchive, PatchDeltaDirectManifest)>> =
+        Vec::with_capacity(plan.steps.len());
+
+    for step_paths in &downloaded_step_zips {
+        let mut opened_zips = Vec::with_capacity(step_paths.len());
+        for zip_path in step_paths {
+            let arch = PatchZipArchive::open(zip_path)?;
+            let xml_bytes = arch.read_entry_to_vec("patch_delta_direct.dat")?;
+            let xml_text = String::from_utf8_lossy(&xml_bytes);
+            let manifest = parse_and_validate_patch_manifest_fail_closed(&xml_text)?;
+            let (m_bytes, m_files) = estimate_manifest_merge_weight(&root, &arch, &manifest);
+            global_merge_total_bytes = global_merge_total_bytes.saturating_add(m_bytes);
+            global_merge_total_files += m_files;
+            opened_zips.push((arch, manifest));
+        }
+        preloaded_steps.push(opened_zips);
+    }
+
+    let tracker = GlobalMergeTracker::new(global_merge_total_bytes, global_merge_total_files);
+    on_stage(PatchStageProgress::Applying {
+        processed_bytes: 0,
+        total_bytes: global_merge_total_bytes,
+        files_done: 0,
+        files_total: global_merge_total_files,
+        bytes_per_sec: 0.0,
+    });
+
+    let mut summaries = Vec::with_capacity(plan.steps.len());
+    for ((edge, step_paths), opened_zips) in plan
+        .steps
+        .iter()
+        .zip(downloaded_step_zips.iter())
+        .zip(preloaded_steps)
+    {
+        let merge_workers = effective_merge_concurrency(policy);
+        on_progress(&format!(
+            "  正在流式水合补丁 {} ({} -> {}, 合并线程={merge_workers})...",
+            edge.name, edge.from, edge.to
+        ));
+
+        let step_summary = apply_step_archives_bucketed(
+            &root,
+            &opened_zips,
+            edge,
+            policy,
+            verify_index,
+            &tracker,
+            on_progress,
+            &mut on_stage,
+        )?;
+
+        // Commit `game/LocalVersion3.xml` ONLY after ALL `.zip` archives and deferred `ffxivgame.ver`
+        // markers in this step have succeeded on disk!
+        commit_local_version3_xml(
+            &root.join("game/LocalVersion3.xml"),
+            &edge.to,
+            &edge.version_view,
+        )?;
+
+        // Free this step's staged `.zip` packages immediately once the hop is durably committed.
+        for zip_path in step_paths {
+            let _ = fs::remove_file(zip_path);
+        }
+        summaries.push(step_summary);
+    }
+
+    // Best-effort cleanup of empty `.sharlayan-staging` directory so client tree stays pristine
+    let _ = fs::remove_dir(&policy.staging_dir);
+
+    Ok(summaries)
+}
+
+/// Maximum parallel hydration worker cap on NVMe/SSD (`<= 4` keeps peak RAM bounded to ~270 MiB
+/// while saturating handheld multi-core Deflate + VCDIFF + dual-MD5 pipelines; MicroSD stays `1`).
+const MAX_PARALLEL_HYDRATION_WORKERS: usize = 4;
+
+fn effective_merge_concurrency(policy: &IoSchedulePolicy) -> usize {
+    policy
+        .file_concurrency
+        .clamp(1, MAX_PARALLEL_HYDRATION_WORKERS)
+}
+
+fn is_deferred_version_marker(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower == "game/ffxivgame.ver"
+        || lower == "game/localversion3.xml"
+        || lower.ends_with("/ffxivgame.ver")
+        || lower.ends_with("/localversion3.xml")
+        || lower == "ffxivgame.ver"
+        || lower == "localversion3.xml"
+}
+
+/// Parses `patch_delta_direct.dat` and enforces fail-closed MD5 presence for every
+/// `DeltaPathInfo` (`OriginMD5Info` + `ResultMD5Info`) and `NewPathInfo` (`NewMD5Info`) entry.
+fn parse_and_validate_patch_manifest_fail_closed(
+    xml_text: &str,
+) -> Result<PatchDeltaDirectManifest, String> {
+    let manifest = parse_patch_delta_direct_xml(xml_text)?;
+    let is_valid_md5_hex = |s: &str| s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit());
+
+    for (target_rel, _) in &manifest.delta_files {
+        let orig = manifest
+            .origin_md5
+            .get(target_rel)
+            .map(String::as_str)
+            .filter(|s| is_valid_md5_hex(s));
+        let res = manifest
+            .result_md5
+            .get(target_rel)
+            .map(String::as_str)
+            .filter(|s| is_valid_md5_hex(s));
+        if orig.is_none() || res.is_none() {
+            return Err(format!(
+                "patch_delta_direct.dat 缺少必需的 OriginMD5Info/ResultMD5Info 校验值: {target_rel}"
+            ));
+        }
+    }
+    for (target_rel, _) in &manifest.new_files {
+        let new_m = manifest
+            .new_md5
+            .get(target_rel)
+            .map(String::as_str)
+            .filter(|s| is_valid_md5_hex(s));
+        if new_m.is_none() {
+            return Err(format!(
+                "patch_delta_direct.dat 缺少必需的 NewMD5Info 校验值: {target_rel}"
+            ));
+        }
+    }
+    Ok(manifest)
+}
+
+fn estimate_manifest_merge_weight(
+    client_root: &Path,
+    arch: &PatchZipArchive,
+    manifest: &PatchDeltaDirectManifest,
+) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let files = manifest.delta_files.len() + manifest.new_files.len();
+    for (target_rel, zip_delta_entry) in &manifest.delta_files {
+        let disk_sz = fs::metadata(client_root.join(target_rel))
+            .map(|m| m.len())
+            .unwrap_or_else(|_| arch.entry_uncompressed_size(zip_delta_entry).unwrap_or(0));
+        bytes = bytes.saturating_add(disk_sz);
+    }
+    for (_, zip_new_entry) in &manifest.new_files {
+        let sz = arch.entry_uncompressed_size(zip_new_entry).unwrap_or(0);
+        bytes = bytes.saturating_add(sz);
+    }
+    (bytes, files)
+}
+
+/// Streaming reader wrapper that verifies optional `<DeltaMD5Info>` on `.delta` entries in flight
+/// before the atomic target rename can occur.
+struct DeltaMd5CheckedReader {
+    inner: Box<dyn Read>,
+    expected_md5_upper: Option<String>,
+    hasher: Md5Hasher,
+    target_rel: String,
+    verified: bool,
+}
+
+impl DeltaMd5CheckedReader {
+    fn new(inner: Box<dyn Read>, expected_md5_upper: Option<String>, target_rel: &str) -> Self {
+        Self {
+            inner,
+            expected_md5_upper,
+            hasher: Md5Hasher::new(),
+            target_rel: target_rel.to_string(),
+            verified: false,
+        }
+    }
+}
+
+impl Read for DeltaMd5CheckedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if self.expected_md5_upper.is_some() {
+                self.hasher.update(&buf[..n]);
+            }
+        } else if !self.verified {
+            self.verified = true;
+            if let Some(ref exp) = self.expected_md5_upper {
+                let actual = self.hasher.clone().finalize_upper_hex();
+                if !actual.eq_ignore_ascii_case(exp) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "DeltaMD5 mismatch on {}: expected {}, got {actual}",
+                            self.target_rel, exp
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+struct MergeTelemetryInner {
+    finished_bytes: u64,
+    finished_files: usize,
+    worker_in_flight: [u64; MAX_PARALLEL_HYDRATION_WORKERS],
+    max_emitted_bytes: u64,
+    started_at: Instant,
+    last_sample_at: Instant,
+    last_sample_bytes: u64,
+    ema_bps: f64,
+    last_ui_emit: Option<Instant>,
+}
+
+/// Monotonic multi-worker progress & EMA wall-clock throughput aggregator shared across all hops.
+struct GlobalMergeTracker {
+    total_bytes: u64,
+    total_files: usize,
+    inner: Mutex<MergeTelemetryInner>,
+}
+
+impl GlobalMergeTracker {
+    fn new(total_bytes: u64, total_files: usize) -> Self {
+        let now = Instant::now();
+        Self {
+            total_bytes,
+            total_files,
+            inner: Mutex::new(MergeTelemetryInner {
+                finished_bytes: 0,
+                finished_files: 0,
+                worker_in_flight: [0; MAX_PARALLEL_HYDRATION_WORKERS],
+                max_emitted_bytes: 0,
+                started_at: now,
+                last_sample_at: now,
+                last_sample_bytes: 0,
+                ema_bps: 0.0,
+                last_ui_emit: None,
+            }),
+        }
+    }
+
+    fn update_progress(
+        &self,
+        worker_slot: usize,
+        in_file_bytes: u64,
+        file_finished_weight: Option<u64>,
+    ) -> Option<PatchStageProgress> {
+        let mut st = self.inner.lock().ok()?;
+        let slot = worker_slot.min(MAX_PARALLEL_HYDRATION_WORKERS - 1);
+        let force_emit = if let Some(done_weight) = file_finished_weight {
+            // Atomically clear in-flight slot and advance finished counter in the SAME lock!
+            st.worker_in_flight[slot] = 0;
+            st.finished_bytes = st.finished_bytes.saturating_add(done_weight);
+            st.finished_files += 1;
+            true
+        } else {
+            st.worker_in_flight[slot] = in_file_bytes;
+            match st.last_ui_emit {
+                Some(prev) => prev.elapsed() >= Duration::from_millis(45),
+                None => true,
+            }
         };
 
-        // Pre-compute total merge bytes & file count across all `.zip` archives in this step
-        // so the bottom bar shows live byte/ETA progress throughout `Applying`!
-        let mut step_merge_total_bytes = 0u64;
-        let mut step_merge_total_files = 0usize;
-        for zip_path in &downloaded_zips {
-            if let Ok(arch) = PatchZipArchive::open(zip_path) {
-                if let Ok(xml_bytes) = arch.read_entry_to_vec("patch_delta_direct.dat") {
-                    let xml_text = String::from_utf8_lossy(&xml_bytes);
-                    if let Ok(m) = parse_patch_delta_direct_xml(&xml_text) {
-                        step_merge_total_files += m.delta_files.len() + m.new_files.len();
-                        for (target_rel, _) in &m.delta_files {
-                            let sz = fs::metadata(root.join(target_rel))
-                                .map(|meta| meta.len())
-                                .unwrap_or(0);
-                            step_merge_total_bytes = step_merge_total_bytes.saturating_add(sz);
+        if !force_emit {
+            return None;
+        }
+
+        let in_flight_sum: u64 = st.worker_in_flight.iter().copied().sum();
+        let raw_cur = st.finished_bytes.saturating_add(in_flight_sum);
+        let clamped_cur = if self.total_bytes > 0 {
+            raw_cur.max(st.max_emitted_bytes).min(self.total_bytes)
+        } else {
+            raw_cur.max(st.max_emitted_bytes)
+        };
+        st.max_emitted_bytes = clamped_cur;
+
+        let now = Instant::now();
+        let sample_dt = now.saturating_duration_since(st.last_sample_at).as_secs_f64();
+        if sample_dt >= 0.20 {
+            let delta_b = clamped_cur.saturating_sub(st.last_sample_bytes);
+            let inst_bps = (delta_b as f64) / sample_dt;
+            if inst_bps > 0.0 {
+                st.ema_bps = if st.ema_bps <= 1.0 {
+                    inst_bps
+                } else {
+                    0.30 * inst_bps + 0.70 * st.ema_bps
+                };
+            }
+            st.last_sample_at = now;
+            st.last_sample_bytes = clamped_cur;
+        }
+
+        let bps = if st.ema_bps > 1.0 {
+            st.ema_bps
+        } else {
+            let elapsed = now.saturating_duration_since(st.started_at).as_secs_f64();
+            if elapsed >= 0.05 && clamped_cur > 0 {
+                (clamped_cur as f64) / elapsed
+            } else {
+                0.0
+            }
+        };
+        st.last_ui_emit = Some(now);
+
+        Some(PatchStageProgress::Applying {
+            processed_bytes: clamped_cur,
+            total_bytes: self.total_bytes,
+            files_done: st.finished_files.min(self.total_files.max(st.finished_files)),
+            files_total: self.total_files,
+            bytes_per_sec: bps,
+        })
+    }
+}
+
+enum HydrateFileOp {
+    Delta {
+        zip_idx: usize,
+        zip_entry: String,
+        exp_orig_md5: String,
+        exp_res_md5: String,
+        exp_delta_md5: Option<String>,
+        est_weight: u64,
+    },
+    New {
+        zip_idx: usize,
+        zip_entry: String,
+        exp_new_md5: String,
+        est_weight: u64,
+    },
+    Empty,
+    Delete,
+}
+
+struct TargetFileBucket {
+    target_rel: String,
+    ops: Vec<HydrateFileOp>,
+}
+
+enum VerifyIndexMutation {
+    Record {
+        rel_path: String,
+        full_path: PathBuf,
+        md5_upper: String,
+    },
+    Remove {
+        rel_path: String,
+    },
+}
+
+struct BucketExecResult {
+    delta_applied: usize,
+    idempotent_skipped: usize,
+    new_written: usize,
+    deleted: usize,
+    fallback_seeks: usize,
+    index_mutations: Vec<VerifyIndexMutation>,
+}
+
+enum WorkerUiEvent {
+    Log(String),
+    Stage(PatchStageProgress),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_step_archives_bucketed<F, S>(
+    client_root: &Path,
+    opened_zips: &[(PatchZipArchive, PatchDeltaDirectManifest)],
+    edge: &PatchEdge,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    tracker: &GlobalMergeTracker,
+    on_progress: &mut F,
+    on_stage: &mut S,
+) -> Result<PackageApplySummary, String>
+where
+    F: FnMut(&str),
+    S: FnMut(PatchStageProgress),
+{
+    let mut data_buckets: Vec<TargetFileBucket> = Vec::new();
+    let mut data_bucket_map: HashMap<String, usize> = HashMap::new();
+    let mut marker_buckets: Vec<TargetFileBucket> = Vec::new();
+    let mut marker_bucket_map: HashMap<String, usize> = HashMap::new();
+
+    let push_op = |buckets: &mut Vec<TargetFileBucket>,
+                   map: &mut HashMap<String, usize>,
+                   rel: &str,
+                   op: HydrateFileOp| {
+        if let Some(&b_idx) = map.get(rel) {
+            buckets[b_idx].ops.push(op);
+        } else {
+            let b_idx = buckets.len();
+            map.insert(rel.to_string(), b_idx);
+            buckets.push(TargetFileBucket {
+                target_rel: rel.to_string(),
+                ops: vec![op],
+            });
+        }
+    };
+
+    for (zip_idx, (arch, manifest)) in opened_zips.iter().enumerate() {
+        for (target_rel, zip_delta_entry) in &manifest.delta_files {
+            let exp_orig = manifest.origin_md5.get(target_rel).cloned().unwrap_or_default();
+            let exp_res = manifest.result_md5.get(target_rel).cloned().unwrap_or_default();
+            let exp_delta = manifest
+                .delta_md5
+                .get(target_rel)
+                .or_else(|| manifest.delta_md5.get(&normalize_rel_path(zip_delta_entry)))
+                .cloned()
+                .filter(|s| !s.is_empty());
+            let est_weight = fs::metadata(client_root.join(target_rel))
+                .map(|m| m.len())
+                .unwrap_or_else(|_| arch.entry_uncompressed_size(zip_delta_entry).unwrap_or(0));
+            let op = HydrateFileOp::Delta {
+                zip_idx,
+                zip_entry: zip_delta_entry.clone(),
+                exp_orig_md5: exp_orig,
+                exp_res_md5: exp_res,
+                exp_delta_md5: exp_delta,
+                est_weight,
+            };
+            if is_deferred_version_marker(target_rel) {
+                push_op(&mut marker_buckets, &mut marker_bucket_map, target_rel, op);
+            } else {
+                push_op(&mut data_buckets, &mut data_bucket_map, target_rel, op);
+            }
+        }
+
+        for (target_rel, zip_new_entry) in &manifest.new_files {
+            let exp_new = manifest.new_md5.get(target_rel).cloned().unwrap_or_default();
+            let est_weight = arch.entry_uncompressed_size(zip_new_entry).unwrap_or(0);
+            let op = HydrateFileOp::New {
+                zip_idx,
+                zip_entry: zip_new_entry.clone(),
+                exp_new_md5: exp_new,
+                est_weight,
+            };
+            if is_deferred_version_marker(target_rel) {
+                push_op(&mut marker_buckets, &mut marker_bucket_map, target_rel, op);
+            } else {
+                push_op(&mut data_buckets, &mut data_bucket_map, target_rel, op);
+            }
+        }
+
+        for empty_rel in &manifest.empty_files {
+            push_op(
+                &mut data_buckets,
+                &mut data_bucket_map,
+                empty_rel,
+                HydrateFileOp::Empty,
+            );
+        }
+
+        for del_rel in &manifest.delete_files {
+            push_op(
+                &mut data_buckets,
+                &mut data_bucket_map,
+                del_rel,
+                HydrateFileOp::Delete,
+            );
+        }
+    }
+
+    let mut summary = PackageApplySummary {
+        from_ver: edge.from.clone(),
+        to_ver: edge.to.clone(),
+        version_view: edge.version_view.clone(),
+        delta_applied: 0,
+        idempotent_skipped: 0,
+        new_written: 0,
+        deleted: 0,
+        fallback_seeks_total: 0,
+    };
+
+    // Phase A: Execute all non-marker file buckets across `1..=4` workers (`1` on MicroSD).
+    if !data_buckets.is_empty() {
+        let worker_count = effective_merge_concurrency(policy).min(data_buckets.len());
+        let next_idx = AtomicUsize::new(0);
+        let abort_flag = AtomicBool::new(false);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let collected: Mutex<Vec<BucketExecResult>> = Mutex::new(Vec::with_capacity(data_buckets.len()));
+
+        thread::scope(|scope| {
+            let (ui_tx, ui_rx) = mpsc::channel::<WorkerUiEvent>();
+            let buckets_ref = &data_buckets;
+            let next_ref = &next_idx;
+            let abort_ref = &abort_flag;
+            let err_ref = &first_err;
+            let col_ref = &collected;
+
+            for worker_slot in 0..worker_count {
+                let tx = ui_tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        if abort_ref.load(Ordering::Acquire) {
+                            break;
                         }
-                        for (_, zip_new_entry) in &m.new_files {
-                            let sz = arch.entry_uncompressed_size(zip_new_entry).unwrap_or(0);
-                            step_merge_total_bytes = step_merge_total_bytes.saturating_add(sz);
+                        let b_idx = next_ref.fetch_add(1, Ordering::AcqRel);
+                        let Some(bucket) = buckets_ref.get(b_idx) else {
+                            break;
+                        };
+                        match execute_single_target_bucket(
+                            worker_slot,
+                            bucket,
+                            client_root,
+                            opened_zips,
+                            policy,
+                            tracker,
+                            &tx,
+                        ) {
+                            Ok(res) => {
+                                if let Ok(mut guard) = col_ref.lock() {
+                                    guard.push(res);
+                                }
+                            }
+                            Err(e) => {
+                                abort_ref.store(true, Ordering::Release);
+                                if let Ok(mut guard) = err_ref.lock() {
+                                    if guard.is_none() {
+                                        *guard = Some(e);
+                                    }
+                                }
+                                break;
+                            }
                         }
+                    }
+                });
+            }
+            drop(ui_tx);
+
+            for ev in ui_rx {
+                match ev {
+                    WorkerUiEvent::Log(msg) => on_progress(&msg),
+                    WorkerUiEvent::Stage(st) => on_stage(st),
+                }
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap_or(None) {
+            return Err(err);
+        }
+
+        for res in collected.into_inner().unwrap_or_default() {
+            summary.delta_applied += res.delta_applied;
+            summary.idempotent_skipped += res.idempotent_skipped;
+            summary.new_written += res.new_written;
+            summary.deleted += res.deleted;
+            summary.fallback_seeks_total += res.fallback_seeks;
+            for m in res.index_mutations {
+                match m {
+                    VerifyIndexMutation::Record {
+                        rel_path,
+                        full_path,
+                        md5_upper,
+                    } => verify_index.record_known_file(&rel_path, &full_path, md5_upper),
+                    VerifyIndexMutation::Remove { rel_path } => {
+                        verify_index.entries.remove(&rel_path);
                     }
                 }
             }
         }
-
-        let mut completed_merge_bytes = 0u64;
-        let mut completed_merge_files = 0usize;
-        let merge_t0 = Instant::now();
-        let mut last_apply_emit: Option<Instant> = None;
-
-        for zip_path in &downloaded_zips {
-            let apply_msg = format!(
-                "  正在流式合并差分包 {} (一读三算, concurrency={})...",
-                zip_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("zip"),
-                policy.file_concurrency
-            );
-            on_progress(&apply_msg);
-            on_stage(PatchStageProgress::Applying {
-                processed_bytes: completed_merge_bytes,
-                total_bytes: step_merge_total_bytes,
-                files_done: completed_merge_files,
-                files_total: step_merge_total_files,
-                bytes_per_sec: 0.0,
-            });
-
-            let sub = apply_patch_zip_archive_with_hook(
-                &root,
-                zip_path,
-                edge,
-                policy,
-                verify_index,
-                on_progress,
-                |in_file_bytes, file_finished_bytes, file_done| {
-                    if file_done {
-                        completed_merge_bytes =
-                            completed_merge_bytes.saturating_add(file_finished_bytes);
-                        completed_merge_files += 1;
-                    } else if let Some(prev) = last_apply_emit {
-                        if prev.elapsed() < Duration::from_millis(40) {
-                            return;
-                        }
-                    }
-                    last_apply_emit = Some(Instant::now());
-                    let cur_bytes = if file_done {
-                        completed_merge_bytes
-                    } else {
-                        completed_merge_bytes.saturating_add(in_file_bytes)
-                    };
-                    let elapsed = merge_t0.elapsed().as_secs_f64();
-                    let bps = if elapsed >= 0.05 && cur_bytes > 0 {
-                        cur_bytes as f64 / elapsed
-                    } else {
-                        0.0
-                    };
-                    on_stage(PatchStageProgress::Applying {
-                        processed_bytes: cur_bytes,
-                        total_bytes: step_merge_total_bytes,
-                        files_done: completed_merge_files,
-                        files_total: step_merge_total_files,
-                        bytes_per_sec: bps,
-                    });
-                },
-            )?;
-            total_summary.delta_applied += sub.delta_applied;
-            total_summary.idempotent_skipped += sub.idempotent_skipped;
-            total_summary.new_written += sub.new_written;
-            total_summary.deleted += sub.deleted;
-            total_summary.fallback_seeks_total += sub.fallback_seeks_total;
-
-            // Immediately free RAM `/tmp` staging space before moving to next archive!
-            let _ = fs::remove_file(zip_path);
-        }
-
-        commit_local_version3_xml(&root.join("game/LocalVersion3.xml"), &edge.to, &edge.version_view)?;
-        summaries.push(total_summary);
     }
 
-    Ok(summaries)
+    // Phase B: Commit deferred version markers (`ffxivgame.ver`, `LocalVersion3.xml`) LAST,
+    // strictly after 100% of all `.zip` archives' data files in this step have succeeded!
+    if !marker_buckets.is_empty() {
+        let (ui_tx, ui_rx) = mpsc::channel::<WorkerUiEvent>();
+        let mut marker_results = Vec::with_capacity(marker_buckets.len());
+        for bucket in &marker_buckets {
+            let res = execute_single_target_bucket(
+                0,
+                bucket,
+                client_root,
+                opened_zips,
+                policy,
+                tracker,
+                &ui_tx,
+            )?;
+            marker_results.push(res);
+        }
+        drop(ui_tx);
+        for ev in ui_rx {
+            match ev {
+                WorkerUiEvent::Log(msg) => on_progress(&msg),
+                WorkerUiEvent::Stage(st) => on_stage(st),
+            }
+        }
+        for res in marker_results {
+            summary.delta_applied += res.delta_applied;
+            summary.idempotent_skipped += res.idempotent_skipped;
+            summary.new_written += res.new_written;
+            summary.deleted += res.deleted;
+            summary.fallback_seeks_total += res.fallback_seeks;
+            for m in res.index_mutations {
+                match m {
+                    VerifyIndexMutation::Record {
+                        rel_path,
+                        full_path,
+                        md5_upper,
+                    } => verify_index.record_known_file(&rel_path, &full_path, md5_upper),
+                    VerifyIndexMutation::Remove { rel_path } => {
+                        verify_index.entries.remove(&rel_path);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+fn execute_single_target_bucket(
+    worker_slot: usize,
+    bucket: &TargetFileBucket,
+    client_root: &Path,
+    opened_zips: &[(PatchZipArchive, PatchDeltaDirectManifest)],
+    policy: &IoSchedulePolicy,
+    tracker: &GlobalMergeTracker,
+    ui_tx: &mpsc::Sender<WorkerUiEvent>,
+) -> Result<BucketExecResult, String> {
+    let mut out = BucketExecResult {
+        delta_applied: 0,
+        idempotent_skipped: 0,
+        new_written: 0,
+        deleted: 0,
+        fallback_seeks: 0,
+        index_mutations: Vec::with_capacity(bucket.ops.len()),
+    };
+    let target_rel = &bucket.target_rel;
+    let target_full = client_root.join(target_rel);
+
+    for op in &bucket.ops {
+        match op {
+            HydrateFileOp::Delta {
+                zip_idx,
+                zip_entry,
+                exp_orig_md5,
+                exp_res_md5,
+                exp_delta_md5,
+                est_weight,
+            } => {
+                let (arch, _) = &opened_zips[*zip_idx];
+                let orig_mb = (*est_weight as f64) / (1024.0 * 1024.0);
+                let _ = ui_tx.send(WorkerUiEvent::Log(format!(
+                    "    合并 {target_rel} ({orig_mb:.1} MiB)..."
+                )));
+
+                let raw_delta_stream = arch.open_entry_stream(zip_entry)?;
+                let checked_delta = DeltaMd5CheckedReader::new(
+                    raw_delta_stream,
+                    exp_delta_md5.clone(),
+                    target_rel,
+                );
+                let weight = *est_weight;
+
+                match apply_xdelta3_file_1read3compute_with_hook(
+                    &target_full,
+                    checked_delta,
+                    &target_full,
+                    Some(exp_orig_md5.as_str()),
+                    Some(exp_res_md5.as_str()),
+                    policy.stream_buffer_bytes,
+                    |cur_orig_bytes| {
+                        if let Some(st) =
+                            tracker.update_progress(worker_slot, cur_orig_bytes.min(weight), None)
+                        {
+                            let _ = ui_tx.send(WorkerUiEvent::Stage(st));
+                        }
+                    },
+                ) {
+                    Ok(stats) => {
+                        out.delta_applied += 1;
+                        out.fallback_seeks += stats.fallback_seeks;
+                        out.index_mutations.push(VerifyIndexMutation::Record {
+                            rel_path: target_rel.clone(),
+                            full_path: target_full.clone(),
+                            md5_upper: stats.result_md5_upper,
+                        });
+                        if let Some(st) = tracker.update_progress(worker_slot, 0, Some(weight)) {
+                            let _ = ui_tx.send(WorkerUiEvent::Stage(st));
+                        }
+                    }
+                    Err(err) => {
+                        // Crash-resume idempotency: if a previous interrupted run already patched
+                        // this file to `ResultMD5` AND `.delta` itself is untampered, verify & skip!
+                        let delta_ok = if let Some(ref exp_d) = exp_delta_md5 {
+                            if let Ok(mut ds) = arch.open_entry_stream(zip_entry) {
+                                let mut h = Md5Hasher::new();
+                                let mut b = vec![0u8; 64 * 1024];
+                                let mut ok = true;
+                                loop {
+                                    match ds.read(&mut b) {
+                                        Ok(0) => break,
+                                        Ok(n) => h.update(&b[..n]),
+                                        Err(_) => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                ok && h.finalize_upper_hex().eq_ignore_ascii_case(exp_d)
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        };
+
+                        if delta_ok && !exp_res_md5.is_empty() {
+                            let mut chk_buf = vec![0u8; 256 * 1024];
+                            if let Ok(cur_md5) = compute_file_md5_upper(&target_full, &mut chk_buf)
+                            {
+                                if cur_md5.eq_ignore_ascii_case(exp_res_md5) {
+                                    let _ = ui_tx.send(WorkerUiEvent::Log(format!(
+                                        "    ↻ 跳过已完成合并的文件: {target_rel}"
+                                    )));
+                                    out.idempotent_skipped += 1;
+                                    out.index_mutations.push(VerifyIndexMutation::Record {
+                                        rel_path: target_rel.clone(),
+                                        full_path: target_full.clone(),
+                                        md5_upper: cur_md5,
+                                    });
+                                    if let Some(st) =
+                                        tracker.update_progress(worker_slot, 0, Some(weight))
+                                    {
+                                        let _ = ui_tx.send(WorkerUiEvent::Stage(st));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let _ = tracker.update_progress(worker_slot, 0, None);
+                        return Err(err);
+                    }
+                }
+            }
+            HydrateFileOp::New {
+                zip_idx,
+                zip_entry,
+                exp_new_md5,
+                est_weight,
+            } => {
+                let (arch, _) = &opened_zips[*zip_idx];
+                let entry_stream = arch.open_entry_stream(zip_entry)?;
+                let weight = *est_weight;
+                let (actual_md5, written) = write_verified_new_file_with_hook(
+                    entry_stream,
+                    &target_full,
+                    Some(exp_new_md5.as_str()),
+                    policy.stream_buffer_bytes,
+                    |cur_written| {
+                        let cap = if weight > 0 {
+                            cur_written.min(weight)
+                        } else {
+                            cur_written
+                        };
+                        if let Some(st) = tracker.update_progress(worker_slot, cap, None) {
+                            let _ = ui_tx.send(WorkerUiEvent::Stage(st));
+                        }
+                    },
+                )?;
+                out.new_written += 1;
+                out.index_mutations.push(VerifyIndexMutation::Record {
+                    rel_path: target_rel.clone(),
+                    full_path: target_full.clone(),
+                    md5_upper: actual_md5,
+                });
+                let done_w = if weight > 0 { weight } else { written };
+                if let Some(st) = tracker.update_progress(worker_slot, 0, Some(done_w)) {
+                    let _ = ui_tx.send(WorkerUiEvent::Stage(st));
+                }
+            }
+            HydrateFileOp::Empty => {
+                if let Some(parent) = target_full.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed creating dir {}: {e}", parent.display()))?;
+                }
+                let (empty_md5, _) = write_verified_new_file_with_hook(
+                    io::empty(),
+                    &target_full,
+                    None,
+                    64 * 1024,
+                    |_| {},
+                )?;
+                out.index_mutations.push(VerifyIndexMutation::Record {
+                    rel_path: target_rel.clone(),
+                    full_path: target_full.clone(),
+                    md5_upper: empty_md5,
+                });
+            }
+            HydrateFileOp::Delete => match fs::remove_file(&target_full) {
+                Ok(()) => {
+                    sync_parent_dir(&target_full);
+                    out.deleted += 1;
+                    out.index_mutations.push(VerifyIndexMutation::Remove {
+                        rel_path: target_rel.clone(),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    out.index_mutations.push(VerifyIndexMutation::Remove {
+                        rel_path: target_rel.clone(),
+                    });
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed deleting obsolete file {}: {e}",
+                        target_full.display()
+                    ));
+                }
+            },
+        }
+    }
+
+    Ok(out)
 }
 
 /// Applies a single Shengqu `.zip` patch archive onto `client_root`, deferring version marker files
@@ -1120,8 +1981,8 @@ where
     )
 }
 
-/// Applies a single Shengqu `.zip` patch archive while streaming `(in_file_bytes, file_total_bytes, file_done)`
-/// to `on_merge_progress` so GUI progress bars update smoothly even inside multi-gigabyte `.dat` files.
+/// Applies a single Shengqu `.zip` patch archive via the bucketed parallel hydration engine
+/// while streaming `(processed_bytes, total_bytes, done)` to `on_merge_progress`.
 pub fn apply_patch_zip_archive_with_hook<F, H>(
     client_root: &Path,
     zip_path: &Path,
@@ -1138,145 +1999,38 @@ where
     let archive = PatchZipArchive::open(zip_path)?;
     let xml_bytes = archive.read_entry_to_vec("patch_delta_direct.dat")?;
     let xml_text = String::from_utf8_lossy(&xml_bytes);
-    let manifest = parse_patch_delta_direct_xml(&xml_text)?;
+    let manifest = parse_and_validate_patch_manifest_fail_closed(&xml_text)?;
+    let (m_bytes, m_files) = estimate_manifest_merge_weight(client_root, &archive, &manifest);
+    let tracker = GlobalMergeTracker::new(m_bytes, m_files);
+    let opened = vec![(archive, manifest)];
 
-    let is_deferred_marker = |rel: &str| -> bool {
-        let lower = rel.to_ascii_lowercase();
-        lower.ends_with("ffxivgame.ver") || lower.ends_with("localversion3.xml")
+    let mut stage_bridge = |st: PatchStageProgress| {
+        if let PatchStageProgress::Applying {
+            processed_bytes,
+            total_bytes,
+            files_done,
+            files_total,
+            ..
+        } = st
+        {
+            on_merge_progress(
+                processed_bytes,
+                total_bytes,
+                files_total > 0 && files_done >= files_total,
+            );
+        }
     };
 
-    let mut summary = PackageApplySummary {
-        from_ver: edge.from.clone(),
-        to_ver: edge.to.clone(),
-        version_view: edge.version_view.clone(),
-        delta_applied: 0,
-        idempotent_skipped: 0,
-        new_written: 0,
-        deleted: 0,
-        fallback_seeks_total: 0,
-    };
-
-    let total_delta = manifest.delta_files.len();
-    let mut delta_seq = 0usize;
-
-    // Pass 0: data files first; Pass 1: version marker files LAST!
-    for pass in [false, true] {
-        // 1. Delta files (`1-Read-3-Compute`)
-        for (target_rel, zip_delta_entry) in &manifest.delta_files {
-            if is_deferred_marker(target_rel) != pass {
-                continue;
-            }
-            delta_seq += 1;
-            let target_full = client_root.join(target_rel);
-            let orig_bytes = fs::metadata(&target_full).map(|m| m.len()).unwrap_or(0);
-            let orig_mb = orig_bytes as f64 / (1024.0 * 1024.0);
-            on_progress(&format!(
-                "    [{delta_seq}/{total_delta}] 合并 {target_rel} ({orig_mb:.1} MiB)..."
-            ));
-            let exp_orig = manifest.origin_md5.get(target_rel).map(String::as_str);
-            let exp_res = manifest.result_md5.get(target_rel).map(String::as_str);
-
-            let delta_stream = archive.open_entry_stream(zip_delta_entry)?;
-            match apply_xdelta3_file_1read3compute_with_hook(
-                &target_full,
-                delta_stream,
-                &target_full,
-                exp_orig,
-                exp_res,
-                policy.stream_buffer_bytes,
-                |cur_orig_bytes| {
-                    on_merge_progress(cur_orig_bytes.min(orig_bytes), orig_bytes, false);
-                },
-            ) {
-                Ok(stats) => {
-                    summary.delta_applied += 1;
-                    summary.fallback_seeks_total += stats.fallback_seeks;
-                    verify_index.record_known_file(
-                        target_rel,
-                        &target_full,
-                        stats.result_md5_upper,
-                    );
-                    on_merge_progress(orig_bytes, orig_bytes, true);
-                }
-                Err(err) => {
-                    // Crash-resume idempotency: if a previous interrupted run already patched this file
-                    // to `ResultMD5`, verify and continue cleanly!
-                    if let Some(res_md5) = exp_res {
-                        let mut chk_buf = vec![0u8; 256 * 1024];
-                        if let Ok(cur_md5) = compute_file_md5_upper(&target_full, &mut chk_buf) {
-                            if cur_md5.eq_ignore_ascii_case(res_md5) {
-                                on_progress(&format!(
-                                    "    ↻ 跳过已完成合并的文件: {target_rel}"
-                                ));
-                                summary.idempotent_skipped += 1;
-                                verify_index.record_known_file(target_rel, &target_full, cur_md5);
-                                on_merge_progress(orig_bytes, orig_bytes, true);
-                                continue;
-                            }
-                        }
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        // 2. Full replacement new files (`NewPathInfo`)
-        for (target_rel, zip_new_entry) in &manifest.new_files {
-            if is_deferred_marker(target_rel) != pass {
-                continue;
-            }
-            let target_full = client_root.join(target_rel);
-            let exp_new = manifest.new_md5.get(target_rel).map(String::as_str);
-            let expected_bytes = archive.entry_uncompressed_size(zip_new_entry).unwrap_or(0);
-            let entry_stream = archive.open_entry_stream(zip_new_entry)?;
-            let (actual_md5, written) = write_verified_new_file_with_hook(
-                entry_stream,
-                &target_full,
-                exp_new,
-                policy.stream_buffer_bytes,
-                |cur_written| {
-                    let cap = if expected_bytes > 0 {
-                        cur_written.min(expected_bytes)
-                    } else {
-                        cur_written
-                    };
-                    on_merge_progress(cap, expected_bytes, false);
-                },
-            )?;
-            summary.new_written += 1;
-            verify_index.record_known_file(target_rel, &target_full, actual_md5);
-            let done_bytes = if expected_bytes > 0 { expected_bytes } else { written };
-            on_merge_progress(done_bytes, done_bytes, true);
-        }
-
-        // 3. Empty placeholder files (`EmptyPathInfo`)
-        if !pass {
-            for empty_rel in &manifest.empty_files {
-                let target_full = client_root.join(empty_rel);
-                if let Some(parent) = target_full.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        format!("failed creating dir {}: {e}", parent.display())
-                    })?;
-                }
-                fs::write(&target_full, b"")
-                    .map_err(|e| format!("failed creating empty file {}: {e}", target_full.display()))?;
-                let empty_md5 = Md5Hasher::digest_upper_hex(b"");
-                verify_index.record_known_file(empty_rel, &target_full, empty_md5);
-            }
-
-            // 4. Obsolete deletions (`DelPathInfo`) before committing version markers
-            for del_rel in &manifest.delete_files {
-                let target_full = client_root.join(del_rel);
-                if target_full.exists() {
-                    let _ = fs::remove_file(&target_full);
-                    summary.deleted += 1;
-                }
-                verify_index.entries.remove(del_rel);
-            }
-        }
-    }
-
-    Ok(summary)
+    apply_step_archives_bucketed(
+        client_root,
+        &opened,
+        edge,
+        policy,
+        verify_index,
+        &tracker,
+        on_progress,
+        &mut stage_bridge,
+    )
 }
 
 pub fn commit_local_version3_xml(
@@ -1304,7 +2058,9 @@ pub fn commit_local_version3_xml(
         .map_err(|e| format!("failed syncing temp LocalVersion3.xml: {e}"))?;
     drop(f);
     fs::rename(&tmp, xml_path)
-        .map_err(|e| format!("failed committing LocalVersion3.xml: {e}"))
+        .map_err(|e| format!("failed committing LocalVersion3.xml: {e}"))?;
+    sync_parent_dir(xml_path);
+    Ok(())
 }
 
 /// Fetches `client_all_files_list.dat` and verifies the local client in `Fast` (`< 2s`) or `Deep` mode.
@@ -1899,16 +2655,23 @@ fn fetch_text_with_fallback(
     match agent.get(primary_url).call() {
         Ok(resp) => resp
             .into_string()
-            .map_err(|e| format!("failed reading response from {primary_url}: {e}")),
-        Err(primary_err) if !backup_url.is_empty() && backup_url != primary_url => agent
-            .get(backup_url)
-            .call()
-            .map_err(|backup_err| {
-                format!("primary CDN failed ({primary_err}); backup CDN failed ({backup_err})")
-            })?
-            .into_string()
-            .map_err(|e| format!("failed reading backup response: {e}")),
-        Err(err) => Err(format!("HTTP request failed ({primary_url}): {err}")),
+            .map_err(|e| format!("failed reading CDN response: {e}")),
+        Err(primary_err) if !backup_url.is_empty() && backup_url != primary_url => {
+            let p_msg = crate::auth::format_redacted_ureq_error("primary CDN", primary_err);
+            agent
+                .get(backup_url)
+                .call()
+                .map_err(|backup_err| {
+                    let b_msg = crate::auth::format_redacted_ureq_error("backup CDN", backup_err);
+                    format!("primary CDN failed ({p_msg}); backup CDN failed ({b_msg})")
+                })?
+                .into_string()
+                .map_err(|e| format!("failed reading backup response: {e}"))
+        }
+        Err(err) => Err(crate::auth::format_redacted_ureq_error(
+            "HTTP request failed",
+            err,
+        )),
     }
 }
 
@@ -1926,7 +2689,7 @@ fn fetch_signed_bytes_with_fallback(
         }
         let resp = req
             .call()
-            .map_err(|e| format!("signed CDN GET failed: {e}"))?;
+            .map_err(|e| crate::auth::format_redacted_ureq_error("signed CDN GET failed", e))?;
         let mut buf = Vec::new();
         resp.into_reader()
             .take(16 * 1024 * 1024)
@@ -2061,7 +2824,7 @@ where
         }
         let resp = req
             .call()
-            .map_err(|e| format!("CDN file download failed: {e}"))?;
+            .map_err(|e| crate::auth::format_redacted_ureq_error("CDN file download failed", e))?;
         Ok((resp.status(), resp.into_reader()))
     };
 
@@ -2153,6 +2916,7 @@ where
 
     fs::rename(&part_path, dest_path)
         .map_err(|e| format!("failed committing downloaded file {}: {e}", dest_path.display()))?;
+    sync_parent_dir(dest_path);
     Ok(total_paused)
 }
 
@@ -2337,8 +3101,22 @@ mod tests {
         assert_eq!(parsed.files.len(), 1);
         assert_eq!(parsed.files[0].rel_path, "game/ffxiv_dx11.exe");
 
+        let traversal_list = "https://ff14.jijiagames.com/v3client/build/100001900/8847/apppc/1179|100001900|0.0.0.31\r\n..\\outside.dll|128|B5D62F5C56F87CDCE03B875469C0144B\r\n";
+        assert!(
+            parse_all_files_list(traversal_list).is_err(),
+            "parse_all_files_list must reject .. path traversal!"
+        );
+
         let traversal_xml = r#"<XMLROOT><NewPathInfo><NewPathSubItem Key="..\evil.dll" Value="Pkg\evil.dll"/></NewPathInfo></XMLROOT>"#;
         assert!(parse_patch_delta_direct_xml(traversal_xml).is_err());
+
+        // Fail-closed MD5 check: missing NewMD5Info or missing OriginMD5Info/ResultMD5Info must fail
+        let missing_new_md5_xml =
+            r#"<XMLROOT><NewPathInfo><NewPathSubItem Key="game\a.dat" Value="Pkg\game\a.dat"/></NewPathInfo></XMLROOT>"#;
+        assert!(parse_and_validate_patch_manifest_fail_closed(missing_new_md5_xml).is_err());
+        let missing_delta_md5_xml =
+            r#"<XMLROOT><DeltaPathInfo><DeltaPathSubItem Key="game\a.dat" Value="Pkg\game\a.dat.delta"/></DeltaPathInfo></XMLROOT>"#;
+        assert!(parse_and_validate_patch_manifest_fail_closed(missing_delta_md5_xml).is_err());
 
         let m_def_url = build_apppc_file_url(
             "https://ff.autopatch.sdo.com/v3launcher/build/791000814/8821/apppc/1208",
@@ -2494,5 +3272,209 @@ mod tests {
         let t1 = Instant::now();
         limiter.consume(200 * 1024, &ctrl);
         assert!(t1.elapsed() >= Duration::from_millis(80));
+    }
+
+    #[test]
+    fn multi_zip_step_defers_ffxivgame_ver_across_archives_and_hydrates_in_parallel_monotonically() {
+        let dir = PathBuf::from(format!(
+            "/tmp/sharlayan-multizip-parallel-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let client_root = dir.join("FF14");
+        fs::create_dir_all(client_root.join("game")).unwrap();
+
+        let old_ver = b"2026.10.06.0000.0000";
+        let new_ver = b"2026.11.03.0000.0000";
+        let real_ver_delta: [u8; 27] = [
+            0xd6, 0xc3, 0xc4, 0x00, 0x00, 0x05, 0x14, 0x00, 0x12, 0x14, 0x00, 0x04, 0x03, 0x02,
+            0x28, 0x0c, 0x03, 0xc8, 0x31, 0x2e, 0x30, 0x33, 0x16, 0x05, 0x1a, 0x00, 0x0a,
+        ];
+        fs::write(client_root.join("game/ffxivgame.ver"), old_ver).unwrap();
+
+        // ZIP 1 carries `game/ffxivgame.ver` + 3 new data files + DeltaMD5Info
+        let f1 = vec![0x11u8; 32 * 1024];
+        let f2 = vec![0x22u8; 48 * 1024];
+        let f3 = vec![0x33u8; 64 * 1024];
+        let xml1 = format!(
+            r#"<XMLROOT>
+<DeltaPathInfo><DeltaPathSubItem Key="game\ffxivgame.ver" Value="Pkg\game\ffxivgame.ver.delta"/></DeltaPathInfo>
+<DeltaMD5Info><DeltaMD5SubItem Key="game\ffxivgame.ver" Value="{}"/></DeltaMD5Info>
+<OriginMD5Info><OriginMD5SubItem Key="game\ffxivgame.ver" Value="{}"/></OriginMD5Info>
+<ResultMD5Info><ResultMD5SubItem Key="game\ffxivgame.ver" Value="{}"/></ResultMD5Info>
+<NewPathInfo>
+  <NewPathSubItem Key="game\p1.dat" Value="Pkg\game\p1.dat"/>
+  <NewPathSubItem Key="game\p2.dat" Value="Pkg\game\p2.dat"/>
+  <NewPathSubItem Key="game\p3.dat" Value="Pkg\game\p3.dat"/>
+</NewPathInfo>
+<NewMD5Info>
+  <NewMD5SubItem Key="game\p1.dat" Value="{}"/>
+  <NewMD5SubItem Key="game\p2.dat" Value="{}"/>
+  <NewMD5SubItem Key="game\p3.dat" Value="{}"/>
+</NewMD5Info>
+</XMLROOT>"#,
+            Md5Hasher::digest_upper_hex(&real_ver_delta),
+            Md5Hasher::digest_upper_hex(old_ver),
+            Md5Hasher::digest_upper_hex(new_ver),
+            Md5Hasher::digest_upper_hex(&f1),
+            Md5Hasher::digest_upper_hex(&f2),
+            Md5Hasher::digest_upper_hex(&f3),
+        );
+        let zip1_path = dir.join("part1.zip");
+        fs::write(
+            &zip1_path,
+            build_synthetic_zip(&[
+                ("patch_delta_direct.dat", xml1.as_bytes()),
+                ("Pkg\\game\\ffxivgame.ver.delta", &real_ver_delta),
+                ("Pkg\\game\\p1.dat", &f1),
+                ("Pkg\\game\\p2.dat", &f2),
+                ("Pkg\\game\\p3.dat", &f3),
+            ]),
+        )
+        .unwrap();
+
+        // ZIP 2 initially has a corrupted MD5 so the multi-ZIP step fails AFTER ZIP 1's data files!
+        let f4 = vec![0x44u8; 40 * 1024];
+        let f5 = vec![0x55u8; 56 * 1024];
+        let xml2_bad = format!(
+            r#"<XMLROOT>
+<NewPathInfo>
+  <NewPathSubItem Key="game\p4.dat" Value="Pkg\game\p4.dat"/>
+  <NewPathSubItem Key="game\p5.dat" Value="Pkg\game\p5.dat"/>
+</NewPathInfo>
+<NewMD5Info>
+  <NewMD5SubItem Key="game\p4.dat" Value="{}"/>
+  <NewMD5SubItem Key="game\p5.dat" Value="00000000000000000000000000000000"/>
+</NewMD5Info>
+</XMLROOT>"#,
+            Md5Hasher::digest_upper_hex(&f4),
+        );
+        let zip2_bad_path = dir.join("part2_bad.zip");
+        fs::write(
+            &zip2_bad_path,
+            build_synthetic_zip(&[
+                ("patch_delta_direct.dat", xml2_bad.as_bytes()),
+                ("Pkg\\game\\p4.dat", &f4),
+                ("Pkg\\game\\p5.dat", &f5),
+            ]),
+        )
+        .unwrap();
+
+        let edge = PatchEdge {
+            name: "multizip-30-31".into(),
+            from: "0.0.0.30".into(),
+            to: "0.0.0.31".into(),
+            version_view: "2026.11.03.0000.0000_7.58".into(),
+            file_list_url: String::new(),
+            md5: String::new(),
+        };
+        let nvme_policy = IoSchedulePolicy::from_storage_kind(StorageKind::NvmeSsd, &client_root, 8);
+        assert_eq!(effective_merge_concurrency(&nvme_policy), 4);
+        let mut v_idx = VerifyIndex::default();
+
+        // Open both ZIPs for attempt 1 (must fail on `p5.dat` MD5 mismatch AND leave `ffxivgame.ver` at `old_ver`!)
+        let open_pair = |p1: &Path, p2: &Path| {
+            [p1, p2]
+                .into_iter()
+                .map(|zp| {
+                    let a = PatchZipArchive::open(zp).unwrap();
+                    let xb = a.read_entry_to_vec("patch_delta_direct.dat").unwrap();
+                    let m = parse_and_validate_patch_manifest_fail_closed(
+                        &String::from_utf8_lossy(&xb),
+                    )
+                    .unwrap();
+                    (a, m)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let opened_bad = open_pair(&zip1_path, &zip2_bad_path);
+        let tracker_bad = GlobalMergeTracker::new(240 * 1024, 6);
+        let res_bad = apply_step_archives_bucketed(
+            &client_root,
+            &opened_bad,
+            &edge,
+            &nvme_policy,
+            &mut v_idx,
+            &tracker_bad,
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(res_bad.is_err(), "corrupted ZIP 2 must fail step");
+        assert_eq!(
+            fs::read(client_root.join("game/ffxivgame.ver")).unwrap(),
+            old_ver,
+            "P1-2 regression: ZIP 1 must NOT advance ffxivgame.ver when ZIP 2 fails!"
+        );
+
+        // Attempt 2: valid ZIP 2 -> 4-worker parallel NVMe hydration succeeds with monotonic progress!
+        let xml2_good = format!(
+            r#"<XMLROOT>
+<NewPathInfo>
+  <NewPathSubItem Key="game\p4.dat" Value="Pkg\game\p4.dat"/>
+  <NewPathSubItem Key="game\p5.dat" Value="Pkg\game\p5.dat"/>
+</NewPathInfo>
+<NewMD5Info>
+  <NewMD5SubItem Key="game\p4.dat" Value="{}"/>
+  <NewMD5SubItem Key="game\p5.dat" Value="{}"/>
+</NewMD5Info>
+</XMLROOT>"#,
+            Md5Hasher::digest_upper_hex(&f4),
+            Md5Hasher::digest_upper_hex(&f5),
+        );
+        let zip2_good_path = dir.join("part2_good.zip");
+        fs::write(
+            &zip2_good_path,
+            build_synthetic_zip(&[
+                ("patch_delta_direct.dat", xml2_good.as_bytes()),
+                ("Pkg\\game\\p4.dat", &f4),
+                ("Pkg\\game\\p5.dat", &f5),
+            ]),
+        )
+        .unwrap();
+
+        let opened_good = open_pair(&zip1_path, &zip2_good_path);
+        let total_w: u64 = opened_good
+            .iter()
+            .map(|(a, m)| estimate_manifest_merge_weight(&client_root, a, m).0)
+            .sum();
+        let tracker_good = GlobalMergeTracker::new(total_w, 6);
+        let mut observed_bytes = Vec::new();
+        let sum_good = apply_step_archives_bucketed(
+            &client_root,
+            &opened_good,
+            &edge,
+            &nvme_policy,
+            &mut v_idx,
+            &tracker_good,
+            &mut |_| {},
+            &mut |st| {
+                if let PatchStageProgress::Applying {
+                    processed_bytes, ..
+                } = st
+                {
+                    observed_bytes.push(processed_bytes);
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sum_good.delta_applied, 1);
+        assert_eq!(sum_good.new_written, 5);
+        assert_eq!(
+            fs::read(client_root.join("game/ffxivgame.ver")).unwrap(),
+            new_ver
+        );
+        for win in observed_bytes.windows(2) {
+            assert!(
+                win[1] >= win[0],
+                "parallel hydration progress dipped backward: {} -> {}",
+                win[0],
+                win[1]
+            );
+        }
+        assert_eq!(observed_bytes.last().copied(), Some(total_w));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

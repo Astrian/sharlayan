@@ -40,6 +40,10 @@ pub struct CachedFileFingerprint {
     pub size: u64,
     pub mtime_sec: i64,
     pub mtime_nsec: i64,
+    #[serde(default)]
+    pub ctime_sec: i64,
+    #[serde(default)]
+    pub ctime_nsec: i64,
     pub md5_upper: String,
 }
 
@@ -68,10 +72,18 @@ impl VerifyIndex {
         let json = serde_json::to_string(self)
             .map_err(|e| format!("failed serializing verify index: {e}"))?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)
-            .map_err(|e| format!("failed writing verify index {}: {e}", tmp.display()))?;
+        {
+            use std::io::Write as _;
+            let mut f = File::create(&tmp)
+                .map_err(|e| format!("failed creating verify index {}: {e}", tmp.display()))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("failed writing verify index {}: {e}", tmp.display()))?;
+            let _ = f.sync_all();
+        }
         fs::rename(&tmp, path)
-            .map_err(|e| format!("failed committing verify index {}: {e}", path.display()))
+            .map_err(|e| format!("failed committing verify index {}: {e}", path.display()))?;
+        crate::patch::sync_parent_dir(path);
+        Ok(())
     }
 
     pub fn record_known_file(&mut self, rel_path: &str, full_path: &Path, md5_upper: String) {
@@ -84,6 +96,8 @@ impl VerifyIndex {
                     size: meta.len(),
                     mtime_sec: meta.mtime(),
                     mtime_nsec: meta.mtime_nsec(),
+                    ctime_sec: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
                     md5_upper: md5_upper.to_ascii_uppercase(),
                 },
             );
@@ -134,6 +148,8 @@ struct StatSnapshot {
     size: u64,
     mtime_sec: i64,
     mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
 }
 
 /// Verifies `manifest` against `client_root` according to `mode` and storage `policy`,
@@ -195,15 +211,21 @@ pub fn verify_manifest_files(
             size: actual_size,
             mtime_sec: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
         };
 
         if mode == VerifyMode::Fast {
             if let Some(cached) = index.entries.get(&rel) {
+                let ctime_matches = (cached.ctime_sec == 0 && cached.ctime_nsec == 0)
+                    || (cached.ctime_sec == snap.ctime_sec
+                        && cached.ctime_nsec == snap.ctime_nsec);
                 if cached.dev == snap.dev
                     && cached.ino == snap.ino
                     && cached.size == snap.size
                     && cached.mtime_sec == snap.mtime_sec
                     && cached.mtime_nsec == snap.mtime_nsec
+                    && ctime_matches
                 {
                     stat_hits += 1;
                     if !cached.md5_upper.eq_ignore_ascii_case(&item.md5_upper) {
@@ -252,6 +274,8 @@ pub fn verify_manifest_files(
                                 size: st.size,
                                 mtime_sec: st.mtime_sec,
                                 mtime_nsec: st.mtime_nsec,
+                                ctime_sec: st.ctime_sec,
+                                ctime_nsec: st.ctime_nsec,
                                 md5_upper: actual_md5.clone(),
                             },
                         );
@@ -312,6 +336,8 @@ pub fn verify_manifest_files(
                                 size: st.size,
                                 mtime_sec: st.mtime_sec,
                                 mtime_nsec: st.mtime_nsec,
+                                ctime_sec: st.ctime_sec,
+                                ctime_nsec: st.ctime_nsec,
                                 md5_upper: actual_md5.clone(),
                             },
                         );
@@ -410,11 +436,41 @@ mod tests {
         assert!(rep3.is_clean());
         assert_eq!(rep3.hashed_files, 2);
 
-        // 4. Size tampering is caught immediately
+        // 4. Same-size tampering with restored `mtime` is STILL caught via `ctime` change!
+        let orig_meta = fs::metadata(&p1).unwrap();
+        {
+            use std::fs::OpenOptions;
+            use std::io::Write;
+            // Sleep 5ms so kernel inode `ctime` advances on in-place overwrite
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let mut f = OpenOptions::new().write(true).open(&p1).unwrap();
+            f.write_all(b"ALPHA_TAMPERED_99").unwrap(); // exact same 17 bytes & same inode!
+        }
+        unsafe {
+            let c_p1 = std::ffi::CString::new(p1.to_str().unwrap()).unwrap();
+            let times = [
+                libc::timespec {
+                    tv_sec: orig_meta.atime(),
+                    tv_nsec: orig_meta.atime_nsec(),
+                },
+                libc::timespec {
+                    tv_sec: orig_meta.mtime(),
+                    tv_nsec: orig_meta.mtime_nsec(),
+                },
+            ];
+            let _ = libc::utimensat(libc::AT_FDCWD, c_p1.as_ptr(), times.as_ptr(), 0);
+        }
+        let rep_same_sz =
+            verify_manifest_files(&dir, &manifest, VerifyMode::Fast, &sd_policy, &mut idx);
+        assert!(
+            rep_same_sz.issues.iter().any(|i| i.rel_path == "game/a.dat"),
+            "Fast verify with ctime must catch same-size + restored-mtime tampering!"
+        );
+
+        // 5. Size tampering is caught immediately
         fs::write(&p2, b"corrupted").unwrap();
         let rep4 = verify_manifest_files(&dir, &manifest, VerifyMode::Fast, &sd_policy, &mut idx);
-        assert_eq!(rep4.issues.len(), 1);
-        assert_eq!(rep4.issues[0].rel_path, "game/b.dat");
+        assert!(rep4.issues.iter().any(|i| i.rel_path == "game/b.dat"));
 
         let _ = fs::remove_dir_all(&dir);
     }

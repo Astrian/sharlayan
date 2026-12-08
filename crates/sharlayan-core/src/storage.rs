@@ -124,58 +124,173 @@ pub fn default_persistent_staging_dir() -> PathBuf {
     PathBuf::from("/tmp/sharlayan-staging")
 }
 
+/// Extra sysfs device attributes used to distinguish MicroSD vs soldered eMMC vs USB flash.
+#[derive(Debug, Clone, Default)]
+pub struct BlockDeviceSysfsHints {
+    pub rotational: Option<bool>,
+    pub removable: Option<bool>,
+    pub is_usb: bool,
+    /// `/sys/block/<mmcblk>/device/type` (`"SD"`, `"SDIO"`, `"MMC"`, etc.).
+    pub mmc_type: Option<String>,
+}
+
 /// Classifies a Linux block device name (e.g., `mmcblk0p1`, `nvme0n1p3`, `sda1`).
 pub fn classify_block_device(dev_name: &str, rotational: Option<bool>) -> StorageKind {
-    if dev_name.starts_with("mmcblk") {
+    classify_block_device_with_hints(
+        dev_name,
+        &BlockDeviceSysfsHints {
+            rotational,
+            ..Default::default()
+        },
+    )
+}
+
+/// Classifies a physical base block device using `/sys/block/<dev>` attributes:
+/// - `mmcblk*` with `device/type == "MMC"` (internal soldered eMMC, e.g. 64GB Steam Deck) -> `StandardSsd`
+/// - `mmcblk*` (MicroSD / SDIO) -> `RemovableFlash`
+/// - `nvme*` -> `NvmeSsd`
+/// - USB or removable non-rotational flash (`sd*` thumb drives / card readers) -> `RemovableFlash`
+pub fn classify_block_device_with_hints(
+    dev_name: &str,
+    hints: &BlockDeviceSysfsHints,
+) -> StorageKind {
+    let base = strip_partition_suffix(dev_name);
+    if base.starts_with("mmcblk") {
+        if hints
+            .mmc_type
+            .as_deref()
+            .map(|t| t.trim().eq_ignore_ascii_case("MMC"))
+            .unwrap_or(false)
+            && hints.removable != Some(true)
+        {
+            return StorageKind::StandardSsd;
+        }
         return StorageKind::RemovableFlash;
     }
-    if dev_name.starts_with("nvme") {
+    if base.starts_with("nvme") {
         return StorageKind::NvmeSsd;
     }
-    match rotational {
-        Some(true) => StorageKind::RotationalHdd,
+    if hints.rotational == Some(true) {
+        return StorageKind::RotationalHdd;
+    }
+    if hints.is_usb || hints.removable == Some(true) {
+        return StorageKind::RemovableFlash;
+    }
+    match hints.rotational {
         Some(false) => StorageKind::StandardSsd,
+        Some(true) => StorageKind::RotationalHdd,
         None => StorageKind::Unknown,
     }
 }
 
-/// Resolves the longest-prefix mount in `/proc/mounts` for `target_dir` and inspects `/sys/block`.
+/// Resolves the longest-prefix mount in `/proc/mounts` for `target_dir` and inspects `/sys`.
 pub fn detect_storage_kind(target_dir: &Path) -> StorageKind {
     let canonical = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
     let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
         return StorageKind::Unknown;
     };
+    detect_storage_kind_from_mounts_and_sysfs(&canonical, &mounts, Path::new("/sys"), |dev_path| {
+        fs::canonicalize(dev_path).ok()
+    })
+}
 
-    let mut best_mount_len = 0usize;
-    let mut best_dev = None::<String>;
-    for line in mounts.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(dev), Some(mnt)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if !dev.starts_with("/dev/") {
-            continue;
-        }
-        let mnt_path = Path::new(mnt);
-        if canonical.starts_with(mnt_path) && mnt.len() >= best_mount_len {
-            best_mount_len = mnt.len();
-            best_dev = dev.strip_prefix("/dev/").map(str::to_owned);
-        }
-    }
-
-    let Some(dev_name) = best_dev else {
+fn detect_storage_kind_from_mounts_and_sysfs<F>(
+    canonical_target: &Path,
+    mounts: &str,
+    sysfs_root: &Path,
+    resolve_dev_node: F,
+) -> StorageKind
+where
+    F: Fn(&Path) -> Option<PathBuf>,
+{
+    let Some(raw_dev) = backing_block_dev_for_canonical(canonical_target, mounts) else {
         return StorageKind::Unknown;
     };
-    let base_block = strip_partition_suffix(&dev_name);
-    let rotational = fs::read_to_string(format!("/sys/block/{base_block}/queue/rotational"))
-        .ok()
-        .and_then(|s| match s.trim() {
-            "0" => Some(false),
-            "1" => Some(true),
-            _ => None,
-        });
+    let resolved_dev = resolve_dev_node(Path::new(&raw_dev)).unwrap_or_else(|| PathBuf::from(&raw_dev));
+    let Some(short_dev) = resolved_dev
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return StorageKind::Unknown;
+    };
 
-    classify_block_device(base_block, rotational)
+    let phys_base = resolve_physical_base_block(short_dev, sysfs_root);
+    let hints = read_sysfs_block_hints(&phys_base, sysfs_root);
+    classify_block_device_with_hints(&phys_base, &hints)
+}
+
+/// Walks `<sysfs_root>/class/block/<dev>/slaves/*` (e.g. `dm-0` LUKS / LVM mapper) up to depth 4
+/// to uncover the underlying physical block device (`nvme0n1`, `mmcblk0`, `sda`, etc.).
+fn resolve_physical_base_block(short_dev: &str, sysfs_root: &Path) -> String {
+    let mut current = short_dev.to_string();
+    for _ in 0..4 {
+        let slaves_dir = sysfs_root.join("class/block").join(&current).join("slaves");
+        let first_slave = fs::read_dir(&slaves_dir).ok().and_then(|mut it| {
+            it.find_map(|entry| {
+                entry
+                    .ok()
+                    .and_then(|e| e.file_name().into_string().ok())
+                    .filter(|s| !s.is_empty())
+            })
+        });
+        if let Some(slave) = first_slave {
+            current = slave;
+            continue;
+        }
+        let stripped = strip_partition_suffix(&current);
+        if stripped != current
+            && sysfs_root
+                .join("class/block")
+                .join(stripped)
+                .join("slaves")
+                .is_dir()
+        {
+            current = stripped.to_string();
+            continue;
+        }
+        break;
+    }
+    strip_partition_suffix(&current).to_string()
+}
+
+fn read_sysfs_block_hints(base_block: &str, sysfs_root: &Path) -> BlockDeviceSysfsHints {
+    let block_dir = sysfs_root.join("block").join(base_block);
+    let parse_flag = |rel: &str| -> Option<bool> {
+        fs::read_to_string(block_dir.join(rel))
+            .ok()
+            .and_then(|s| match s.trim() {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            })
+    };
+    let rotational = parse_flag("queue/rotational");
+    let removable = parse_flag("removable");
+    let mmc_type = fs::read_to_string(block_dir.join("device/type"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let is_usb = fs::canonicalize(&block_dir)
+        .or_else(|_| fs::read_link(&block_dir))
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .map(|s| s.contains("/usb"))
+        .unwrap_or(false)
+        || fs::canonicalize(block_dir.join("device"))
+            .or_else(|_| fs::read_link(block_dir.join("device")))
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .map(|s| s.contains("/usb"))
+            .unwrap_or(false);
+
+    BlockDeviceSysfsHints {
+        rotational,
+        removable,
+        is_usb,
+        mmc_type,
+    }
 }
 
 fn strip_partition_suffix(dev_name: &str) -> &str {
@@ -358,13 +473,18 @@ fn format_volume_display_label(mount_path: &Path, kind: StorageKind) -> String {
 
 fn backing_block_dev_for_path(target_dir: &Path, mounts: &str) -> Option<String> {
     let canonical = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    backing_block_dev_for_canonical(&canonical, mounts)
+}
+
+fn backing_block_dev_for_canonical(canonical: &Path, mounts: &str) -> Option<String> {
     let mut best_len = 0usize;
     let mut best_dev = None;
     for line in mounts.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(dev), Some(raw_mnt)) = (parts.next(), parts.next()) else {
+        let (Some(raw_dev), Some(raw_mnt)) = (parts.next(), parts.next()) else {
             continue;
         };
+        let dev = unescape_proc_mount_field(raw_dev);
         if !dev.starts_with("/dev/") {
             continue;
         }
@@ -372,7 +492,7 @@ fn backing_block_dev_for_path(target_dir: &Path, mounts: &str) -> Option<String>
         let mnt_path = Path::new(&mnt_str);
         if canonical.starts_with(mnt_path) && mnt_str.len() >= best_len {
             best_len = mnt_str.len();
-            best_dev = Some(dev.to_string());
+            best_dev = Some(dev);
         }
     }
     best_dev
@@ -464,5 +584,94 @@ mod tests {
             16,
         );
         assert_eq!(nvme_policy.file_concurrency, 8);
+    }
+
+    #[test]
+    fn unescapes_proc_mounts_spaces_and_resolves_usb_emmc_and_luks_slaves() {
+        let fake_sys = env::temp_dir().join(format!(
+            "sharlayan_sysfs_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&fake_sys);
+
+        // 1. MicroSD `mmcblk0` (`device/type = SD`)
+        fs::create_dir_all(fake_sys.join("block/mmcblk0/queue")).unwrap();
+        fs::create_dir_all(fake_sys.join("block/mmcblk0/device")).unwrap();
+        fs::write(fake_sys.join("block/mmcblk0/queue/rotational"), "0\n").unwrap();
+        fs::write(fake_sys.join("block/mmcblk0/device/type"), "SD\n").unwrap();
+
+        // 2. Soldered eMMC `mmcblk1` (`device/type = MMC`, `removable = 0`)
+        fs::create_dir_all(fake_sys.join("block/mmcblk1/queue")).unwrap();
+        fs::create_dir_all(fake_sys.join("block/mmcblk1/device")).unwrap();
+        fs::write(fake_sys.join("block/mmcblk1/queue/rotational"), "0\n").unwrap();
+        fs::write(fake_sys.join("block/mmcblk1/removable"), "0\n").unwrap();
+        fs::write(fake_sys.join("block/mmcblk1/device/type"), "MMC\n").unwrap();
+
+        // 3. USB flash thumb drive `sda` (`rotational = 0`, `removable = 1`)
+        fs::create_dir_all(fake_sys.join("block/sda/queue")).unwrap();
+        fs::write(fake_sys.join("block/sda/queue/rotational"), "0\n").unwrap();
+        fs::write(fake_sys.join("block/sda/removable"), "1\n").unwrap();
+
+        // 4. LUKS `/dev/mapper/luks-nvme` -> `/dev/dm-0` -> `slaves/nvme0n1p3`
+        fs::create_dir_all(fake_sys.join("block/nvme0n1/queue")).unwrap();
+        fs::write(fake_sys.join("block/nvme0n1/queue/rotational"), "0\n").unwrap();
+        fs::create_dir_all(fake_sys.join("class/block/dm-0/slaves/nvme0n1p3")).unwrap();
+
+        let mounts = "\
+/dev/mapper/luks-nvme / btrfs rw 0 0
+/dev/mmcblk0p1 /run/media/deck/SD\\040Card ext4 rw 0 0
+/dev/mmcblk1p1 /var/mnt/emmc_pool ext4 rw 0 0
+/dev/sda1 /run/media/deck/USB\\040Flash exfat rw 0 0
+";
+        let resolver = |dev: &Path| -> Option<PathBuf> {
+            if dev == Path::new("/dev/mapper/luks-nvme") {
+                Some(PathBuf::from("/dev/dm-0"))
+            } else {
+                Some(dev.to_path_buf())
+            }
+        };
+
+        assert_eq!(
+            detect_storage_kind_from_mounts_and_sysfs(
+                Path::new("/run/media/deck/SD Card/FF14"),
+                mounts,
+                &fake_sys,
+                resolver,
+            ),
+            StorageKind::RemovableFlash,
+            "mount point with \\040 space escape must match MicroSD!"
+        );
+        assert_eq!(
+            detect_storage_kind_from_mounts_and_sysfs(
+                Path::new("/var/mnt/emmc_pool/FF14"),
+                mounts,
+                &fake_sys,
+                resolver,
+            ),
+            StorageKind::StandardSsd,
+            "soldered internal eMMC (type=MMC) must classify as StandardSsd!"
+        );
+        assert_eq!(
+            detect_storage_kind_from_mounts_and_sysfs(
+                Path::new("/run/media/deck/USB Flash/FF14"),
+                mounts,
+                &fake_sys,
+                resolver,
+            ),
+            StorageKind::RemovableFlash,
+            "removable USB flash drive must classify as RemovableFlash!"
+        );
+        assert_eq!(
+            detect_storage_kind_from_mounts_and_sysfs(
+                Path::new("/var/home/deck/.sharlayan/game_bin"),
+                mounts,
+                &fake_sys,
+                resolver,
+            ),
+            StorageKind::NvmeSsd,
+            "LUKS /dev/mapper -> dm-0 -> slaves/nvme0n1p3 must classify as NvmeSsd!"
+        );
+
+        let _ = fs::remove_dir_all(&fake_sys);
     }
 }

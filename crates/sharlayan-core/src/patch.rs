@@ -174,6 +174,7 @@ pub fn apply_xdelta3_file_1read3compute_with_retention<D: Read, F: FnMut(u64)>(
                 target_file_path.display()
             )
         })?;
+        sync_parent_dir(target_file_path);
 
         Ok(PatchApplyStats {
             origin_md5_upper,
@@ -271,6 +272,7 @@ pub fn write_verified_new_file_with_hook<R: Read, F: FnMut(u64)>(
         drop(inner);
         fs::rename(&tmp_path, target_file_path)
             .map_err(|e| format!("rename error onto {}: {e}", target_file_path.display()))?;
+        sync_parent_dir(target_file_path);
         Ok((actual_md5, written))
     })();
 
@@ -278,6 +280,16 @@ pub fn write_verified_new_file_with_hook<R: Read, F: FnMut(u64)>(
         let _ = fs::remove_file(&tmp_path);
     }
     res
+}
+
+/// Best-effort `fsync` on `target`'s parent directory so atomic `rename` directory entries
+/// are persisted to storage media in crash-safe commit order.
+pub fn sync_parent_dir(target: &Path) {
+    if let Some(parent) = target.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
 }
 
 pub fn temp_patch_path_for(target: &Path) -> PathBuf {
@@ -745,9 +757,10 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
 
         let mut cursor: &[u8] = &delta_win_buf;
         let target_win_len = read_varint_usize_slice(&mut cursor)?;
-        if target_win_len > 256 * 1024 * 1024 {
+        const MAX_VCD_TARGET_WIN_LEN: usize = 64 * 1024 * 1024;
+        if target_win_len > MAX_VCD_TARGET_WIN_LEN {
             return Err(format!(
-                "VCDIFF target window length {target_win_len} exceeds 256 MiB safety cap"
+                "VCDIFF target window length {target_win_len} exceeds 64 MiB safety cap"
             ));
         }
 
@@ -790,13 +803,14 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
 
         cache.reset();
         target_win.clear();
-        target_win.reserve(target_win_len);
+        target_win.reserve(target_win_len.min(64 * 1024));
 
         while !inst_sec.is_empty() {
             let opcode = read_u8_slice(&mut inst_sec)?;
             let (op1, op2) = DEFAULT_CODE_TABLE[opcode as usize];
             execute_vcd_op(
                 op1,
+                target_win_len,
                 &src_buf,
                 &mut target_win,
                 &mut data_sec,
@@ -806,6 +820,7 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
             )?;
             execute_vcd_op(
                 op2,
+                target_win_len,
                 &src_buf,
                 &mut target_win,
                 &mut data_sec,
@@ -857,8 +872,10 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn execute_vcd_op(
     op: VcdOp,
+    target_win_cap: usize,
     src_buf: &[u8],
     target_win: &mut Vec<u8>,
     data_sec: &mut &[u8],
@@ -866,6 +883,7 @@ fn execute_vcd_op(
     addr_sec: &mut &[u8],
     cache: &mut AddrCache,
 ) -> Result<(), String> {
+    let remaining_cap = target_win_cap.saturating_sub(target_win.len());
     match op {
         VcdOp::Noop => Ok(()),
         VcdOp::Add { size } => {
@@ -874,6 +892,11 @@ fn execute_vcd_op(
             } else {
                 size as usize
             };
+            if len > remaining_cap {
+                return Err(format!(
+                    "VCDIFF ADD length {len} exceeds remaining target window capacity {remaining_cap}"
+                ));
+            }
             if data_sec.len() < len {
                 return Err("VCDIFF ADD overran data section".to_string());
             }
@@ -883,6 +906,11 @@ fn execute_vcd_op(
         }
         VcdOp::Run => {
             let len = read_varint_usize_slice(inst_sec)?;
+            if len > remaining_cap {
+                return Err(format!(
+                    "VCDIFF RUN length {len} exceeds remaining target window capacity {remaining_cap}"
+                ));
+            }
             let byte = read_u8_slice(data_sec)?;
             target_win.resize(target_win.len() + len, byte);
             Ok(())
@@ -893,6 +921,11 @@ fn execute_vcd_op(
             } else {
                 size as usize
             };
+            if len > remaining_cap {
+                return Err(format!(
+                    "VCDIFF COPY length {len} exceeds remaining target window capacity {remaining_cap}"
+                ));
+            }
             let here = src_buf.len() + target_win.len();
             let mut addr = cache.decode(addr_sec, here, mode)?;
             let src_len = src_buf.len();
@@ -1458,5 +1491,77 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_malicious_vcdiff_huge_run_and_copy_without_unbounded_allocation() {
+        fn push_varint(out: &mut Vec<u8>, mut val: u64) {
+            let mut groups = [0u8; 10];
+            let mut n = 0usize;
+            groups[0] = (val & 0x7F) as u8;
+            val >>= 7;
+            n += 1;
+            while val > 0 {
+                groups[n] = ((val & 0x7F) as u8) | 0x80;
+                val >>= 7;
+                n += 1;
+            }
+            for i in (0..n).rev() {
+                out.push(groups[i]);
+            }
+        }
+
+        // 1. Craft VCDIFF stream declaring `target_win_len = 1` with opcode `0` (`RUN`, size=0 -> 1 TiB varint)
+        let mut run_inst = vec![0u8]; // opcode 0 = (VcdOp::Run, VcdOp::Noop)
+        push_varint(&mut run_inst, 1u64 << 40); // 1 TiB RUN!
+        let run_data = vec![b'A'];
+
+        let mut win_payload = Vec::new();
+        push_varint(&mut win_payload, 1); // target_win_len = 1 byte!
+        win_payload.push(0); // delta_indicator = 0
+        push_varint(&mut win_payload, run_data.len() as u64);
+        push_varint(&mut win_payload, run_inst.len() as u64);
+        push_varint(&mut win_payload, 0); // addr_len = 0
+        win_payload.extend_from_slice(&run_data);
+        win_payload.extend_from_slice(&run_inst);
+
+        let mut delta = vec![0xD6, 0xC3, 0xC4, 0x00, 0x00]; // VCDIFF magic + hdr_ind=0
+        delta.push(0x00); // win_ind = 0 (no source segment)
+        push_varint(&mut delta, win_payload.len() as u64);
+        delta.extend_from_slice(&win_payload);
+
+        let err = decode_vcdiff_in_memory(b"seed", &delta)
+            .expect_err("1 TiB RUN inside 1-byte target window must fail before allocation");
+        assert!(
+            err.contains("exceeds remaining target window capacity"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Craft VCDIFF stream declaring `target_win_len = 2` with `COPY` (`opcode 19`, mode=0 SELF, size=0 -> 32 GiB)
+        let mut copy_inst = vec![19u8]; // opcode 19 = (Copy { size: 0, mode: 0 }, Noop)
+        push_varint(&mut copy_inst, 1u64 << 35); // 32 GiB COPY!
+        let copy_addr = vec![0u8];
+
+        let mut copy_win = Vec::new();
+        push_varint(&mut copy_win, 2); // target_win_len = 2 bytes!
+        copy_win.push(0);
+        push_varint(&mut copy_win, 0);
+        push_varint(&mut copy_win, copy_inst.len() as u64);
+        push_varint(&mut copy_win, copy_addr.len() as u64);
+        copy_win.extend_from_slice(&copy_inst);
+        copy_win.extend_from_slice(&copy_addr);
+
+        let mut copy_delta = vec![0xD6, 0xC3, 0xC4, 0x00, 0x00, 0x01]; // WIN_VCD_SOURCE = 1
+        push_varint(&mut copy_delta, 4); // seg_len = 4
+        push_varint(&mut copy_delta, 0); // seg_pos = 0
+        push_varint(&mut copy_delta, copy_win.len() as u64);
+        copy_delta.extend_from_slice(&copy_win);
+
+        let err2 = decode_vcdiff_in_memory(b"seed", &copy_delta)
+            .expect_err("32 GiB COPY inside 2-byte target window must fail before allocation");
+        assert!(
+            err2.contains("exceeds remaining target window capacity"),
+            "unexpected error: {err2}"
+        );
     }
 }

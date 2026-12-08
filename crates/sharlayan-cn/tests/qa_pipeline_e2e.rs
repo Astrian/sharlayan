@@ -700,14 +700,35 @@ fn mock_cdn_zero_to_full_install_with_range_resume_and_multi_hop_patch_oracle() 
     let idx_nvme_path = base_dir.join("nvme_index.json");
     let control = DownloadControl::new(0);
 
-    // Note: first attempt on primary drops halfway; passing same URL as backup exercises Range 206 resume immediately!
+    // Pass empty backup URL on attempt 1 so the injected mid-stream TCP drop surfaces directly,
+    // then retry to prove `.part` HTTP 206 Range resume!
     let v1_manifest_url = format!("{}/v1/client_all_files_list.dat", server.base_url);
     let v1_tpl_url = format!("{}/v1/LocalVersion3.xml", server.base_url);
 
-    // First call hits deliberate TCP EOF during `0a0000.win32.dat0` (leaving partial `.sharlayan.tmp` on disk),
-    // or if retried, resumes cleanly via HTTP 206 Range! Let's run & automatically retry once if first call
-    // observed the injected network drop, proving crash/disconnect `.part` Range resume!
-    let install_res = match install_cn_client_from_endpoints(
+    let first_install_err = install_cn_client_from_endpoints(
+        &agent,
+        &v1_manifest_url,
+        "",
+        &v1_tpl_url,
+        "",
+        Some(&signer),
+        &work_nvme,
+        &nvme_policy,
+        &mut v_idx_nvme,
+        Some(&idx_nvme_path),
+        &control,
+        |_| {},
+        |_| {},
+    )
+    .expect_err("first install attempt must fail on injected mid-stream TCP drop");
+    assert!(
+        first_install_err.contains("network read error")
+            || first_install_err.contains("size mismatch")
+            || first_install_err.contains("download"),
+        "unexpected injected drop error: {first_install_err}"
+    );
+
+    let install_res = install_cn_client_from_endpoints(
         &agent,
         &v1_manifest_url,
         &v1_manifest_url,
@@ -721,25 +742,8 @@ fn mock_cdn_zero_to_full_install_with_range_resume_and_multi_hop_patch_oracle() 
         &control,
         |_| {},
         |_| {},
-    ) {
-        Ok(ok) => ok,
-        Err(_injected_drop_err) => install_cn_client_from_endpoints(
-            &agent,
-            &v1_manifest_url,
-            &v1_manifest_url,
-            &v1_tpl_url,
-            &v1_tpl_url,
-            Some(&signer),
-            &work_nvme,
-            &nvme_policy,
-            &mut v_idx_nvme,
-            Some(&idx_nvme_path),
-            &control,
-            |_| {},
-            |_| {},
-        )
-        .expect("resumed install after TCP drop must succeed via HTTP 206 Range"),
-    };
+    )
+    .expect("resumed install after TCP drop must succeed via HTTP 206 Range");
     assert_eq!(install_res.1, "0.0.0.1");
     assert!(
         *server.range_206_hits.lock().unwrap() >= 1,
@@ -799,10 +803,15 @@ fn mock_cdn_zero_to_full_install_with_range_resume_and_multi_hop_patch_oracle() 
     .unwrap();
 
     // Run normal multi-hop update on NVMe policy (retrying once across injected `1_2.zip` TCP drop)
+    let mut plan_no_backup = plan.clone();
+    plan_no_backup.backup_base_url.clear();
+    // Note: `fl_dat` inside Mock CDN had `backupBaseUrl = origin`, so `download_file_resumable` may
+    // recover on backup in-call OR return Err; either way `range_206_hits` must increment!
+    let range_before_patch = *server.range_206_hits.lock().unwrap();
     if execute_cn_update_plan_with_signer(
         &agent,
         &work_nvme,
-        &plan,
+        &plan_no_backup,
         &nvme_policy,
         &mut v_idx_nvme,
         &control,
@@ -825,6 +834,17 @@ fn mock_cdn_zero_to_full_install_with_range_resume_and_multi_hop_patch_oracle() 
         )
         .expect("resumed patch download after TCP drop must succeed");
     }
+    assert!(
+        *server.range_206_hits.lock().unwrap() > range_before_patch,
+        "injected patch TCP drop must trigger HTTP 206 Range resume"
+    );
+    assert!(
+        !nvme_policy.staging_dir.exists()
+            || fs::read_dir(&nvme_policy.staging_dir)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(true),
+        "staging directory must have zero leftover .zip/.part files after hydration!"
+    );
     assert_trees_identical_to_oracle(&work_nvme, &oracle_v3, "Multi-Hop Patch NVMe -> V3");
 
     // Run crash-recovery update on RemovableFlash policy (`sdcard_direct_write = true`)
@@ -869,7 +889,23 @@ fn mock_cdn_zero_to_full_install_with_range_resume_and_multi_hop_patch_oracle() 
         .unwrap();
     let remote_v3 = parse_all_files_list(&v3_manifest_text).unwrap();
 
-    // Clean deep verify right after hydration must report 0 issues
+    // 1. Clean Fast Verify right after hydration must hit 100% stat cache (0 bytes re-hashed!)
+    let clean_fast = verify_manifest_files(
+        &work_nvme,
+        &remote_v3.files,
+        VerifyMode::Fast,
+        &nvme_policy,
+        &mut v_idx_nvme,
+    );
+    assert!(
+        clean_fast.is_clean(),
+        "hydrated V3 client must pass Fast Verify with 0 issues"
+    );
+    assert_eq!(clean_fast.matched_via_stat_cache, remote_v3.files.len());
+    assert_eq!(clean_fast.hashed_files, 0);
+    assert_eq!(clean_fast.bytes_hashed, 0);
+
+    // 2. Clean Deep Verify right after hydration must ALSO report 0 issues
     let clean_rep = verify_manifest_files(
         &work_nvme,
         &remote_v3.files,
@@ -1227,7 +1263,8 @@ shift 2 || true
 COMPAT="${{STEAM_COMPAT_DATA_PATH}}/pfx/drive_c/FF14Compat"
 
 if [[ "$TARGET" == *"csc.exe"* ]]; then
-    echo "FAKE_COMPILED_BRIDGE" > "${{COMPAT}}/SdoComBridge.exe"
+    echo "CSC_INVOKED=1" >> "{audit}"
+    {{ printf 'MZ'; head -c 640 /dev/zero; }} > "${{COMPAT}}/SdoComBridge.exe"
     exit 0
 fi
 
@@ -1273,6 +1310,17 @@ exit 1
         proton_script: fake_proton_bin,
     };
 
+    // Pre-plant a corrupt half-written `SdoComBridge.exe` with identical `.cs` source to prove
+    // `prepare_prefix_compat` rejects invalid non-PE cached binaries and forces a clean recompile!
+    let pre_compat_dir = compat_data.join("pfx/drive_c/FF14Compat");
+    fs::create_dir_all(&pre_compat_dir).unwrap();
+    fs::write(
+        pre_compat_dir.join("SdoComBridge.cs"),
+        include_str!("../../../compat/SdoComBridge.cs"),
+    )
+    .unwrap();
+    fs::write(pre_compat_dir.join("SdoComBridge.exe"), b"CORRUPT_HALF_EXE").unwrap();
+
     let mut launch_params = BTreeMap::new();
     launch_params.insert("AreaID".into(), "1".into());
     launch_params.insert(
@@ -1308,6 +1356,10 @@ exit 1
     assert_eq!(outcome.game_exit_code, Some(0));
 
     let audit_text = fs::read_to_string(&audit_log).unwrap();
+    assert!(
+        audit_text.contains("CSC_INVOKED=1"),
+        "corrupt non-PE SdoComBridge.exe cache must force a clean csc.exe recompile, got:\n{audit_text}"
+    );
     assert!(
         audit_text.contains("HANDOFF_MODE=600"),
         "ephemeral credential handoff file must be created with strict 0600 mode, got:\n{audit_text}"
