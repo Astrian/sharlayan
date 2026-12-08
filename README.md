@@ -1,10 +1,10 @@
-<div style="display: flex; flex-direction: column; text-align: center; justify-content: center; align-items: center;">
+<div style="display: flex; flex-direction: column; align-items: center;">
 
 <img src="./repo_assets/banner.png" alt="Sharlayan repo marketing banner" />
 
-<p><i>「知识不求人」 (Knowledge seeks no man)</i></p>
+<p style="text-align: center;"><i>「知识不求人」 (Knowledge seeks no man)</i></p>
 
-<p>**Sharlayan** 是一款专为 **Bazzite** 及通用 **Linux 掌机**（如 ROG Ally X、Steam Deck、Legion Go）从零设计的《最终幻想 XIV》原生第三方启动器。</p>
+<p style="text-align: center;">**Sharlayan** 是一款专为 **Bazzite** 及通用 **Linux 掌机**（如 ROG Ally X、Steam Deck、Legion Go）从零设计的《最终幻想 XIV》原生第三方启动器。</p>
 
 </div>
 
