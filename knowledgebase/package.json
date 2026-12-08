@@ -1,0 +1,17 @@
+{
+  "name": "sharlayan-knowledgebase",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev .",
+    "build": "vitepress build .",
+    "preview": "vitepress preview .",
+    "kb:dev": "vitepress dev .",
+    "kb:build": "vitepress build .",
+    "kb:preview": "vitepress preview ."
+  },
+  "devDependencies": {
+    "vitepress": "2.0.0-alpha.21"
+  }
+}
