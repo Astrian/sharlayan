@@ -106,6 +106,17 @@ pub struct DashboardMicaSet {
     pub bottom_bar: DualModeMicaSurface,
 }
 
+/// Computes the exact `(upper_panel_width, upper_panel_height)` shared by `mica.rs` surface baking
+/// and `SystemStat` / `Pref` card layout so `16:9` (`960×540` -> `944×456`) and `16:10`
+/// (`960×600` -> `944×516`) render 1:1 with zero vertical texture compression.
+pub fn compute_upper_panel_dimensions(viewport_w: f32, viewport_h: f32) -> (f32, f32) {
+    let vw = viewport_w.round().clamp(320.0, 2560.0);
+    let vh = viewport_h.round().clamp(240.0, 1600.0);
+    let upper_panel_w = (vw - 16.0).max(320.0);
+    let upper_panel_h = (vh - (BOTTOM_BAR_HEIGHT + BOTTOM_BAR_MARGIN * 2.0) - 8.0).max(200.0);
+    (upper_panel_w, upper_panel_h)
+}
+
 /// Cached decoded wallpaper RGB field enabling fast `< 5ms` re-baking if viewport aspect changes
 /// (e.g. `16:9` `960×540` vs `16:10` `960×600` Steam Deck container).
 #[derive(Debug, Clone)]
@@ -179,8 +190,7 @@ impl MicaWallpaperSource {
         let news_list_compact_rect = MicaRect::new(356.0, 8.0, 400.0, 328.0);
         let progress_bento_rect = MicaRect::new(356.0, 344.0, 400.0, 120.0);
 
-        let upper_panel_w = (vw as f32 - 16.0).max(320.0);
-        let upper_panel_h = (vh as f32 - (BOTTOM_BAR_HEIGHT + BOTTOM_BAR_MARGIN * 2.0) - 8.0).max(200.0);
+        let (upper_panel_w, upper_panel_h) = compute_upper_panel_dimensions(vw as f32, vh as f32);
         let status_panel_rect = MicaRect::new(8.0, 8.0, upper_panel_w, upper_panel_h);
         let pref_categories_rect = MicaRect::new(8.0, 8.0, 180.0, upper_panel_h);
         let pref_body_rect =
@@ -1118,5 +1128,11 @@ mod tests {
         let i0 = (120 * 960 + 120) * 3;
         let i1 = (120 * 960 + 121) * 3;
         assert!((blurred[i0] - blurred[i1]).abs() < 1e-3);
+
+        // Verify 16:9 (`960×540` -> `944×456`) and 16:10 (`960×600` -> `944×516`) upper panel parity
+        assert_eq!(compute_upper_panel_dimensions(960.0, 540.0), (944.0, 456.0));
+        assert_eq!(compute_upper_panel_dimensions(960.0, 600.0), (944.0, 516.0));
+        let set_16_10 = src.bake_dashboard_set(960.0, 600.0);
+        assert_eq!((set_16_10.viewport_w, set_16_10.viewport_h), (960, 600));
     }
 }

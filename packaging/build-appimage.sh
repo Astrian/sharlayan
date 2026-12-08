@@ -40,6 +40,9 @@ exec "${APPDIR}/usr/bin/sharlayan" "$@"
 EOF
 chmod 0755 "${APPDIR}/AppRun"
 
+APPIMAGETOOL_VERSION="1.9.1"
+APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+
 APPIMAGETOOL="${APPIMAGETOOL_BIN:-}"
 if [[ -z "$APPIMAGETOOL" ]]; then
     if command -v appimagetool >/dev/null 2>&1; then
@@ -47,7 +50,8 @@ if [[ -z "$APPIMAGETOOL" ]]; then
     else
         APPIMAGETOOL="${WORK_DIR}/appimagetool-x86_64.AppImage"
         curl -fsSL -o "$APPIMAGETOOL" \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+        echo "${APPIMAGETOOL_SHA256}  ${APPIMAGETOOL}" | sha256sum -c -
         chmod 0755 "$APPIMAGETOOL"
     fi
 fi

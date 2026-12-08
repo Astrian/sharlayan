@@ -3,7 +3,9 @@ import { renderLightDom } from "../render"
 declare global {
 	namespace JSX {
 		interface IntrinsicElements {
-			"x-stage-secondary-otp": Record<string, never>
+			"x-stage-secondary-otp": {
+				"onreturn-otp"?: (e: CustomEvent) => void
+			}
 		}
 	}
 }
@@ -11,6 +13,15 @@ declare global {
 class StageSecondaryOtp extends HTMLElement {
 	connectedCallback() {
 		this.render()
+	}
+
+	returnToOtp = () => {
+		this.dispatchEvent(
+			new CustomEvent("return-otp", {
+				bubbles: true,
+				composed: true,
+			}),
+		)
 	}
 
 	render = () => {
@@ -25,8 +36,17 @@ class StageSecondaryOtp extends HTMLElement {
 					这可能是因为你在异地登录、行为异常所导致的风控。在特殊时期，从海外登录的玩家可能也会受到影响。
 				</p>
 				<p class="text-gray">
-					你可以尝试在手机上绑定「叨鱼」app，以便使用其他方式登录。
+					你可以尝试在手机上绑定「叨鱼」app，并改用 6 位叨鱼动态密码登录。
 				</p>
+				<div class="flex items-center">
+					<button
+						type="button"
+						class="rounded-lg border border-emerald-500 px-4 py-2 text-emerald-600 dark:text-emerald-400 active:bg-emerald-500/10 transition"
+						onclick={this.returnToOtp}
+					>
+						返回改用动态码登录
+					</button>
+				</div>
 			</div>
 		)
 		renderLightDom(this, content)

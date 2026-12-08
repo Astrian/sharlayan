@@ -202,7 +202,7 @@ describe("@sharlayan/lan-client URL parsing & optical key pinning", () => {
 })
 
 describe("@sharlayan/lan-client full multi-round session & error tiers", () => {
-	it("walks SAS -> Push -> Cancel -> RetryError -> SecondaryOTP -> Authenticated cleanly", async () => {
+	it("walks SAS -> Push -> Cancel -> RetryError -> BlockedRiskControl (need_secondary_otp) cleanly", async () => {
 		const session = createMockLanSession({
 			scenario: "2fa",
 			latencyMs: 0,

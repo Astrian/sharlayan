@@ -271,11 +271,198 @@ pub fn generate_compat_typelib(exe_path: &Path, output_dir: &Path) -> Result<Pat
 mod tests {
     use super::*;
 
+    fn build_synthetic_msft_typelib() -> Vec<u8> {
+        let mut tlb = vec![0u8; 0x380];
+        tlb[0..4].copy_from_slice(b"MSFT");
+        // GUID offset inside segment 5 = 0
+        tlb[0x08..0x0C].copy_from_slice(&0u32.to_le_bytes());
+        // Win32 layout flags (`(flags & 15) == 1`)
+        tlb[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        // 1 TypeInfo entry (`directory = 0x54 + 4 = 0x58`)
+        tlb[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());
+
+        let write_seg = |buf: &mut [u8], idx: usize, off: u32, len: u32| {
+            let base = 0x58 + idx * 16;
+            buf[base..base + 4].copy_from_slice(&off.to_le_bytes());
+            buf[base + 4..base + 8].copy_from_slice(&len.to_le_bytes());
+        };
+        // seg 0: TypeInfo @ 0x150 (100 bytes)
+        write_seg(&mut tlb, 0, 0x150, 100);
+        // seg 5: GUIDs @ 0x1C0 (32 bytes)
+        write_seg(&mut tlb, 5, 0x1C0, 32);
+        // seg 7: Names @ 0x1E0 (0x90 bytes)
+        write_seg(&mut tlb, 7, 0x1E0, 0x90);
+
+        // Segment 5 GUIDs:
+        // +0: `d7438f4f-fea3-444c-967f-7c70f4a2d975`
+        tlb[0x1C0..0x1D0].copy_from_slice(&[
+            0x4f, 0x8f, 0x43, 0xd7, 0xa3, 0xfe, 0x4c, 0x44, 0x96, 0x7f, 0x7c, 0x70, 0xf4, 0xa2,
+            0xd9, 0x75,
+        ]);
+        // +16: `624f0ae9-323d-497f-89fe-43e6b29fc06f`
+        tlb[0x1D0..0x1E0].copy_from_slice(&[
+            0xe9, 0x0a, 0x4f, 0x62, 0x3d, 0x32, 0x7f, 0x49, 0x89, 0xfe, 0x43, 0xe6, 0xb2, 0x9f,
+            0xc0, 0x6f,
+        ]);
+
+        // Segment 7 Names (`p + 8` = len, `p + 12..` = ASCII):
+        let write_name = |buf: &mut [u8], rel: usize, s: &[u8]| {
+            let p = 0x1E0 + rel;
+            buf[p + 8..p + 12].copy_from_slice(&(s.len() as u32).to_le_bytes());
+            buf[p + 12..p + 12 + s.len()].copy_from_slice(s);
+        };
+        write_name(&mut tlb, 0x00, b"ISdoLoginServer");
+        write_name(&mut tlb, 0x20, b"bRet");
+        write_name(&mut tlb, 0x38, b"token");
+        write_name(&mut tlb, 0x50, b"sndaID");
+        write_name(&mut tlb, 0x68, b"inArg");
+
+        // Segment 0 TypeInfo (`0x150`):
+        tlb[0x150 + 4..0x150 + 8].copy_from_slice(&0x280u32.to_le_bytes()); // func stream @ 0x284
+        tlb[0x150 + 24..0x150 + 28].copy_from_slice(&3u32.to_le_bytes()); // 3 methods
+        tlb[0x150 + 0x2C..0x150 + 0x30].copy_from_slice(&16u32.to_le_bytes()); // IID @ seg5 + 16
+        tlb[0x150 + 0x34..0x150 + 0x38].copy_from_slice(&0u32.to_le_bytes()); // name @ seg7 + 0
+
+        // Function records @ `0x284`:
+        let mut cur = 0x284usize;
+        let mut push_func = |slot: u16, args: &[(u32, u32)]| {
+            let argc = args.len();
+            let rec_sz = 24 + 12 * argc;
+            tlb[cur..cur + 2].copy_from_slice(&(rec_sz as u16).to_le_bytes());
+            tlb[cur + 12..cur + 14].copy_from_slice(&(slot * 4).to_le_bytes());
+            tlb[cur + 20..cur + 22].copy_from_slice(&(argc as u16).to_le_bytes());
+            for (idx, &(name_off, flag)) in args.iter().enumerate() {
+                let p = cur + 24 + 12 * idx;
+                tlb[p + 4..p + 8].copy_from_slice(&name_off.to_le_bytes());
+                tlb[p + 8..p + 12].copy_from_slice(&flag.to_le_bytes());
+            }
+            cur += rec_sz;
+        };
+        push_func(7, &[(0x68, 1), (0x68, 1), (0x20, 0)]); // slot 7 arg 2 `bRet`
+        push_func(8, &[(0x68, 1), (0x68, 1), (0x20, 0)]); // slot 8 arg 2 `bRet`
+        push_func(9, &[(0x38, 0), (0x50, 0)]); // slot 9 `token`, `sndaID`
+
+        tlb
+    }
+
+    fn wrap_typelib_in_synthetic_pe32(tlb: &[u8]) -> Vec<u8> {
+        let rsrc_rva = 0x1000u32;
+        let rsrc_raw_ptr = 0x200usize;
+        let leaf_rel = 0x90usize;
+        let total_rsrc_sz = leaf_rel + tlb.len();
+        let mut pe = vec![0u8; rsrc_raw_ptr + total_rsrc_sz];
+
+        // DOS header + e_lfanew = 0x40
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+
+        // NT headers (PE32 magic `0x10B`, 1 section `.rsrc`, opt header size = `0xE0`)
+        let nt = 0x40usize;
+        pe[nt..nt + 4].copy_from_slice(b"PE\0\0");
+        pe[nt + 6..nt + 8].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        pe[nt + 20..nt + 22].copy_from_slice(&0xE0u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = nt + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x10Bu16.to_le_bytes()); // PE32
+        // DataDirectory[2] (RESOURCE) @ `opt + 96 + 16`
+        let dd_rsrc = opt + 96 + 16;
+        pe[dd_rsrc..dd_rsrc + 4].copy_from_slice(&rsrc_rva.to_le_bytes());
+        pe[dd_rsrc + 4..dd_rsrc + 8].copy_from_slice(&(total_rsrc_sz as u32).to_le_bytes());
+
+        // Section table[0] @ `opt + 0xE0 = 0x138`
+        let sec = opt + 0xE0;
+        pe[sec..sec + 5].copy_from_slice(b".rsrc");
+        pe[sec + 8..sec + 12].copy_from_slice(&(total_rsrc_sz as u32).to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&rsrc_rva.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&(total_rsrc_sz as u32).to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&(rsrc_raw_ptr as u32).to_le_bytes());
+
+        // `.rsrc` tree @ `0x200`:
+        // Level 1 (`+0x00`): 1 named entry -> name @ `+0x60` ("TYPELIB"), subdir @ `+0x20`
+        let b = rsrc_raw_ptr;
+        pe[b + 12..b + 14].copy_from_slice(&1u16.to_le_bytes());
+        pe[b + 16..b + 20].copy_from_slice(&(0x8000_0060u32).to_le_bytes());
+        pe[b + 20..b + 24].copy_from_slice(&(0x8000_0020u32).to_le_bytes());
+
+        // Level 2 (`+0x20`): 1 ID entry -> subdir @ `+0x40`
+        pe[b + 0x20 + 14..b + 0x20 + 16].copy_from_slice(&1u16.to_le_bytes());
+        pe[b + 0x20 + 20..b + 0x20 + 24].copy_from_slice(&(0x8000_0040u32).to_le_bytes());
+
+        // Level 3 (`+0x40`): 1 language entry -> data entry @ `+0x78`
+        pe[b + 0x40 + 14..b + 0x40 + 16].copy_from_slice(&1u16.to_le_bytes());
+        pe[b + 0x40 + 20..b + 0x40 + 24].copy_from_slice(&(0x78u32).to_le_bytes());
+
+        // UTF-16 resource name `"TYPELIB"` @ `+0x60`
+        let name_utf16: Vec<u16> = "TYPELIB".encode_utf16().collect();
+        pe[b + 0x60..b + 0x62].copy_from_slice(&(name_utf16.len() as u16).to_le_bytes());
+        for (i, cu) in name_utf16.iter().enumerate() {
+            let off = b + 0x62 + i * 2;
+            pe[off..off + 2].copy_from_slice(&cu.to_le_bytes());
+        }
+
+        // IMAGE_RESOURCE_DATA_ENTRY @ `+0x78`
+        let leaf_rva = rsrc_rva + leaf_rel as u32;
+        pe[b + 0x78..b + 0x7C].copy_from_slice(&leaf_rva.to_le_bytes());
+        pe[b + 0x7C..b + 0x80].copy_from_slice(&(tlb.len() as u32).to_le_bytes());
+
+        // Payload @ `+0x90`
+        pe[b + leaf_rel..b + leaf_rel + tlb.len()].copy_from_slice(tlb);
+        pe
+    }
+
     #[test]
-    fn extracts_and_patches_reference_com_server_if_present() {
-        let ref_exe = Path::new(
-            "/home/Astrian/.local/share/ff14-cn/pfx/drive_c/Program Files/上海数龙科技有限公司/最终幻想XIV/sdo/sdologin/SdoLoginComServer.exe",
+    fn synthetic_pe_extracts_and_patches_msft_typelib_and_idempotently_writes_tlb() {
+        let orig_tlb = build_synthetic_msft_typelib();
+        let pe = wrap_typelib_in_synthetic_pe32(&orig_tlb);
+
+        let extracted = extract_pe_typelib_resource(&pe).unwrap();
+        assert_eq!(extracted, orig_tlb.as_slice());
+
+        let patched = patch_msft_typelib(extracted).unwrap();
+        let diffs: Vec<(usize, u8, u8)> = extracted
+            .iter()
+            .zip(patched.iter())
+            .enumerate()
+            .filter_map(|(i, (&a, &b))| (a != b).then_some((i, a, b)))
+            .collect();
+        assert_eq!(
+            diffs.len(),
+            4,
+            "must patch exact 4 parameter flag bytes from 0 -> 3"
         );
+        assert!(diffs.iter().all(|&(_, old_b, new_b)| old_b == 0 && new_b == 3));
+
+        // Idempotent second pass on already-patched TypeLib must also succeed cleanly
+        let patched_twice = patch_msft_typelib(&patched).unwrap();
+        assert_eq!(patched_twice, patched);
+
+        // End-to-end `generate_compat_typelib` disk test
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sharlayan-typelib-synth-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let exe_path = tmp_dir.join("SdoLoginComServer.exe");
+        let out_dir = tmp_dir.join("FF14Compat");
+        fs::write(&exe_path, &pe).unwrap();
+
+        let tlb_path = generate_compat_typelib(&exe_path, &out_dir).unwrap();
+        assert_eq!(fs::read(&tlb_path).unwrap(), patched);
+        assert_eq!(
+            fs::read(out_dir.join("SdoLoginComServer.original.tlb")).unwrap(),
+            orig_tlb
+        );
+        // Second invocation hits idempotent byte-comparison fast path
+        assert_eq!(generate_compat_typelib(&exe_path, &out_dir).unwrap(), tlb_path);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn extracts_and_patches_optional_env_com_server_if_provided() {
+        let Some(ref_exe) = std::env::var_os("SHARLAYAN_TEST_SDO_COM_EXE").map(PathBuf::from) else {
+            return;
+        };
         if !ref_exe.is_file() {
             return;
         }

@@ -343,6 +343,23 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
                 // so our PID stays identical under Steam Gaming Mode (`gamescope`)!
                 let orig_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
                 let err = Command::new(&exec_path).args(&orig_args).exec();
+                // If `exec()` returned, `execv` failed — attempt automatic `.old` rollback!
+                let old_backup = self_update::rollback_backup_path_for(&exec_path);
+                if old_backup.is_file() {
+                    eprintln!(
+                        "警告: 启动新版本 ({}) 失败 ({err})，正在自动回滚至上一版本 ({})...",
+                        exec_path.display(),
+                        old_backup.display()
+                    );
+                    if fs::rename(&old_backup, &exec_path).is_ok() {
+                        sharlayan_core::patch::sync_parent_dir(&exec_path);
+                        let rb_err = Command::new(&exec_path).args(&orig_args).exec();
+                        return Err(format!(
+                            "热重启新版本失败 ({err}) 且自动回滚启动 ({}) 亦失败: {rb_err}",
+                            exec_path.display()
+                        ));
+                    }
+                }
                 return Err(format!(
                     "热重启新版本启动器 ({}) 失败: {err}",
                     exec_path.display()

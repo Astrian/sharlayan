@@ -152,6 +152,21 @@ struct StatSnapshot {
     ctime_nsec: i64,
 }
 
+pub fn is_safe_manifest_rel_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/");
+    if norm.is_empty() || norm.starts_with('/') || norm.contains(':') {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in Path::new(&norm).components() {
+        match comp {
+            std::path::Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
 /// Verifies `manifest` against `client_root` according to `mode` and storage `policy`,
 /// updating `index` in-place with newly computed file fingerprints.
 pub fn verify_manifest_files(
@@ -166,6 +181,16 @@ pub fn verify_manifest_files(
     let mut hash_queue: Vec<(ManifestFileEntry, PathBuf, StatSnapshot)> = Vec::new();
 
     for item in manifest {
+        if !is_safe_manifest_rel_path(&item.rel_path) {
+            issues.push(FileVerifyIssue {
+                rel_path: item.rel_path.clone(),
+                kind: FileIssueKind::IoError(format!(
+                    "rejected unsafe manifest relative path: {}",
+                    item.rel_path
+                )),
+            });
+            continue;
+        }
         let rel = normalize_rel_path(&item.rel_path);
         let full = client_root.join(&rel);
         let meta = match fs::metadata(&full) {
@@ -472,6 +497,37 @@ mod tests {
         let rep4 = verify_manifest_files(&dir, &manifest, VerifyMode::Fast, &sd_policy, &mut idx);
         assert!(rep4.issues.iter().any(|i| i.rel_path == "game/b.dat"));
 
+        // 6. Direct public API call rejects `..` / absolute paths without probing outside `client_root`
+        let outside_file = dir.parent().unwrap().join(format!(
+            "sharlayan-outside-probe-{}.txt",
+            std::process::id()
+        ));
+        fs::write(&outside_file, b"SECRET_OUTSIDE").unwrap();
+        let outside_name = outside_file.file_name().unwrap().to_str().unwrap();
+        let unsafe_manifest = vec![
+            ManifestFileEntry {
+                rel_path: format!("../{outside_name}"),
+                size: 14,
+                md5_upper: Md5Hasher::digest_upper_hex(b"SECRET_OUTSIDE"),
+            },
+            ManifestFileEntry {
+                rel_path: "/etc/passwd".into(),
+                size: 0,
+                md5_upper: "D41D8CD98F00B204E9800998ECF8427E".into(),
+            },
+        ];
+        let rep_unsafe =
+            verify_manifest_files(&dir, &unsafe_manifest, VerifyMode::Deep, &sd_policy, &mut idx);
+        assert_eq!(rep_unsafe.issues.len(), 2);
+        for iss in &rep_unsafe.issues {
+            assert!(
+                matches!(iss.kind, FileIssueKind::IoError(ref msg) if msg.contains("rejected unsafe")),
+                "expected unsafe path rejection, got {:?}",
+                iss.kind
+            );
+        }
+
+        let _ = fs::remove_file(&outside_file);
         let _ = fs::remove_dir_all(&dir);
     }
 }

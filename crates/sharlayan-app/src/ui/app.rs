@@ -837,6 +837,13 @@ impl SharlayanGuiApp {
         }
         if let Some(ref cand) = self.available_self_update {
             if cand.install_mode.can_self_update_in_place() {
+                if !self.can_apply_self_update_now() {
+                    return (
+                        format!("更新至 v{}", cand.version),
+                        "等待当前任务完成".to_string(),
+                        true,
+                    );
+                }
                 return (
                     format!("更新至 v{}", cand.version),
                     "立即更新".to_string(),
@@ -870,6 +877,17 @@ impl SharlayanGuiApp {
             || matches!(
                 self.action_state,
                 BottomActionState::ApplyingPatch { .. } | BottomActionState::Verifying
+            )
+    }
+
+    fn can_apply_self_update_now(&self) -> bool {
+        !self.self_update_applying
+            && !self.has_critical_background_task()
+            && !matches!(
+                self.action_state,
+                BottomActionState::CountingResources
+                    | BottomActionState::Downloading { .. }
+                    | BottomActionState::Launching
             )
     }
 
@@ -3865,7 +3883,11 @@ impl SharlayanGuiApp {
     }
 
     fn start_self_update_apply_task(&mut self, cand: ReleaseUpdateCandidate) -> Task<UiMessage> {
-        if self.self_update_applying || self.has_critical_background_task() {
+        if !self.can_apply_self_update_now() {
+            if !self.self_update_applying {
+                self.verify_banner =
+                    "当前正在下载补丁、校验文件或启动游戏，请等待完成后再更新启动器。".to_string();
+            }
             return Task::none();
         }
         let (tx, rx) = mpsc::channel::<SelfUpdateWorkerMsg>();
@@ -4154,6 +4176,21 @@ impl SharlayanGuiApp {
 
                 let steam_shortcut_label = self.steam_shortcut_right_label();
                 let (upd_row_title, upd_right_label, upd_busy) = self.launcher_update_row_labels();
+                let upper_panel_size = self
+                    .mica_dashboard_set
+                    .as_ref()
+                    .map(|m| {
+                        crate::ui::mica::compute_upper_panel_dimensions(
+                            m.viewport_w as f32,
+                            m.viewport_h as f32,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        crate::ui::mica::compute_upper_panel_dimensions(
+                            self.logical_viewport.width,
+                            self.logical_viewport.height,
+                        )
+                    });
 
                 let foreground = column![
                     hidden_sentinel,
@@ -4164,6 +4201,7 @@ impl SharlayanGuiApp {
                         active_tab: self.active_dashboard_tab,
                         binary_version_label: &self.binary_version_label,
                         mica_set: self.mica_dashboard_set.as_ref(),
+                        upper_panel_size,
                         banners: &self.banners,
                         active_banner_idx: self.active_banner_idx,
                         active_banner_image: active_banner_img,
@@ -4178,6 +4216,7 @@ impl SharlayanGuiApp {
                             active_category: self.active_pref_cat,
                             focus: self.focus,
                             mica_set: self.mica_dashboard_set.as_ref(),
+                            upper_panel_size,
                             is_logged_in,
                             account_masked,
                             storage_display_label: &self.storage_display_label,

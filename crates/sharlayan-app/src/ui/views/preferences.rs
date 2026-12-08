@@ -86,6 +86,7 @@ pub struct PreferencesTabProps<'a> {
     pub active_category: PrefCategory,
     pub focus: FocusId,
     pub mica_set: Option<&'a DashboardMicaSet>,
+    pub upper_panel_size: (f32, f32),
     pub is_logged_in: bool,
     pub account_masked: &'a str,
     pub storage_display_label: &'a str,
@@ -167,6 +168,7 @@ fn view_categories_sidebar<'a>(
 
     let bottom_info = view_category_nav_item(props, p, PrefCategory::Information);
 
+    let (_panel_w, panel_h) = props.upper_panel_size;
     let inner = container(
         column![top_group, vertical_space(), bottom_info]
             .width(Length::Fill)
@@ -174,14 +176,14 @@ fn view_categories_sidebar<'a>(
     )
     .padding(8.0 - FOCUS_OUTLINE_BLEED)
     .width(Length::Fixed(180.0))
-    .height(Length::Fixed(456.0));
+    .height(Length::Fixed(panel_h));
 
     mica_bento_card(
         inner,
         p,
         props.mica_set.map(|m| &m.pref_categories),
         180.0,
-        456.0,
+        panel_h,
         RADIUS_MD,
         sidebar_elevated,
     )
@@ -280,6 +282,8 @@ fn view_category_body<'a>(
         })
         .width(Length::Fill);
 
+    let (panel_w, panel_h) = props.upper_panel_size;
+    let body_w = (panel_w - 188.0).max(200.0);
     let scroll = scrollable(padded)
         .id(scrollable::Id::new(PREF_BODY_SCROLL_ID))
         .direction(scrollable::Direction::Vertical(
@@ -288,15 +292,15 @@ fn view_category_body<'a>(
                 .margin(2)
                 .scroller_width(4),
         ))
-        .width(Length::Fixed(756.0))
-        .height(Length::Fixed(456.0));
+        .width(Length::Fixed(body_w))
+        .height(Length::Fixed(panel_h));
 
     mica_bento_card(
         scroll,
         p,
         props.mica_set.map(|m| &m.pref_body),
-        756.0,
-        456.0,
+        body_w,
+        panel_h,
         RADIUS_MD,
         body_elevated,
     )

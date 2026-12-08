@@ -162,3 +162,4 @@ ssh <user>@<handheld-ip> "rm -f /tmp/sharlayan_check.png"
 - **凭据零落盘泄漏**：严禁在日志、`println!`、`eprintln!`、`dbg!` 或错误消息中打印明文密码、`ticket`、`CASTGC`、`tgt`、`codeKey`、`sndaID` 或 `v3ctrl.xml` 派生出的 `cdn_key`（UI 消息传递票据必须使用已实现脱敏 `Debug` 的 `SensitiveTicket` / `SavedAuthSession` 包装类型）。
 - **临时交接即用即毁**：所有跨进程凭据文件（GUI -> Supervisor、Host -> `SdoComBridge.exe`）及本地持久化会话文件均须在创建时指定 `0600` 权限，且临时交接文件在读取后立即 `unlink`，内存敏感结构实现 `Zeroize`。
 - **仓库零版权资产**：任何官方启动器皮肤背景（如 `m_def.jpg`）、Logo 或类型库均须在玩家本机运行时只读加载或派生，**严禁提交进 Git 仓库**。
+- **自更新发布签名密钥（GitHub Actions Release）**：官方发版可通过 `openssl genpkey -algorithm Ed25519 -out release-ed25519.pem` 生成离线签名密钥，将 32 字节原始公钥的 64 位十六进制（`openssl pkey -in release-ed25519.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64`）配置为仓库变量 `SHARLAYAN_RELEASE_ED25519_PUBKEY`，并将 PEM 私钥配置为仓库机密 `SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM`；编译进公钥的正式版客户端在自更新时将强制执行 `SHA256SUMS.txt.sig` 签名校验、`--help` 冒烟启动及 `<exe>.old` 回滚备份。

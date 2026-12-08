@@ -39,6 +39,7 @@ pub struct DashboardUpperProps<'a> {
     pub active_tab: DashboardTab,
     pub binary_version_label: &'a str,
     pub mica_set: Option<&'a DashboardMicaSet>,
+    pub upper_panel_size: (f32, f32),
 
     // Tab 0: Bento News + Progress Bento
     pub banners: &'a [CnBannerItem],
@@ -964,17 +965,18 @@ fn view_system_stat_tab<'a>(
         sections_col = sections_col.push(dc_section);
     }
 
+    let (panel_w, panel_h) = props.upper_panel_size;
     let inner = container(sections_col)
         .padding(16.0)
-        .width(Length::Fixed(944.0))
-        .height(Length::Fixed(456.0));
+        .width(Length::Fixed(panel_w))
+        .height(Length::Fixed(panel_h));
 
     let card = mica_bento_card(
         inner,
         p,
         props.mica_set.map(|m| &m.status_panel),
-        944.0,
-        456.0,
+        panel_w,
+        panel_h,
         RADIUS_MD,
         false,
     );

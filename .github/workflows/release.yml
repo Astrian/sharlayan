@@ -6,7 +6,7 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -93,6 +93,8 @@ jobs:
 
   publish-release:
     name: Build & Publish Portable Linux Release (tar.gz + AppImage)
+    permissions:
+      contents: write
     needs:
       - web-qa
       - rust-qa
@@ -101,10 +103,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install desktop-file-utils and file
+      - name: Install desktop-file-utils, file, and openssl
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils file
+          sudo apt-get install -y --no-install-recommends desktop-file-utils file openssl
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -122,6 +124,8 @@ jobs:
           fi
 
       - name: Build optimized release binary
+        env:
+          SHARLAYAN_RELEASE_ED25519_PUBKEY: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
         run: |
           cargo build --release --locked
           strip target/release/sharlayan
@@ -135,7 +139,10 @@ jobs:
           name: lan-auth-dist
           path: dist-staging/sharlayan/lan-auth-dist
 
-      - name: Package tar.gz, AppImage, and SHA256SUMS.txt
+      - name: Package tar.gz, AppImage, SHA256SUMS.txt, and detached Ed25519 signature
+        env:
+          RELEASE_PUBKEY_HEX: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
+          RELEASE_PRIVKEY_PEM: ${{ secrets.SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           TAR_NAME="sharlayan-${TAG}-x86_64-linux.tar.gz"
@@ -159,12 +166,25 @@ jobs:
           (cd release-out && sha256sum "$TAR_NAME" "$APPIMG_NAME" > SHA256SUMS.txt)
           cat release-out/SHA256SUMS.txt
 
+          if [[ -n "${RELEASE_PUBKEY_HEX:-}" && -z "${RELEASE_PRIVKEY_PEM:-}" ]]; then
+            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PUBKEY is set, but SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM secret is missing!" >&2
+            exit 1
+          fi
+          if [[ -n "${RELEASE_PRIVKEY_PEM:-}" ]]; then
+            KEY_TMP="$(mktemp /tmp/sharlayan-sign.XXXXXX)"
+            chmod 0600 "$KEY_TMP"
+            trap 'rm -f "$KEY_TMP"' EXIT
+            printf '%s\n' "$RELEASE_PRIVKEY_PEM" > "$KEY_TMP"
+            openssl pkeyutl -sign -inkey "$KEY_TMP" -rawin \
+              -in release-out/SHA256SUMS.txt \
+              -out release-out/SHA256SUMS.txt.sig
+            rm -f "$KEY_TMP"
+            echo "✓ Signed SHA256SUMS.txt.sig (64-byte Ed25519 signature)"
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true
-          files: |
-            release-out/sharlayan-${{ github.ref_name }}-x86_64-linux.tar.gz
-            release-out/Sharlayan-${{ github.ref_name }}-x86_64.AppImage
-            release-out/SHA256SUMS.txt
+          files: release-out/*

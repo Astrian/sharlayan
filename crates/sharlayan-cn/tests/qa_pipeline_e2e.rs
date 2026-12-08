@@ -64,8 +64,10 @@ fn deterministic_bytes(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
-/// Snapshot every file under `root` (excluding `.sharlayan-staging` and verify index metadata)
+/// Snapshot every file under `root` (excluding only `.sharlayan-verify-index.json`)
 /// into a canonical `rel_path -> (raw_bytes, sha256_hex)` map for Ground-Truth Oracle comparison!
+/// Note: `.sharlayan-staging` is NOT excluded, so any leaked staged `.zip` / `.part` file on either
+/// NVMe or MicroSD direct-write paths will immediately fail `assert_trees_identical_to_oracle`!
 fn snapshot_tree_oracle(root: &Path) -> BTreeMap<String, (Vec<u8>, String)> {
     fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, (Vec<u8>, String)>) {
         let Ok(entries) = fs::read_dir(cur) else {
@@ -74,10 +76,11 @@ fn snapshot_tree_oracle(root: &Path) -> BTreeMap<String, (Vec<u8>, String)> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".sharlayan-staging" || name == ".sharlayan-verify-index.json" {
+            if name == ".sharlayan-verify-index.json" {
                 continue;
             }
-            // Any leftover `.part` or `.sharlayan.tmp` file IS included so the oracle fails loudly if leaked!
+            // Any leftover `.sharlayan-staging/*`, `.part`, `.sharlayan.tmp`, or `.sharlayan-step-tx.json`
+            // file IS included so the oracle fails loudly if leaked!
             if path.is_dir() {
                 walk(base, &path, out);
             } else if path.is_file() {
@@ -870,6 +873,13 @@ fn mock_cdn_zero_to_full_install_with_range_resume_and_multi_hop_patch_oracle() 
     assert_eq!(
         summaries_sd[0].idempotent_skipped, 1,
         "already-hydrated 0a0000.win32.dat0 must be skipped idempotently"
+    );
+    assert!(
+        !sd_policy.staging_dir.exists()
+            || fs::read_dir(&sd_policy.staging_dir)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(true),
+        "SD direct-write staging directory must have zero leftover .zip/.part files after hydration!"
     );
     assert_trees_identical_to_oracle(&work_crash_sd, &oracle_v3, "Crash-Recovery SD -> V3");
 

@@ -163,8 +163,8 @@
 
 ### 5.4 自适应视口缩放与非 `16:9` 适配状态
 
-- **跨 DPI / 跨容器自适应缩放**：通过 `WINIT_X11_SCALE_FACTOR=1`（仅 `gamescope` 下）配合 `app_scale = min(os_logical_w / 960, os_logical_h / 540)`，消除 `gamescope` Xwayland 物理尺寸 EDID 引发的 `3.0x` 过缩放及 Steam 非全屏容器（如 `1280 × 800`）裁切；当视口比例偏离 `16:9` 时，`mica.rs` 会按实际逻辑宽高自动重烘焙透光贴图。
-- **已知待办**：登录页与首次运行须知页的部分安全区固定边距仍围绕标准 `16:9`（`960 × 540`）设定，在 `16:10` 掌机屏幕上纵向留白略有偏移，待主界面 `systemstat` 与 `pref` 页 Bento 重构完成后统一收口为弹性居中。
+- **跨 DPI / 跨容器自适应缩放**：通过 `WINIT_X11_SCALE_FACTOR=1`（仅 `gamescope` 下）配合 `app_scale = min(os_logical_w / 960, os_logical_h / 540)`，消除 `gamescope` Xwayland 物理尺寸 EDID 引发的 `3.0x` 过缩放及 Steam 非全屏容器（如 `1280 × 800`）裁切；当视口比例偏离 `16:9`（例如 `16:10` 下逻辑视口为 `960 × 600`）时，`mica.rs`、`dashboard.rs`（`systemstat`）与 `preferences.rs`（`pref` 双栏）共享 `compute_upper_panel_dimensions`（`16:9` 为 `944 × 456`，`16:10` 为 `944 × 516`）按实际逻辑宽高 1:1 烘焙并布局卡片，零纵向纹理压缩。
+- **已知待办**：登录页与首次运行须知页的部分安全区固定边距仍围绕标准 `16:9`（`960 × 540`）设定，在 `16:10` 掌机屏幕上纵向留白略有偏移。
 
 ---
 

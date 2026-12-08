@@ -3447,6 +3447,7 @@ dependencies = [
  "qrcode",
  "rand",
  "resvg",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

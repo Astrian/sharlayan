@@ -396,7 +396,14 @@ class App extends HTMLElement {
 				)
 				break
 			case 4:
-				stageNode = <x-stage-secondary-otp />
+				stageNode = (
+					<x-stage-secondary-otp
+						onreturn-otp={() => {
+							this.passwordNotice = "请输入 6 位叨鱼动态密码登录。"
+							this.changeStage(3)
+						}}
+					/>
+				)
 				break
 			case 5:
 				stageNode = <x-stage-complete />

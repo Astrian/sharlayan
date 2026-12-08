@@ -8,10 +8,11 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,19 +21,47 @@ use crc32fast::Hasher as Crc32Hasher;
 const VDF_TYPE_MAP: u8 = 0x00;
 const VDF_TYPE_STR: u8 = 0x01;
 const VDF_TYPE_U32: u8 = 0x02;
+const VDF_TYPE_F32: u8 = 0x03;
+const VDF_TYPE_PTR: u8 = 0x04;
+const VDF_TYPE_WSTR: u8 = 0x05;
+const VDF_TYPE_COLOR: u8 = 0x06;
 const VDF_TYPE_U64: u8 = 0x07;
 const VDF_END_MAP: u8 = 0x08;
+const VDF_TYPE_I64: u8 = 0x0A;
+const VDF_ALT_END_MAP: u8 = 0x0B;
 
 /// Ordered binary VDF map preserving original insertion order, key casing, and raw bytes.
 pub type VdfMap = Vec<(Vec<u8>, VdfValue)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VdfValue {
-    Map(VdfMap),
+    Map { entries: VdfMap, end_tag: u8 },
     Str(Vec<u8>),
     U32(u32),
+    F32([u8; 4]),
+    Ptr([u8; 4]),
+    WideStr(Vec<u8>),
+    Color([u8; 4]),
     U64(u64),
+    I64(i64),
 }
+
+/// Complete binary VDF document preserving top-level entries AND exact trailing root end-marker
+/// bytes (such as Steam's trailing root `0x08`), guaranteeing byte-for-byte roundtrip identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryVdfDoc {
+    pub entries: VdfMap,
+    pub root_trailing_end_markers: Vec<u8>,
+}
+
+/// Packaging flavor of a running local Steam client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteamClientFlavor {
+    Native,
+    Flatpak,
+}
+
+static LAST_SHUTDOWN_STEAM_FLAVOR: AtomicU8 = AtomicU8::new(0);
 
 /// Complete 5-piece custom Steam Library artwork bundle exported from Sharlayan's Figma marketing assets.
 #[derive(Debug, Clone, Copy)]
@@ -157,12 +186,13 @@ pub fn discover_steam_userdata_dirs(explicit_steam_root: Option<&Path>) -> Vec<P
     profiles.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Checks whether the current user has a running `steam` client process in `/proc`.
-pub fn is_steam_client_running() -> bool {
+/// Detects whether the current user has a running `steam` client process in `/proc`,
+/// distinguishing native host Steam (`steam`) from Flatpak Steam (`com.valvesoftware.Steam`).
+pub fn detect_running_steam_flavor() -> Option<SteamClientFlavor> {
     let my_uid = unsafe { libc::geteuid() };
-    let Ok(proc_entries) = fs::read_dir("/proc") else {
-        return false;
-    };
+    let proc_entries = fs::read_dir("/proc").ok()?;
+    let mut found_any = false;
+
     for entry in proc_entries.flatten() {
         let fname = entry.file_name();
         let Some(pid_str) = fname.to_str() else {
@@ -179,27 +209,79 @@ pub fn is_steam_client_running() -> bool {
         if meta.uid() != my_uid {
             continue;
         }
-        if let Ok(comm) = fs::read_to_string(proc_path.join("comm")) {
-            if comm.trim() == "steam" {
-                return true;
+        let Ok(comm) = fs::read_to_string(proc_path.join("comm")) else {
+            continue;
+        };
+        if comm.trim() != "steam" {
+            continue;
+        }
+        found_any = true;
+        if let Ok(env_bytes) = fs::read(proc_path.join("environ")) {
+            if env_bytes
+                .windows(b"FLATPAK_ID=com.valvesoftware.Steam".len())
+                .any(|w| w == b"FLATPAK_ID=com.valvesoftware.Steam")
+            {
+                return Some(SteamClientFlavor::Flatpak);
+            }
+        }
+        if let Ok(cgroup) = fs::read_to_string(proc_path.join("cgroup")) {
+            if cgroup.contains("com.valvesoftware.Steam") {
+                return Some(SteamClientFlavor::Flatpak);
             }
         }
     }
-    false
+
+    found_any.then_some(SteamClientFlavor::Native)
 }
 
-/// Requests a clean Steam shutdown (`steam -shutdown`) and waits until the `steam` process exits
-/// so its in-memory shortcut list cannot overwrite our `shortcuts.vdf` edits on exit.
+/// Checks whether the current user has a running `steam` client process in `/proc`.
+pub fn is_steam_client_running() -> bool {
+    detect_running_steam_flavor().is_some()
+}
+
+/// Requests a clean Steam shutdown (`steam -shutdown` or `flatpak run com.valvesoftware.Steam -shutdown`)
+/// and waits until the `steam` process exits so its in-memory shortcut list cannot overwrite our
+/// `shortcuts.vdf` edits on exit.
 pub fn graceful_shutdown_steam_and_wait(timeout: Duration) -> Result<(), String> {
-    if !is_steam_client_running() {
+    let Some(mut flavor) = detect_running_steam_flavor() else {
         return Ok(());
+    };
+
+    match flavor {
+        SteamClientFlavor::Flatpak => {
+            let _ = Command::new("flatpak")
+                .args(["run", "com.valvesoftware.Steam", "-shutdown"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        SteamClientFlavor::Native => {
+            let native_res = Command::new("steam")
+                .arg("-shutdown")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if matches!(native_res, Err(ref e) if e.kind() == io::ErrorKind::NotFound) {
+                flavor = SteamClientFlavor::Flatpak;
+                let _ = Command::new("flatpak")
+                    .args(["run", "com.valvesoftware.Steam", "-shutdown"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
     }
-    let _ = Command::new("steam")
-        .arg("-shutdown")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+
+    LAST_SHUTDOWN_STEAM_FLAVOR.store(
+        match flavor {
+            SteamClientFlavor::Native => 1,
+            SteamClientFlavor::Flatpak => 2,
+        },
+        Ordering::Relaxed,
+    );
 
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -213,15 +295,38 @@ pub fn graceful_shutdown_steam_and_wait(timeout: Duration) -> Result<(), String>
     Err("等待 Steam 客户端退出超时，请先手动退出 Steam 后再试".to_string())
 }
 
-/// Relaunches Steam quietly in the background (`steam -silent`) detached from Sharlayan's process group.
+/// Relaunches Steam quietly in the background (`steam -silent` or Flatpak equivalent)
+/// detached from Sharlayan's process group.
 pub fn relaunch_steam_background() {
+    let recorded = LAST_SHUTDOWN_STEAM_FLAVOR.load(Ordering::Relaxed);
+    if recorded == 2 {
+        let mut cmd = Command::new("flatpak");
+        cmd.args(["run", "com.valvesoftware.Steam", "-silent"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let _ = cmd.spawn();
+        return;
+    }
+
     let mut cmd = Command::new("steam");
     cmd.arg("-silent")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let _ = cmd.spawn();
+    if let Err(e) = cmd.spawn() {
+        if e.kind() == io::ErrorKind::NotFound {
+            let mut fp = Command::new("flatpak");
+            fp.args(["run", "com.valvesoftware.Steam", "-silent"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let _ = fp.spawn();
+        }
+    }
 }
 
 /// Probes current `shortcuts.vdf` state across discovered Steam user profiles (`< 1ms`).
@@ -241,11 +346,11 @@ pub fn detect_steam_shortcut_status(explicit_steam_root: Option<&Path>) -> Steam
         };
         if bytes.is_empty() {
             continue;
-        }
-        let Ok(root) = parse_binary_vdf(&bytes) else {
+        };
+        let Ok(doc) = parse_binary_vdf_doc(&bytes) else {
             continue;
         };
-        if let Some((app_id, cur_exe)) = find_existing_sharlayan_entry(&root) {
+        if let Some((app_id, cur_exe)) = find_existing_sharlayan_entry(&doc.entries) {
             let exe_matches_current = expected_quoted_exe
                 .as_deref()
                 .is_some_and(|exp| exp == cur_exe);
@@ -295,23 +400,23 @@ pub fn install_sharlayan_steam_shortcut_to_profiles(
             .map_err(|e| format!("无法创建 Steam grid 目录 {}: {e}", grid_dir.display()))?;
 
         let vdf_path = cfg_dir.join("shortcuts.vdf");
-        let mut root = if vdf_path.is_file() {
+        let mut doc = if vdf_path.is_file() {
             let raw = fs::read(&vdf_path)
                 .map_err(|e| format!("读取 {} 失败: {e}", vdf_path.display()))?;
             // Create safety backup before modifying non-empty `shortcuts.vdf`
             if !raw.is_empty() {
                 let bak_path = cfg_dir.join("shortcuts.vdf.sharlayan.bak");
                 let _ = fs::write(&bak_path, &raw);
-                parse_binary_vdf(&raw)?
+                parse_binary_vdf_doc(&raw)?
             } else {
-                empty_shortcuts_root()
+                empty_shortcuts_doc()
             }
         } else {
-            empty_shortcuts_root()
+            empty_shortcuts_doc()
         };
 
         let (entry_appid, updated_existing) = upsert_sharlayan_in_vdf(
-            &mut root,
+            &mut doc.entries,
             &quoted_exe,
             &quoted_start_dir,
             &icon_str,
@@ -321,7 +426,7 @@ pub fn install_sharlayan_steam_shortcut_to_profiles(
             any_updated_in_place = true;
         }
 
-        let encoded = encode_binary_vdf(&root);
+        let encoded = encode_binary_vdf_doc(&doc);
         write_atomic_file(&vdf_path, &encoded)?;
 
         // Deploy all 5 custom Steam Library artworks under `<appid>*`!
@@ -381,42 +486,84 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 // Lossless Binary VDF Parser, Encoder & Upsert Helpers
 // ============================================================================
 
-fn empty_shortcuts_root() -> VdfMap {
-    vec![(b"shortcuts".to_vec(), VdfValue::Map(Vec::new()))]
+fn empty_shortcuts_doc() -> BinaryVdfDoc {
+    BinaryVdfDoc {
+        entries: vec![(
+            b"shortcuts".to_vec(),
+            VdfValue::Map {
+                entries: Vec::new(),
+                end_tag: VDF_END_MAP,
+            },
+        )],
+        root_trailing_end_markers: vec![VDF_END_MAP],
+    }
 }
 
 pub fn parse_binary_vdf(bytes: &[u8]) -> Result<VdfMap, String> {
-    let mut pos = 0usize;
-    parse_vdf_map_until(bytes, &mut pos, false)
+    Ok(parse_binary_vdf_doc(bytes)?.entries)
 }
 
-fn parse_vdf_map_until(bytes: &[u8], pos: &mut usize, expect_end_marker: bool) -> Result<VdfMap, String> {
+pub fn parse_binary_vdf_doc(bytes: &[u8]) -> Result<BinaryVdfDoc, String> {
+    let mut pos = 0usize;
+    let (entries, first_root_end) = parse_vdf_map_until(bytes, &mut pos, false)?;
+    let mut root_trailing_end_markers = Vec::new();
+    if let Some(end_b) = first_root_end {
+        root_trailing_end_markers.push(end_b);
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b == VDF_END_MAP || b == VDF_ALT_END_MAP {
+                root_trailing_end_markers.push(b);
+                pos += 1;
+            } else {
+                return Err(format!(
+                    "unexpected trailing byte 0x{b:02x} after root end marker at offset {pos}"
+                ));
+            }
+        }
+    }
+    Ok(BinaryVdfDoc {
+        entries,
+        root_trailing_end_markers,
+    })
+}
+
+fn parse_vdf_map_until(
+    bytes: &[u8],
+    pos: &mut usize,
+    expect_end_marker: bool,
+) -> Result<(VdfMap, Option<u8>), String> {
     let mut map = Vec::new();
     while *pos < bytes.len() {
         let tag = bytes[*pos];
         *pos += 1;
-        if tag == VDF_END_MAP {
-            return Ok(map);
+        if tag == VDF_END_MAP || tag == VDF_ALT_END_MAP {
+            return Ok((map, Some(tag)));
         }
         let key = read_c_bytes(bytes, pos)?;
         let val = match tag {
-            VDF_TYPE_MAP => VdfValue::Map(parse_vdf_map_until(bytes, pos, true)?),
+            VDF_TYPE_MAP => {
+                let (sub, end_opt) = parse_vdf_map_until(bytes, pos, true)?;
+                VdfValue::Map {
+                    entries: sub,
+                    end_tag: end_opt.unwrap_or(VDF_END_MAP),
+                }
+            }
             VDF_TYPE_STR => VdfValue::Str(read_c_bytes(bytes, pos)?),
             VDF_TYPE_U32 => {
-                let slice = bytes
-                    .get(*pos..*pos + 4)
-                    .ok_or_else(|| "truncated u32 in binary VDF".to_string())?;
-                *pos += 4;
-                VdfValue::U32(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+                let b = read_fixed_4(bytes, pos, "u32")?;
+                VdfValue::U32(u32::from_le_bytes(b))
             }
+            VDF_TYPE_F32 => VdfValue::F32(read_fixed_4(bytes, pos, "f32")?),
+            VDF_TYPE_PTR => VdfValue::Ptr(read_fixed_4(bytes, pos, "ptr")?),
+            VDF_TYPE_WSTR => VdfValue::WideStr(read_utf16le_c_bytes(bytes, pos)?),
+            VDF_TYPE_COLOR => VdfValue::Color(read_fixed_4(bytes, pos, "color")?),
             VDF_TYPE_U64 => {
-                let slice = bytes
-                    .get(*pos..*pos + 8)
-                    .ok_or_else(|| "truncated u64 in binary VDF".to_string())?;
-                *pos += 8;
-                VdfValue::U64(u64::from_le_bytes([
-                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-                ]))
+                let b = read_fixed_8(bytes, pos, "u64")?;
+                VdfValue::U64(u64::from_le_bytes(b))
+            }
+            VDF_TYPE_I64 => {
+                let b = read_fixed_8(bytes, pos, "i64")?;
+                VdfValue::I64(i64::from_le_bytes(b))
             }
             other => {
                 return Err(format!(
@@ -430,7 +577,25 @@ fn parse_vdf_map_until(bytes: &[u8], pos: &mut usize, expect_end_marker: bool) -
     if expect_end_marker {
         return Err("unexpected EOF inside binary VDF sub-map (missing 0x08)".to_string());
     }
-    Ok(map)
+    Ok((map, None))
+}
+
+fn read_fixed_4(bytes: &[u8], pos: &mut usize, label: &str) -> Result<[u8; 4], String> {
+    let slice = bytes
+        .get(*pos..*pos + 4)
+        .ok_or_else(|| format!("truncated {label} in binary VDF"))?;
+    *pos += 4;
+    Ok([slice[0], slice[1], slice[2], slice[3]])
+}
+
+fn read_fixed_8(bytes: &[u8], pos: &mut usize, label: &str) -> Result<[u8; 8], String> {
+    let slice = bytes
+        .get(*pos..*pos + 8)
+        .ok_or_else(|| format!("truncated {label} in binary VDF"))?;
+    *pos += 8;
+    Ok([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ])
 }
 
 fn read_c_bytes(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
@@ -444,20 +609,43 @@ fn read_c_bytes(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn read_utf16le_c_bytes(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
+    let start = *pos;
+    let mut cur = start;
+    loop {
+        let pair = bytes
+            .get(cur..cur + 2)
+            .ok_or_else(|| "unterminated UTF-16LE WideString in binary VDF".to_string())?;
+        if pair[0] == 0 && pair[1] == 0 {
+            let out = bytes[start..cur].to_vec();
+            *pos = cur + 2;
+            return Ok(out);
+        }
+        cur += 2;
+    }
+}
+
 pub fn encode_binary_vdf(root: &VdfMap) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_vdf_map_into(root, &mut out, false);
+    encode_vdf_map_into(root, &mut out, None);
     out
 }
 
-fn encode_vdf_map_into(map: &VdfMap, out: &mut Vec<u8>, write_end_marker: bool) {
+pub fn encode_binary_vdf_doc(doc: &BinaryVdfDoc) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_vdf_map_into(&doc.entries, &mut out, None);
+    out.extend_from_slice(&doc.root_trailing_end_markers);
+    out
+}
+
+fn encode_vdf_map_into(map: &VdfMap, out: &mut Vec<u8>, closing_end_tag: Option<u8>) {
     for (k, v) in map {
         match v {
-            VdfValue::Map(sub) => {
+            VdfValue::Map { entries, end_tag } => {
                 out.push(VDF_TYPE_MAP);
                 out.extend_from_slice(k);
                 out.push(0);
-                encode_vdf_map_into(sub, out, true);
+                encode_vdf_map_into(entries, out, Some(*end_tag));
             }
             VdfValue::Str(s) => {
                 out.push(VDF_TYPE_STR);
@@ -472,16 +660,47 @@ fn encode_vdf_map_into(map: &VdfMap, out: &mut Vec<u8>, write_end_marker: bool) 
                 out.push(0);
                 out.extend_from_slice(&n.to_le_bytes());
             }
+            VdfValue::F32(raw4) => {
+                out.push(VDF_TYPE_F32);
+                out.extend_from_slice(k);
+                out.push(0);
+                out.extend_from_slice(raw4);
+            }
+            VdfValue::Ptr(raw4) => {
+                out.push(VDF_TYPE_PTR);
+                out.extend_from_slice(k);
+                out.push(0);
+                out.extend_from_slice(raw4);
+            }
+            VdfValue::WideStr(ws) => {
+                out.push(VDF_TYPE_WSTR);
+                out.extend_from_slice(k);
+                out.push(0);
+                out.extend_from_slice(ws);
+                out.extend_from_slice(&[0, 0]);
+            }
+            VdfValue::Color(raw4) => {
+                out.push(VDF_TYPE_COLOR);
+                out.extend_from_slice(k);
+                out.push(0);
+                out.extend_from_slice(raw4);
+            }
             VdfValue::U64(n) => {
                 out.push(VDF_TYPE_U64);
                 out.extend_from_slice(k);
                 out.push(0);
                 out.extend_from_slice(&n.to_le_bytes());
             }
+            VdfValue::I64(n) => {
+                out.push(VDF_TYPE_I64);
+                out.extend_from_slice(k);
+                out.push(0);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
         }
     }
-    if write_end_marker {
-        out.push(VDF_END_MAP);
+    if let Some(end_b) = closing_end_tag {
+        out.push(end_b);
     }
 }
 
@@ -531,9 +750,21 @@ fn map_set_u32(entry: &mut VdfMap, key: &str, val: u32) {
     entry.push((key.as_bytes().to_vec(), VdfValue::U32(val)));
 }
 
+fn is_sharlayan_appimage_filename(lower_leaf: &str) -> bool {
+    if !lower_leaf.ends_with(".appimage") {
+        return false;
+    }
+    let stem = &lower_leaf[..lower_leaf.len() - ".appimage".len()];
+    stem == "sharlayan"
+        || stem == "sharlayan-x86_64"
+        || stem.starts_with("sharlayan-v")
+        || stem.starts_with("sharlayan_v")
+        || stem.starts_with("sharlayan-dryrun")
+}
+
 fn is_sharlayan_shortcut_entry(entry: &VdfMap) -> bool {
     if let Some(name) = map_get_str(entry, "AppName") {
-        if name.trim().eq_ignore_ascii_case("sharlayan") || name.contains("Sharlayan") {
+        if name.trim().eq_ignore_ascii_case("sharlayan") {
             return true;
         }
     }
@@ -544,7 +775,7 @@ fn is_sharlayan_shortcut_entry(entry: &VdfMap) -> bool {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if leaf == "sharlayan" || (leaf.starts_with("sharlayan") && leaf.ends_with(".appimage")) {
+        if leaf == "sharlayan" || is_sharlayan_appimage_filename(&leaf) {
             return true;
         }
     }
@@ -554,15 +785,15 @@ fn is_sharlayan_shortcut_entry(entry: &VdfMap) -> bool {
 fn find_existing_sharlayan_entry(root: &VdfMap) -> Option<(u32, String)> {
     let shortcuts_map = root.iter().find_map(|(k, v)| {
         if key_eq_ignore_case(k, "shortcuts") {
-            if let VdfValue::Map(m) = v {
-                return Some(m);
+            if let VdfValue::Map { entries, .. } = v {
+                return Some(entries);
             }
         }
         None
     })?;
 
     for (_, v) in shortcuts_map {
-        let VdfValue::Map(entry) = v else {
+        let VdfValue::Map { entries: entry, .. } = v else {
             continue;
         };
         if is_sharlayan_shortcut_entry(entry) {
@@ -586,19 +817,34 @@ fn upsert_sharlayan_in_vdf(
     // Locate or create top-level `"shortcuts"` map
     let shortcuts_idx = root
         .iter()
-        .position(|(k, v)| key_eq_ignore_case(k, "shortcuts") && matches!(v, VdfValue::Map(_)))
+        .position(|(k, v)| {
+            key_eq_ignore_case(k, "shortcuts") && matches!(v, VdfValue::Map { .. })
+        })
         .unwrap_or_else(|| {
-            root.push((b"shortcuts".to_vec(), VdfValue::Map(Vec::new())));
+            root.push((
+                b"shortcuts".to_vec(),
+                VdfValue::Map {
+                    entries: Vec::new(),
+                    end_tag: VDF_END_MAP,
+                },
+            ));
             root.len() - 1
         });
 
-    let VdfValue::Map(ref mut entries) = root[shortcuts_idx].1 else {
+    let VdfValue::Map {
+        ref mut entries, ..
+    } = root[shortcuts_idx].1
+    else {
         unreachable!();
     };
 
     // 1. Update in place if an existing Sharlayan shortcut is present
     for (_, val) in entries.iter_mut() {
-        let VdfValue::Map(ref mut entry) = val else {
+        let VdfValue::Map {
+            entries: ref mut entry,
+            ..
+        } = val
+        else {
             continue;
         };
         if is_sharlayan_shortcut_entry(entry) {
@@ -646,9 +892,21 @@ fn upsert_sharlayan_in_vdf(
         (b"DevkitOverrideAppID".to_vec(), VdfValue::U32(0)),
         (b"LastPlayTime".to_vec(), VdfValue::U32(0)),
         (b"FlatpakAppID".to_vec(), VdfValue::Str(Vec::new())),
-        (b"tags".to_vec(), VdfValue::Map(Vec::new())),
+        (
+            b"tags".to_vec(),
+            VdfValue::Map {
+                entries: Vec::new(),
+                end_tag: VDF_END_MAP,
+            },
+        ),
     ];
-    entries.push((next_idx.to_string().into_bytes(), VdfValue::Map(new_entry)));
+    entries.push((
+        next_idx.to_string().into_bytes(),
+        VdfValue::Map {
+            entries: new_entry,
+            end_tag: VDF_END_MAP,
+        },
+    ));
     (app_id, false)
 }
 
@@ -657,7 +915,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lossless_vdf_roundtrip_and_idempotent_steam_shortcut_with_5_grid_assets() {
+    fn lossless_vdf_roundtrip_all_tags_trailing_0x08_and_strict_companion_isolation() {
         let base = PathBuf::from(format!(
             "/tmp/sharlayan-steam-shortcut-qa-{}",
             std::process::id()
@@ -667,7 +925,10 @@ mod tests {
         let userdata_1 = base.join("Steam/userdata/108847001");
         fs::create_dir_all(userdata_1.join("config")).unwrap();
 
-        // Pre-populate an existing non-Steam game with CJK title, custom tags, and an unknown u64 field
+        // Pre-populate TWO existing non-Steam entries:
+        // - Entry `"0"`: CJK game carrying EVERY Valve binary VDF tag (`0x01..=0x07`, `0x0A`, `0x0B`)
+        // - Entry `"1"`: User-named `"Sharlayan Companion"` (`Sharlayan-Companion.AppImage`) which
+        //   MUST NOT be misidentified or overwritten as Sharlayan itself!
         let existing_entry: VdfMap = vec![
             (b"appid".to_vec(), VdfValue::U32(0x9123_4567)),
             (
@@ -682,19 +943,72 @@ mod tests {
                 b"LaunchOptions".to_vec(),
                 VdfValue::Str(b"MANGOHUD=1 %command%".to_vec()),
             ),
+            (b"CustomFloat32".to_vec(), VdfValue::F32(1.5_f32.to_le_bytes())),
+            (b"CustomPtr".to_vec(), VdfValue::Ptr([0x10, 0x20, 0x30, 0x40])),
+            (
+                b"CustomWideStr".to_vec(),
+                VdfValue::WideStr(vec![0x46, 0x00, 0x46, 0x00, 0x31, 0x00, 0x34, 0x00]),
+            ),
+            (b"CustomColor".to_vec(), VdfValue::Color([0x10, 0xB9, 0x81, 0xFF])),
             (b"CustomFutureField64".to_vec(), VdfValue::U64(0xDEAD_BEEF_CAFE_1234)),
+            (b"CustomSigned64".to_vec(), VdfValue::I64(-9_876_543_210)),
             (
                 b"tags".to_vec(),
-                VdfValue::Map(vec![(b"0".to_vec(), VdfValue::Str(b"Favorite".to_vec()))]),
+                VdfValue::Map {
+                    entries: vec![(b"0".to_vec(), VdfValue::Str(b"Favorite".to_vec()))],
+                    end_tag: VDF_ALT_END_MAP,
+                },
             ),
         ];
-        let initial_root: VdfMap = vec![(
-            b"shortcuts".to_vec(),
-            VdfValue::Map(vec![(b"0".to_vec(), VdfValue::Map(existing_entry.clone()))]),
-        )];
-        let initial_bytes = encode_binary_vdf(&initial_root);
-        // Verify pure codec byte-for-byte identity
-        assert_eq!(encode_binary_vdf(&parse_binary_vdf(&initial_bytes).unwrap()), initial_bytes);
+        let companion_entry: VdfMap = vec![
+            (b"appid".to_vec(), VdfValue::U32(0xA555_6666)),
+            (
+                b"AppName".to_vec(),
+                VdfValue::Str(b"Sharlayan Companion".to_vec()),
+            ),
+            (
+                b"Exe".to_vec(),
+                VdfValue::Str(b"\"/home/deck/Apps/Sharlayan-Companion.AppImage\"".to_vec()),
+            ),
+        ];
+
+        // Include Steam's canonical trailing root `0x08` (`\x08\x08` at EOF)!
+        let initial_doc = BinaryVdfDoc {
+            entries: vec![(
+                b"shortcuts".to_vec(),
+                VdfValue::Map {
+                    entries: vec![
+                        (
+                            b"0".to_vec(),
+                            VdfValue::Map {
+                                entries: existing_entry.clone(),
+                                end_tag: VDF_END_MAP,
+                            },
+                        ),
+                        (
+                            b"1".to_vec(),
+                            VdfValue::Map {
+                                entries: companion_entry.clone(),
+                                end_tag: VDF_END_MAP,
+                            },
+                        ),
+                    ],
+                    end_tag: VDF_END_MAP,
+                },
+            )],
+            root_trailing_end_markers: vec![VDF_END_MAP],
+        };
+        let initial_bytes = encode_binary_vdf_doc(&initial_doc);
+        assert_eq!(
+            &initial_bytes[initial_bytes.len() - 2..],
+            &[VDF_END_MAP, VDF_END_MAP],
+            "canonical Steam shortcuts.vdf ends with \\x08\\x08"
+        );
+        // Verify pure codec 100% byte-for-byte identity (including trailing root 0x08 and all 9 tags!)
+        assert_eq!(
+            encode_binary_vdf_doc(&parse_binary_vdf_doc(&initial_bytes).unwrap()),
+            initial_bytes
+        );
 
         let vdf_path = userdata_1.join("config/shortcuts.vdf");
         fs::write(&vdf_path, &initial_bytes).unwrap();
@@ -709,7 +1023,7 @@ mod tests {
         let exe_v1 = base.join("opt/sharlayan");
         let icon_dir = base.join("share/steam-grid");
 
-        // 1. First install appends entry `"1"` and creates `.bak` + all 5 grid artworks
+        // 1. First install appends entry `"2"` (preserving `"0"` AND `"1"` `"Sharlayan Companion"`)!
         let out1 = install_sharlayan_steam_shortcut_to_profiles(
             std::slice::from_ref(&userdata_1),
             &exe_v1,
@@ -734,8 +1048,8 @@ mod tests {
         assert_eq!(fs::read(grid_dir.join(format!("{id}_logo.png"))).unwrap(), b"PNG_LOGO_951x140");
         assert_eq!(fs::read(grid_dir.join(format!("{id}_icon.png"))).unwrap(), b"PNG_ICON_512");
 
-        // 2. Second install (e.g. user moved to AppImage path) updates in place without duplicating
-        //    AND leaves entry `"0"` (`existing_entry`) 100% untouched!
+        // 2. Second install (user moved to `Sharlayan-v0.2.0-x86_64.AppImage`) updates entry `"2"`
+        //    in place without duplicating AND leaves `"0"` & `"1"` (`Sharlayan Companion`) untouched!
         let exe_v2 = base.join("Applications/Sharlayan-v0.2.0-x86_64.AppImage");
         let out2 = install_sharlayan_steam_shortcut_to_profiles(
             std::slice::from_ref(&userdata_1),
@@ -747,17 +1061,40 @@ mod tests {
         assert!(out2.was_updated_in_place);
         assert_eq!(out2.app_id, out1.app_id, "must preserve existing appid across path updates");
 
-        let parsed_after = parse_binary_vdf(&fs::read(&vdf_path).unwrap()).unwrap();
-        let VdfValue::Map(ref entries) = parsed_after[0].1 else {
+        let raw_after = fs::read(&vdf_path).unwrap();
+        assert_eq!(
+            &raw_after[raw_after.len() - 2..],
+            &[VDF_END_MAP, VDF_END_MAP],
+            "trailing root 0x08 marker must be preserved after upsert"
+        );
+        let doc_after = parse_binary_vdf_doc(&raw_after).unwrap();
+        assert_eq!(doc_after.root_trailing_end_markers, vec![VDF_END_MAP]);
+
+        let VdfValue::Map { ref entries, .. } = doc_after.entries[0].1 else {
             panic!("expected shortcuts map");
         };
-        assert_eq!(entries.len(), 2, "must not create duplicate Sharlayan entries");
+        assert_eq!(entries.len(), 3, "must have 2 original entries + 1 Sharlayan entry");
         assert_eq!(
             entries[0].1,
-            VdfValue::Map(existing_entry),
-            "existing non-Steam game entry must remain 100% byte-identical"
+            VdfValue::Map {
+                entries: existing_entry,
+                end_tag: VDF_END_MAP,
+            },
+            "existing non-Steam game entry with all VDF tag types must remain 100% byte-identical"
         );
-        let VdfValue::Map(ref sh_entry) = entries[1].1 else {
+        assert_eq!(
+            entries[1].1,
+            VdfValue::Map {
+                entries: companion_entry,
+                end_tag: VDF_END_MAP,
+            },
+            "Sharlayan Companion shortcut must never be clobbered"
+        );
+        let VdfValue::Map {
+            entries: ref sh_entry,
+            ..
+        } = entries[2].1
+        else {
             panic!("expected sharlayan entry map");
         };
         assert_eq!(

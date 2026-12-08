@@ -2,10 +2,14 @@
 //!
 //! Security & Reliability Guarantees:
 //! 1. Detects read-only / package-managed paths (`/usr`, `/app`, Flatpak) and disables in-place mutation.
-//! 2. Verifies downloaded release archives against `SHA256SUMS.txt` BEFORE unpacking or replacing.
-//! 3. Uses same-filesystem temporary files + `fsync` + atomic `fs::rename` so interrupted downloads
-//!    never leave a half-written or unbootable executable.
-//! 4. Coordinates with the parent Supervisor (`main.rs`) via `execv` hot-restart so Steam Gaming Mode
+//! 2. Enforces origin/tag URL pinning on GitHub Releases assets and verifies detached Ed25519 signatures
+//!    (`SHA256SUMS.txt.sig`) against the embedded release public key before trusting `SHA256SUMS.txt`.
+//! 3. Verifies downloaded release archives against `SHA256SUMS.txt` BEFORE unpacking or replacing.
+//! 4. Executes a pre-commit `--help` startup smoke check on the staged executable so broken builds or
+//!    missing shared libraries abort cleanly without touching the live installation.
+//! 5. Preserves the previous verified executable at `<exe>.old` (via zero-gap hardlink/copy) and uses
+//!    same-filesystem `fsync` + atomic `fs::rename`, enabling automatic Supervisor rollback if `execv` fails.
+//! 6. Coordinates with the parent Supervisor (`main.rs`) via `execv` hot-restart so Steam Gaming Mode
 //!    (`gamescope`) stays alive without dropping back to the Steam Library.
 
 use std::env;
@@ -13,15 +17,25 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Astrian/sharlayan/releases/latest";
 pub const GITHUB_RELEASES_HTML_URL: &str = "https://github.com/Astrian/sharlayan/releases/latest";
+pub const TRUSTED_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/Astrian/sharlayan/releases/download/";
+
+/// Optional 32-byte (64-hex) Ed25519 release signing public key compiled into official CI builds
+/// via `SHARLAYAN_RELEASE_ED25519_PUBKEY`. When present, `SHA256SUMS.txt.sig` is mandatory and
+/// verified fail-closed before any `SHA256SUMS.txt` digest is trusted.
+pub const EMBEDDED_RELEASE_ED25519_PUBKEY_HEX: Option<&str> =
+    option_env!("SHARLAYAN_RELEASE_ED25519_PUBKEY");
 
 /// Detected runtime packaging & filesystem mutability mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +71,8 @@ pub struct ReleaseUpdateCandidate {
     pub asset_size_bytes: u64,
     /// Companion `SHA256SUMS.txt` download URL.
     pub sha256sums_url: String,
+    /// Optional detached Ed25519 signature (`SHA256SUMS.txt.sig`) download URL.
+    pub sha256sums_sig_url: String,
     pub install_mode: InstallMode,
 }
 
@@ -266,6 +282,13 @@ pub fn check_for_launcher_update_with_endpoint(
         .map(|a| a.browser_download_url.clone())
         .unwrap_or_default();
 
+    let sums_sig_url = dto
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"))
+        .map(|a| a.browser_download_url.clone())
+        .unwrap_or_default();
+
     let clean_ver = dto.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
     let html_url = if dto.html_url.trim().is_empty() {
         GITHUB_RELEASES_HTML_URL.to_string()
@@ -278,6 +301,19 @@ pub fn check_for_launcher_update_with_endpoint(
         None => (String::new(), String::new(), 0),
     };
 
+    // Enforce strict origin + tag prefix pinning when querying the official GitHub Releases API
+    // so a poisoned JSON response cannot redirect binary/sums downloads to an arbitrary origin.
+    if api_url == GITHUB_LATEST_RELEASE_API {
+        let expected_prefix = format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}{}/", dto.tag_name.trim());
+        for url in [&asset_download_url, &sums_url, &sums_sig_url] {
+            if !url.is_empty() && !url.starts_with(&expected_prefix) {
+                return Err(
+                    "检测到不受信任的版本下载源域名或标签路径不匹配，已拒绝自动更新".to_string(),
+                );
+            }
+        }
+    }
+
     Ok(UpdateCheckOutcome::UpdateAvailable(
         ReleaseUpdateCandidate {
             version: clean_ver,
@@ -287,6 +323,7 @@ pub fn check_for_launcher_update_with_endpoint(
             asset_download_url,
             asset_size_bytes,
             sha256sums_url: sums_url,
+            sha256sums_sig_url: sums_sig_url,
             install_mode,
         },
     ))
@@ -318,12 +355,123 @@ pub fn find_expected_sha256(sums_text: &str, target_filename: &str) -> Option<St
     None
 }
 
-/// Downloads `candidate`, verifies its `SHA-256` against `SHA256SUMS.txt`, and atomically replaces
-/// the local binary (plus `lan-auth-dist/` for `.tar.gz` installs).
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let trimmed = hex.trim();
+    if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
+        return None;
+    }
+    let (pairs, rem) = trimmed.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[c0, c1] in pairs {
+        let hi = (c0 as char).to_digit(16)?;
+        let lo = (c1 as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// Verifies a detached Ed25519 signature (`64` raw bytes or `128` hex chars) over `message`
+/// against a `32`-byte (`64` hex chars) pinned public key.
+pub fn verify_ed25519_detached_signature(
+    pubkey_hex: &str,
+    message: &[u8],
+    sig_raw_or_hex: &[u8],
+) -> Result<(), String> {
+    let pk_bytes = decode_hex_bytes(pubkey_hex)
+        .filter(|b| b.len() == 32)
+        .ok_or_else(|| "内嵌发布签名公钥格式无效 (期望 64 位十六进制 Ed25519 公钥)".to_string())?;
+    let sig_bytes: Vec<u8> = if sig_raw_or_hex.len() == 64 {
+        sig_raw_or_hex.to_vec()
+    } else if let Ok(s) = std::str::from_utf8(sig_raw_or_hex) {
+        decode_hex_bytes(s)
+            .filter(|b| b.len() == 64)
+            .ok_or_else(|| "SHA256SUMS.txt.sig 签名长度无效".to_string())?
+    } else {
+        return Err("SHA256SUMS.txt.sig 签名格式无效".to_string());
+    };
+
+    let verifier = UnparsedPublicKey::new(&ED25519, &pk_bytes);
+    verifier
+        .verify(message, &sig_bytes)
+        .map_err(|_| "SHA256SUMS.txt 数字签名校验失败（疑似发布源或网络被篡改），已拒绝自动更新".to_string())
+}
+
+/// Returns the rollback backup path (`<exe>.old`) created before atomic binary replacement.
+pub fn rollback_backup_path_for(exe_path: &Path) -> PathBuf {
+    let mut os = exe_path.as_os_str().to_os_string();
+    os.push(".old");
+    PathBuf::from(os)
+}
+
+/// Preserves `current_exe` at `<current_exe>.old` via hardlink (falling back to atomic copy)
+/// BEFORE `fs::rename` replaces `current_exe`, so `current_exe` has zero missing-inode window.
+fn preserve_previous_executable_backup(current_exe: &Path) -> Result<Option<PathBuf>, String> {
+    if !current_exe.is_file() {
+        return Ok(None);
+    }
+    let old_path = rollback_backup_path_for(current_exe);
+    let _ = fs::remove_file(&old_path);
+    if fs::hard_link(current_exe, &old_path).is_err() {
+        fs::copy(current_exe, &old_path)
+            .map_err(|e| format!("无法创建回滚备份 {}: {e}", old_path.display()))?;
+        let _ = fs::set_permissions(&old_path, fs::Permissions::from_mode(0o755));
+        if let Ok(f) = File::open(&old_path) {
+            let _ = f.sync_all();
+        }
+    }
+    sharlayan_core::patch::sync_parent_dir(&old_path);
+    Ok(Some(old_path))
+}
+
+/// Runs a fast `--help` startup smoke test on the staged executable BEFORE committing it over the
+/// running binary, catching missing shared libraries (`DT_NEEDED`), ABI errors, or corrupt builds.
+fn smoke_test_staged_executable(staged_bin: &Path, is_appimage: bool) -> Result<(), String> {
+    let mut cmd = Command::new(staged_bin);
+    if is_appimage {
+        cmd.arg("--appimage-extract-and-run");
+    }
+    cmd.arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "新版本可执行文件冒烟启动失败 ({})，已保留当前版本: {e}",
+            staged_bin.display()
+        )
+    })?;
+    if !status.success() {
+        return Err(format!(
+            "新版本可执行文件冒烟自检 (--help) 退出异常 ({status})，已保留当前版本并中止更新"
+        ));
+    }
+    Ok(())
+}
+
+/// Downloads `candidate`, verifies detached Ed25519 signature (when a release public key is
+/// configured), verifies `SHA-256` against `SHA256SUMS.txt`, runs a `--help` startup smoke test,
+/// preserves `<exe>.old`, and atomically replaces the local binary.
 ///
 /// Returns the executable path to `execv` for an in-place Supervisor hot-restart.
 pub fn download_and_apply_self_update<F>(
     candidate: &ReleaseUpdateCandidate,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, u64, f64),
+{
+    let pinned_pk = EMBEDDED_RELEASE_ED25519_PUBKEY_HEX
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    download_and_apply_self_update_with_pubkey(candidate, pinned_pk, on_progress)
+}
+
+pub fn download_and_apply_self_update_with_pubkey<F>(
+    candidate: &ReleaseUpdateCandidate,
+    pinned_pubkey_hex: Option<&str>,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
@@ -338,17 +486,49 @@ where
     if candidate.sha256sums_url.is_empty() {
         return Err("版本发布缺少 SHA256SUMS.txt 校验文件，已拒绝自动更新".to_string());
     }
+    let clean_tag = candidate.tag_name.trim();
+    if !clean_tag.is_empty()
+        && !candidate
+            .asset_name
+            .to_ascii_lowercase()
+            .contains(&clean_tag.to_ascii_lowercase())
+    {
+        return Err(format!(
+            "安装包文件名 ({}) 与发布版本标签 ({clean_tag}) 不一致，已拒绝自动更新",
+            candidate.asset_name
+        ));
+    }
 
     let agent = build_update_http_agent();
     on_progress(0, candidate.asset_size_bytes, 0.0);
 
-    // 1. Fetch & parse `SHA256SUMS.txt` first
+    // 1. Fetch `SHA256SUMS.txt` (and verify detached Ed25519 signature `SHA256SUMS.txt.sig` when pinned!)
     let sums_text = agent
         .get(&candidate.sha256sums_url)
         .call()
         .map_err(|e| sharlayan_cn::auth::format_redacted_ureq_error("拉取 SHA256SUMS.txt 失败", e))?
         .into_string()
         .map_err(|e| format!("读取 SHA256SUMS.txt 失败: {e}"))?;
+
+    if let Some(pk_hex) = pinned_pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        if candidate.sha256sums_sig_url.is_empty() {
+            return Err("版本发布缺少 SHA256SUMS.txt.sig 数字签名，已拒绝自动更新".to_string());
+        }
+        let mut sig_reader = agent
+            .get(&candidate.sha256sums_sig_url)
+            .call()
+            .map_err(|e| {
+                sharlayan_cn::auth::format_redacted_ureq_error("拉取 SHA256SUMS.txt.sig 失败", e)
+            })?
+            .into_reader()
+            .take(4096);
+        let mut sig_bytes = Vec::with_capacity(128);
+        sig_reader
+            .read_to_end(&mut sig_bytes)
+            .map_err(|e| format!("读取 SHA256SUMS.txt.sig 失败: {e}"))?;
+        verify_ed25519_detached_signature(pk_hex, sums_text.as_bytes(), &sig_bytes)?;
+    }
+
     let expected_sha256 = find_expected_sha256(&sums_text, &candidate.asset_name).ok_or_else(|| {
         format!(
             "SHA256SUMS.txt 中未包含 {} 的校验条目",
@@ -445,16 +625,23 @@ where
         ));
     }
 
-    // 4. Verified! Perform atomic replacement depending on InstallMode
+    // 4. Verified! Perform smoke test, `.old` backup, and atomic replacement depending on InstallMode
     match &candidate.install_mode {
         InstallMode::AppImage { appimage_path } => {
-            // Verify ELF header on AppImage
-            verify_elf_magic(&dl_tmp)?;
-            fs::set_permissions(&dl_tmp, fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("设置 AppImage 可执行权限失败: {e}"))?;
-            if let Err(e) = fs::rename(&dl_tmp, appimage_path) {
+            let apply_res = (|| -> Result<(), String> {
+                verify_elf_magic(&dl_tmp)?;
+                fs::set_permissions(&dl_tmp, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("设置 AppImage 可执行权限失败: {e}"))?;
+                smoke_test_staged_executable(&dl_tmp, true)?;
+                preserve_previous_executable_backup(appimage_path)?;
+                fs::rename(&dl_tmp, appimage_path)
+                    .map_err(|e| format!("原子替换 AppImage 失败: {e}"))?;
+                sharlayan_core::patch::sync_parent_dir(appimage_path);
+                Ok(())
+            })();
+            if let Err(e) = apply_res {
                 let _ = fs::remove_file(&dl_tmp);
-                return Err(format!("原子替换 AppImage 失败: {e}"));
+                return Err(e);
             }
             Ok(appimage_path.clone())
         }
@@ -522,6 +709,8 @@ fn extract_and_commit_tarball(
     verify_elf_magic(&staged_bin)?;
     fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("设置新版本可执行权限失败: {e}"))?;
+    // Run `--help` startup smoke test BEFORE mutating `lan-auth-dist/` or the running executable!
+    smoke_test_staged_executable(&staged_bin, false)?;
 
     // Sync & atomically replace `lan-auth-dist/` first if included in the tarball
     let staged_web = payload_root.join("lan-auth-dist");
@@ -542,15 +731,23 @@ fn extract_and_commit_tarball(
         let _ = fs::remove_dir_all(&old_web);
     }
 
-    // Atomically replace running executable via same-directory rename!
+    // Preserve previous executable at `<target_exe_path>.old` (zero-gap hardlink/copy) and
+    // atomically replace running executable via same-directory rename!
     let staged_exe_same_dir = install_dir.join(format!(
         ".sharlayan.bin-ready-{}.tmp",
         std::process::id()
     ));
     fs::rename(&staged_bin, &staged_exe_same_dir)
         .map_err(|e| format!("准备新版本主程序失败: {e}"))?;
-    fs::rename(&staged_exe_same_dir, target_exe_path)
-        .map_err(|e| format!("原子替换主程序 {} 失败: {e}", target_exe_path.display()))?;
+    preserve_previous_executable_backup(target_exe_path)?;
+    if let Err(e) = fs::rename(&staged_exe_same_dir, target_exe_path) {
+        let _ = fs::remove_file(&staged_exe_same_dir);
+        return Err(format!(
+            "原子替换主程序 {} 失败: {e}",
+            target_exe_path.display()
+        ));
+    }
+    sharlayan_core::patch::sync_parent_dir(target_exe_path);
 
     Ok(())
 }
@@ -810,7 +1007,10 @@ mod tests {
     }
 
     #[test]
-    fn mock_github_release_verifies_sha256_blocks_tampering_and_atomically_updates_dir_and_appimage() {
+    fn mock_github_release_verifies_ed25519_sig_sha256_smoke_test_and_old_rollback_backup() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
         let base = PathBuf::from(format!(
             "/tmp/sharlayan-self-update-qa-{}",
             std::process::id()
@@ -821,26 +1021,57 @@ mod tests {
         fs::create_dir_all(opt_dir.join("lan-auth-dist")).unwrap();
         fs::create_dir_all(&appimg_dir).unwrap();
 
-        let old_elf = b"\x7FELFOLD_SHARLAYAN_V0_1_0";
-        let new_elf = b"\x7FELFNEW_SHARLAYAN_V0_2_0_VERIFIED";
-        let new_appimg = b"\x7FELFNEW_APPIMAGE_V0_2_0_VERIFIED";
+        let true_bin = fs::read("/usr/bin/true")
+            .or_else(|_| fs::read("/bin/true"))
+            .expect("expected /usr/bin/true or /bin/true on Linux");
+        let false_bin = fs::read("/usr/bin/false")
+            .or_else(|_| fs::read("/bin/false"))
+            .expect("expected /usr/bin/false or /bin/false on Linux");
+
+        let mut old_elf = true_bin.clone();
+        old_elf.extend_from_slice(b"SHARLAYAN_OLD_V0_1_0");
+        let mut new_elf = true_bin.clone();
+        new_elf.extend_from_slice(b"SHARLAYAN_NEW_V0_2_0_VERIFIED");
+        let mut new_appimg = true_bin;
+        new_appimg.extend_from_slice(b"SHARLAYAN_NEW_APPIMAGE_V0_2_0");
+        let mut broken_elf = false_bin;
+        broken_elf.extend_from_slice(b"SHARLAYAN_BROKEN_SMOKE_V0_2_0");
         let new_portal_html = b"<!doctype html><title>Portal v0.2.0</title>";
 
         let exe_path = opt_dir.join("sharlayan");
         let appimage_path = appimg_dir.join("Sharlayan.AppImage");
-        fs::write(&exe_path, old_elf).unwrap();
+        fs::write(&exe_path, &old_elf).unwrap();
+        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(opt_dir.join("lan-auth-dist/index.html"), b"old").unwrap();
-        fs::write(&appimage_path, old_elf).unwrap();
+        fs::write(&appimage_path, &old_elf).unwrap();
+        fs::set_permissions(&appimage_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Generate an offline Ed25519 release signing keypair + attacker keypair
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey_hex: String = signer
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
 
         let tar_gz = build_synthetic_tar_gz(&[
-            ("sharlayan/sharlayan", new_elf),
+            ("sharlayan/sharlayan", &new_elf),
             ("sharlayan/lan-auth-dist/index.html", new_portal_html),
         ]);
+        let broken_tar_gz = build_synthetic_tar_gz(&[("sharlayan/sharlayan", &broken_elf)]);
+
         let tar_sha: String = Sha256::digest(&tar_gz)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let appimg_sha: String = Sha256::digest(new_appimg)
+        let broken_tar_sha: String = Sha256::digest(&broken_tar_gz)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let appimg_sha: String = Sha256::digest(&new_appimg)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
@@ -870,6 +1101,11 @@ mod tests {
                     "name": "SHA256SUMS.txt",
                     "browser_download_url": format!("{origin}/dl/SHA256SUMS.txt"),
                     "size": 200
+                },
+                {
+                    "name": "SHA256SUMS.txt.sig",
+                    "browser_download_url": format!("{origin}/dl/SHA256SUMS.txt.sig"),
+                    "size": 64
                 }
             ]
         })
@@ -881,19 +1117,42 @@ mod tests {
              {appimg_sha}  Sharlayan-v0.2.0-x86_64.AppImage\n"
         )
         .into_bytes();
+        let sig_good = signer.sign(&sums_good).as_ref().to_vec();
+
+        // Signed sums pointing to a broken ELF that fails `--help` smoke test (`exit 1`)
+        let sums_broken_smoke =
+            format!("{broken_tar_sha}  sharlayan-v0.2.0-x86_64-linux.tar.gz\n").into_bytes();
+        let sig_broken_smoke = signer.sign(&sums_broken_smoke).as_ref().to_vec();
+
+        // Compromised Release scenario: attacker replaces BOTH `SHA256SUMS.txt` AND `.tar.gz`
+        // so SHA-256 matches, but without the offline Ed25519 private key!
+        let attacker_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let attacker_signer = Ed25519KeyPair::from_pkcs8(attacker_pkcs8.as_ref()).unwrap();
+        let sig_attacker = attacker_signer.sign(&sums_broken_smoke).as_ref().to_vec();
+
         let sums_bad =
             b"0000000000000000000000000000000000000000000000000000000000000000  sharlayan-v0.2.0-x86_64-linux.tar.gz\n"
                 .to_vec();
+        let sig_for_bad_hash = signer.sign(&sums_bad).as_ref().to_vec();
 
         let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
         routes.insert("/repos/latest".into(), release_json);
         routes.insert("/dl/sharlayan-v0.2.0-x86_64-linux.tar.gz".into(), tar_gz);
         routes.insert(
-            "/dl/Sharlayan-v0.2.0-x86_64.AppImage".into(),
-            new_appimg.to_vec(),
+            "/dl/broken-sharlayan-v0.2.0-x86_64-linux.tar.gz".into(),
+            broken_tar_gz,
         );
+        routes.insert("/dl/Sharlayan-v0.2.0-x86_64.AppImage".into(), new_appimg.clone());
         routes.insert("/dl/SHA256SUMS.txt".into(), sums_good);
+        routes.insert("/dl/SHA256SUMS.txt.sig".into(), sig_good);
         routes.insert("/dl/SHA256SUMS_BAD.txt".into(), sums_bad);
+        routes.insert("/dl/SHA256SUMS_BAD.txt.sig".into(), sig_for_bad_hash);
+        routes.insert("/dl/SHA256SUMS_BROKEN_SMOKE.txt".into(), sums_broken_smoke);
+        routes.insert(
+            "/dl/SHA256SUMS_BROKEN_SMOKE.txt.sig".into(),
+            sig_broken_smoke,
+        );
+        routes.insert("/dl/SHA256SUMS_ATTACKER.txt.sig".into(), sig_attacker);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -918,7 +1177,8 @@ mod tests {
                             let _ = s.write_all(hdr.as_bytes());
                             let _ = s.write_all(body);
                         } else {
-                            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                            let _ =
+                                s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -929,34 +1189,106 @@ mod tests {
             }
         });
 
-        // 1. StandaloneDir check + tampered SHA256SUMS rejection (old binary must remain untouched!)
         let mode_dir = InstallMode::StandaloneDir {
             exe_path: exe_path.clone(),
             install_dir: opt_dir.clone(),
         };
-        let UpdateCheckOutcome::UpdateAvailable(mut cand_dir) =
-            check_for_launcher_update_with_endpoint(&format!("{origin}/repos/latest"), "0.1.0", mode_dir)
-                .unwrap()
-        else {
+        let UpdateCheckOutcome::UpdateAvailable(cand_dir) = check_for_launcher_update_with_endpoint(
+            &format!("{origin}/repos/latest"),
+            "0.1.0",
+            mode_dir,
+        )
+        .unwrap() else {
             panic!("expected UpdateAvailable");
         };
         assert_eq!(cand_dir.version, "0.2.0");
         assert_eq!(cand_dir.asset_name, "sharlayan-v0.2.0-x86_64-linux.tar.gz");
 
-        let mut bad_cand = cand_dir.clone();
-        bad_cand.sha256sums_url = format!("{origin}/dl/SHA256SUMS_BAD.txt");
-        assert!(download_and_apply_self_update(&bad_cand, |_, _, _| {}).is_err());
+        // 1a. Missing `SHA256SUMS.txt.sig` when pinned Ed25519 key is active -> REJECTED!
+        let mut unsigned_cand = cand_dir.clone();
+        unsigned_cand.sha256sums_sig_url.clear();
+        assert!(
+            download_and_apply_self_update_with_pubkey(
+                &unsigned_cand,
+                Some(&pubkey_hex),
+                |_, _, _| {}
+            )
+            .is_err(),
+            "pinned Ed25519 build must reject unsigned releases"
+        );
+
+        // 1b. Compromised Release where BOTH archive AND SHA256SUMS match each other, but signed by attacker -> REJECTED!
+        let mut hijacked_cand = cand_dir.clone();
+        hijacked_cand.asset_download_url =
+            format!("{origin}/dl/broken-sharlayan-v0.2.0-x86_64-linux.tar.gz");
+        hijacked_cand.sha256sums_url = format!("{origin}/dl/SHA256SUMS_BROKEN_SMOKE.txt");
+        hijacked_cand.sha256sums_sig_url = format!("{origin}/dl/SHA256SUMS_ATTACKER.txt.sig");
+        assert!(
+            download_and_apply_self_update_with_pubkey(
+                &hijacked_cand,
+                Some(&pubkey_hex),
+                |_, _, _| {}
+            )
+            .is_err(),
+            "Ed25519 verification must block attacker-replaced binary + sums pair"
+        );
+        assert_eq!(fs::read(&exe_path).unwrap(), old_elf);
+
+        // 1c. Tampered SHA-256 archive mismatch -> REJECTED!
+        let mut bad_hash_cand = cand_dir.clone();
+        bad_hash_cand.sha256sums_url = format!("{origin}/dl/SHA256SUMS_BAD.txt");
+        bad_hash_cand.sha256sums_sig_url = format!("{origin}/dl/SHA256SUMS_BAD.txt.sig");
+        assert!(
+            download_and_apply_self_update_with_pubkey(
+                &bad_hash_cand,
+                Some(&pubkey_hex),
+                |_, _, _| {}
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&exe_path).unwrap(), old_elf);
+
+        // 1d. Valid signature + valid SHA-256 + valid `\x7FELF` header, EXCEPT `--help` smoke test exits 1 -> REJECTED!
+        let mut broken_smoke_cand = cand_dir.clone();
+        broken_smoke_cand.asset_download_url =
+            format!("{origin}/dl/broken-sharlayan-v0.2.0-x86_64-linux.tar.gz");
+        broken_smoke_cand.sha256sums_url = format!("{origin}/dl/SHA256SUMS_BROKEN_SMOKE.txt");
+        broken_smoke_cand.sha256sums_sig_url =
+            format!("{origin}/dl/SHA256SUMS_BROKEN_SMOKE.txt.sig");
+        assert!(
+            download_and_apply_self_update_with_pubkey(
+                &broken_smoke_cand,
+                Some(&pubkey_hex),
+                |_, _, _| {}
+            )
+            .is_err(),
+            "failed --help startup smoke test must abort update and keep old binary"
+        );
         assert_eq!(
             fs::read(&exe_path).unwrap(),
             old_elf,
-            "tampered update must never overwrite existing binary"
+            "failed smoke test must leave running binary and lan-auth-dist untouched"
+        );
+        assert_eq!(
+            fs::read(opt_dir.join("lan-auth-dist/index.html")).unwrap(),
+            b"old"
         );
 
-        // 2. Valid StandaloneDir atomic update replaces BOTH `sharlayan` and `lan-auth-dist/index.html`!
-        cand_dir.sha256sums_url = format!("{origin}/dl/SHA256SUMS.txt");
-        let exec_after = download_and_apply_self_update(&cand_dir, |_, _, _| {}).unwrap();
+        // 2. Valid signed StandaloneDir atomic update passes smoke test, writes `sharlayan.old` backup,
+        //    and replaces BOTH `sharlayan` and `lan-auth-dist/index.html`!
+        let exec_after = download_and_apply_self_update_with_pubkey(
+            &cand_dir,
+            Some(&pubkey_hex),
+            |_, _, _| {},
+        )
+        .unwrap();
         assert_eq!(exec_after, exe_path);
         assert_eq!(fs::read(&exe_path).unwrap(), new_elf);
+        assert_eq!(
+            fs::read(rollback_backup_path_for(&exe_path)).unwrap(),
+            old_elf,
+            "previous binary must be preserved at sharlayan.old for rollback"
+        );
         assert_eq!(
             fs::read(opt_dir.join("lan-auth-dist/index.html")).unwrap(),
             new_portal_html
@@ -966,7 +1298,8 @@ mod tests {
             0o755
         );
 
-        // 3. Valid AppImage atomic update selects `.AppImage` asset and replaces `$APPIMAGE`!
+        // 3. Valid signed AppImage atomic update verifies signature, smoke-tests `--appimage-extract-and-run --help`,
+        //    preserves `Sharlayan.AppImage.old`, and replaces `$APPIMAGE`!
         let mode_appimg = InstallMode::AppImage {
             appimage_path: appimage_path.clone(),
         };
@@ -981,9 +1314,18 @@ mod tests {
             panic!("expected AppImage UpdateAvailable");
         };
         assert_eq!(cand_appimg.asset_name, "Sharlayan-v0.2.0-x86_64.AppImage");
-        let exec_appimg = download_and_apply_self_update(&cand_appimg, |_, _, _| {}).unwrap();
+        let exec_appimg = download_and_apply_self_update_with_pubkey(
+            &cand_appimg,
+            Some(&pubkey_hex),
+            |_, _, _| {},
+        )
+        .unwrap();
         assert_eq!(exec_appimg, appimage_path);
         assert_eq!(fs::read(&appimage_path).unwrap(), new_appimg);
+        assert_eq!(
+            fs::read(rollback_backup_path_for(&appimage_path)).unwrap(),
+            old_elf
+        );
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();

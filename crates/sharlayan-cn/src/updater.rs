@@ -694,49 +694,182 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
     Some(attrs[s..e].to_string())
 }
 
-/// Checks local version (reconciled via `v2v3Check.json`) against remote `ver2.dat` and plans the shortest patch sequence.
+/// Write-ahead step commit journal (`game/.sharlayan-step-tx.json`) ensuring `ffxivgame.ver` +
+/// `LocalVersion3.xml` behave as an atomic, crash-recoverable version transaction.
+const PENDING_STEP_COMMIT_JOURNAL_REL: &str = "game/.sharlayan-step-tx.json";
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+struct PendingStepCommitJournal {
+    from_v3: String,
+    from_view: String,
+    to_v3: String,
+    to_view: String,
+}
+
+fn write_pending_step_commit_journal(
+    client_root: &Path,
+    from_view: &str,
+    edge: &PatchEdge,
+) -> Result<PathBuf, String> {
+    let journal_path = client_root.join(PENDING_STEP_COMMIT_JOURNAL_REL);
+    if let Some(parent) = journal_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    let tx = PendingStepCommitJournal {
+        from_v3: edge.from.clone(),
+        from_view: from_view.to_string(),
+        to_v3: edge.to.clone(),
+        to_view: edge.version_view.clone(),
+    };
+    let bytes = serde_json::to_vec(&tx)
+        .map_err(|e| format!("failed serializing step commit journal: {e}"))?;
+    let tmp = temp_patch_path_for(&journal_path);
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| format!("failed creating temp step commit journal: {e}"))?;
+    f.write_all(&bytes)
+        .map_err(|e| format!("failed writing temp step commit journal: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("failed syncing temp step commit journal: {e}"))?;
+    drop(f);
+    fs::rename(&tmp, &journal_path)
+        .map_err(|e| format!("failed committing step commit journal: {e}"))?;
+    sync_parent_dir(&journal_path);
+    Ok(journal_path)
+}
+
+fn read_pending_step_commit_journal(client_root: &Path) -> Option<PendingStepCommitJournal> {
+    let raw = fs::read(client_root.join(PENDING_STEP_COMMIT_JOURNAL_REL)).ok()?;
+    serde_json::from_slice::<PendingStepCommitJournal>(&raw).ok()
+}
+
+fn clear_pending_step_commit_journal(client_root: &Path) -> Result<(), String> {
+    let journal_path = client_root.join(PENDING_STEP_COMMIT_JOURNAL_REL);
+    match fs::remove_file(&journal_path) {
+        Ok(()) => {
+            sync_parent_dir(&journal_path);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed clearing step commit journal {}: {e}",
+            journal_path.display()
+        )),
+    }
+}
+
+/// Conservatively reconciles `LocalVersion3.xml`, `ffxivgame.ver` (`v2v3Check.json`), and any
+/// uncommitted `PendingStepCommitJournal`:
+/// - Never lets a newer `ffxivgame.ver` promote `LocalVersion3.xml` forward (preventing a partial
+///   step commit where `LocalVersion3.xml` write failed from skipping hops on retry).
+/// - Rolls back to the older floor when `ffxivgame.ver` is behind `LocalVersion3.xml` or when an
+///   interrupted `.sharlayan-step-tx.json` transaction is present.
+fn reconcile_conservative_local_v3(
+    xml_v3: Option<(String, String)>,
+    engine_ver: Option<&str>,
+    v2v3_mapping: Option<&HashMap<String, RawV2V3Entry>>,
+    pending_tx: Option<&PendingStepCommitJournal>,
+) -> Option<(String, String)> {
+    let mapped_engine = engine_ver.and_then(|eng| {
+        let m = v2v3_mapping?.get(eng)?;
+        (!m.v.trim().is_empty()).then(|| (m.v.trim().to_string(), m.view.trim().to_string()))
+    });
+
+    let mut resolved = match (xml_v3, mapped_engine) {
+        (Some((xv, xview)), Some((ev, eview))) => {
+            // Only downgrade to `ev` if `ffxivgame.ver` is strictly OLDER than `LocalVersion3.xml`;
+            // NEVER upgrade `xv` to a newer `ev` before `LocalVersion3.xml` has committed!
+            if compare_dotted_v3_versions(&ev, &xv) == Some(CmpOrdering::Less) {
+                Some((ev, eview))
+            } else {
+                Some((xv, xview))
+            }
+        }
+        (Some(xml_pair), None) => Some(xml_pair),
+        (None, Some(eng_pair)) => Some(eng_pair),
+        (None, None) => None,
+    };
+
+    if let Some(tx) = pending_tx.filter(|t| !t.from_v3.trim().is_empty()) {
+        let should_rollback = match resolved.as_ref() {
+            Some((cur_v3, _)) => {
+                compare_dotted_v3_versions(&tx.from_v3, cur_v3) == Some(CmpOrdering::Less)
+            }
+            None => true,
+        };
+        if should_rollback {
+            resolved = Some((tx.from_v3.trim().to_string(), tx.from_view.trim().to_string()));
+        }
+    }
+
+    resolved
+}
+
+/// Checks local version (reconciled via `v2v3Check.json` and step commit journal) against remote
+/// `ver2.dat` and plans the shortest patch sequence.
 pub fn check_cn_update_plan(
     agent: &ureq::Agent,
     client_root: &Path,
+) -> Result<PatchUpdatePlan, String> {
+    check_cn_update_plan_with_endpoints(
+        agent,
+        client_root,
+        CN_V2V3_MAPPING_URL,
+        CN_V2V3_MAPPING_BACKUP_URL,
+        CN_VER2_DAT_URL,
+        CN_VER2_DAT_BACKUP_URL,
+    )
+}
+
+pub fn check_cn_update_plan_with_endpoints(
+    agent: &ureq::Agent,
+    client_root: &Path,
+    v2v3_url: &str,
+    v2v3_backup_url: &str,
+    ver2_url: &str,
+    ver2_backup_url: &str,
 ) -> Result<PatchUpdatePlan, String> {
     let root = resolve_client_root(client_root);
     let game_dir = root.join("game");
     let provider = CnSdoProvider;
 
-    let mut local_v3 = String::new();
-    let mut local_view = String::new();
-    if let Ok(ver) = provider.read_local_version(&game_dir) {
-        local_v3 = ver.internal_version;
-        local_view = ver.display_version;
-    }
+    let xml_pair = provider
+        .read_local_version(&game_dir)
+        .ok()
+        .filter(|ver| !ver.internal_version.trim().is_empty())
+        .map(|ver| (ver.internal_version, ver.display_version));
 
     let engine_ver = fs::read_to_string(game_dir.join("ffxivgame.ver"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // Reconcile against `v2v3Check.json` if `LocalVersion3.xml` is missing or out of sync with `ffxivgame.ver`
-    if let Some(ref eng) = engine_ver {
-        if let Ok(map_json) = fetch_text_with_fallback(agent, CN_V2V3_MAPPING_URL, CN_V2V3_MAPPING_BACKUP_URL) {
-            if let Ok(mapping) = serde_json::from_str::<HashMap<String, RawV2V3Entry>>(&map_json) {
-                if let Some(mapped) = mapping.get(eng) {
-                    if !mapped.v.is_empty() && (local_v3.is_empty() || !local_view.starts_with(eng)) {
-                        local_v3 = mapped.v.clone();
-                        local_view = mapped.view.clone();
-                    }
-                }
-            }
-        }
-    }
+    let v2v3_map = if engine_ver.is_some() {
+        fetch_text_with_fallback(agent, v2v3_url, v2v3_backup_url)
+            .ok()
+            .and_then(|json| serde_json::from_str::<HashMap<String, RawV2V3Entry>>(&json).ok())
+    } else {
+        None
+    };
 
-    if local_v3.is_empty() {
+    let pending_tx = read_pending_step_commit_journal(&root);
+    let Some((local_v3, local_view)) = reconcile_conservative_local_v3(
+        xml_pair,
+        engine_ver.as_deref(),
+        v2v3_map.as_ref(),
+        pending_tx.as_ref(),
+    ) else {
         return Err(format!(
             "无法在 {} 下识别本地客户端版本 (缺少 game/LocalVersion3.xml 与 game/ffxivgame.ver)",
             root.display()
         ));
-    }
+    };
 
-    let ver2_text = fetch_text_with_fallback(agent, CN_VER2_DAT_URL, CN_VER2_DAT_BACKUP_URL)?;
+    let ver2_text = fetch_text_with_fallback(agent, ver2_url, ver2_backup_url)?;
     let ver2 = parse_ver2_dat(&ver2_text)?;
 
     let planned_refs = match plan_shortest_patch_chain(&local_v3, &ver2.must_version, &ver2.edges) {
@@ -1196,12 +1329,13 @@ where
         )?;
 
         // Commit `game/LocalVersion3.xml` ONLY after ALL `.zip` archives and deferred `ffxivgame.ver`
-        // markers in this step have succeeded on disk!
+        // markers in this step have succeeded on disk, then finalize & clear the write-ahead step journal!
         commit_local_version3_xml(
             &root.join("game/LocalVersion3.xml"),
             &edge.to,
             &edge.version_view,
         )?;
+        clear_pending_step_commit_journal(&root)?;
 
         // Free this step's staged `.zip` packages immediately once the hop is durably committed.
         for zip_path in step_paths {
@@ -1703,6 +1837,15 @@ where
             }
         }
     }
+
+    // Write-ahead step commit journal BEFORE mutating any version marker (`ffxivgame.ver` /
+    // `LocalVersion3.xml`) so an interrupted commit or `LocalVersion3.xml` write failure always
+    // rolls back to `edge.from` on retry instead of falsely reporting "already up to date".
+    let prev_view = fs::read_to_string(client_root.join("game/ffxivgame.ver"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    write_pending_step_commit_journal(client_root, &prev_view, edge)?;
 
     // Phase B: Commit deferred version markers (`ffxivgame.ver`, `LocalVersion3.xml`) LAST,
     // strictly after 100% of all `.zip` archives' data files in this step have succeeded!
@@ -3475,6 +3618,289 @@ mod tests {
         }
         assert_eq!(observed_bytes.last().copied(), Some(total_w));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xml_commit_failure_after_ffxivgame_ver_write_never_skips_hop_and_replays_idempotently() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = PathBuf::from(format!(
+            "/tmp/sharlayan-tx-journal-fault-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let client_root = dir.join("FF14");
+        fs::create_dir_all(client_root.join("game")).unwrap();
+
+        let v0_view = "2026.10.06.0000.0000";
+        let v1_view = "2026.11.03.0000.0000";
+        let real_ver_delta: [u8; 27] = [
+            0xd6, 0xc3, 0xc4, 0x00, 0x00, 0x05, 0x14, 0x00, 0x12, 0x14, 0x00, 0x04, 0x03, 0x02,
+            0x28, 0x0c, 0x03, 0xc8, 0x31, 0x2e, 0x30, 0x33, 0x16, 0x05, 0x1a, 0x00, 0x0a,
+        ];
+        fs::write(client_root.join("game/ffxivgame.ver"), v0_view).unwrap();
+        fs::write(client_root.join("game/tx_delta.dat"), v0_view).unwrap();
+        commit_local_version3_xml(&client_root.join("game/LocalVersion3.xml"), "1.0.0.0", v0_view)
+            .unwrap();
+
+        let payload_data = b"TRANSACTIONAL_DATA_PAYLOAD_V1".to_vec();
+        let old_ver_bytes = v0_view.as_bytes();
+        let new_ver_bytes = v1_view.as_bytes().to_vec();
+        let orig_md5 = Md5Hasher::digest_upper_hex(old_ver_bytes);
+        let res_md5 = Md5Hasher::digest_upper_hex(&new_ver_bytes);
+        let delta_md5 = Md5Hasher::digest_upper_hex(&real_ver_delta);
+        let patch_xml = format!(
+            r#"<XMLROOT>
+<NewPathInfo>
+  <NewPathSubItem Key="game\tx_data.dat" Value="Pkg\game\tx_data.dat"/>
+</NewPathInfo>
+<NewMD5Info>
+  <NewMD5SubItem Key="game\tx_data.dat" Value="{}"/>
+</NewMD5Info>
+<DeltaPathInfo>
+  <DeltaPathSubItem Key="game\tx_delta.dat" Value="Pkg\game\ver.delta"/>
+  <DeltaPathSubItem Key="game\ffxivgame.ver" Value="Pkg\game\ver.delta"/>
+</DeltaPathInfo>
+<DeltaMD5Info>
+  <DeltaMD5SubItem Key="game\tx_delta.dat" Value="{delta_md5}"/>
+  <DeltaMD5SubItem Key="game\ffxivgame.ver" Value="{delta_md5}"/>
+</DeltaMD5Info>
+<OriginMD5Info>
+  <OriginMD5SubItem Key="game\tx_delta.dat" Value="{orig_md5}"/>
+  <OriginMD5SubItem Key="game\ffxivgame.ver" Value="{orig_md5}"/>
+</OriginMD5Info>
+<ResultMD5Info>
+  <ResultMD5SubItem Key="game\tx_delta.dat" Value="{res_md5}"/>
+  <ResultMD5SubItem Key="game\ffxivgame.ver" Value="{res_md5}"/>
+</ResultMD5Info>
+</XMLROOT>"#,
+            Md5Hasher::digest_upper_hex(&payload_data),
+        );
+        let zip_bytes = build_synthetic_zip(&[
+            ("patch_delta_direct.dat", patch_xml.as_bytes()),
+            ("Pkg\\game\\tx_data.dat", &payload_data),
+            ("Pkg\\game\\ver.delta", &real_ver_delta),
+        ]);
+        let zip_md5 = Md5Hasher::digest_upper_hex(&zip_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+
+        let v2v3_json = serde_json::json!({
+            v0_view: { "v": "1.0.0.0", "view": v0_view },
+            v1_view: { "v": "1.0.0.1", "view": v1_view }
+        })
+        .to_string()
+        .into_bytes();
+
+        let fl_hop1 = serde_json::json!({
+            "baseUrl": origin,
+            "backupBaseUrl": origin,
+            "fileList": [{
+                "url": "patches/hop1.zip",
+                "md5": zip_md5,
+                "size": zip_bytes.len()
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        let fl_hop1_md5 = Md5Hasher::digest_upper_hex(&fl_hop1);
+
+        let ver2_dat = serde_json::json!({
+            "baseUrl": origin,
+            "backupBaseUrl": origin,
+            "areas": [{
+                "min": "1.0.0.0",
+                "must": "1.0.0.1",
+                "max": "1.0.0.1"
+            }],
+            "packages": [{
+                "name": "hop1.patch",
+                "from": "1.0.0.0",
+                "to": "1.0.0.1",
+                "versionView": v1_view,
+                "fileListUrl": "patches/hop1_FileList.dat",
+                "md5": fl_hop1_md5
+            }]
+        })
+        .to_string()
+        .into_bytes();
+
+        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        routes.insert("/v2v3Check.json".into(), v2v3_json);
+        routes.insert("/ver2.dat".into(), ver2_dat);
+        routes.insert("/patches/hop1_FileList.dat".into(), fl_hop1);
+        routes.insert("/patches/hop1.zip".into(), zip_bytes);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 2048];
+                        let n = io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let raw_path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let clean_path = raw_path.split('?').next().unwrap_or(raw_path);
+                        if let Some(body) = routes.get(clean_path) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = io::Write::write_all(&mut s, hdr.as_bytes());
+                            let _ = io::Write::write_all(&mut s, body);
+                        } else {
+                            let _ = io::Write::write_all(
+                                &mut s,
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let agent = build_patch_http_agent();
+        let v2v3_url = format!("{origin}/v2v3Check.json");
+        let ver2_url = format!("{origin}/ver2.dat");
+
+        // 1. Plan from 1.0.0.0 -> 1.0.0.1
+        let plan_initial = check_cn_update_plan_with_endpoints(
+            &agent,
+            &client_root,
+            &v2v3_url,
+            &v2v3_url,
+            &ver2_url,
+            &ver2_url,
+        )
+        .unwrap();
+        assert_eq!(plan_initial.steps.len(), 1);
+
+        // 2. Inject a real OS `EISDIR` rename fault on `game/LocalVersion3.xml` so `ffxivgame.ver`
+        //    commits `v1_view` while `commit_local_version3_xml` fails!
+        fs::remove_file(client_root.join("game/LocalVersion3.xml")).unwrap();
+        fs::create_dir_all(client_root.join("game/LocalVersion3.xml/fault_pin")).unwrap();
+
+        let policy = IoSchedulePolicy::from_storage_kind(StorageKind::NvmeSsd, &client_root, 4);
+        let ctl = DownloadControl::default();
+        let test_signer = CdnAuthSigner::new_for_testing(0, "", "");
+        let mut v_idx = VerifyIndex::default();
+        let mut noop_log = |_: &str| {};
+        let err = execute_cn_update_plan_with_signer(
+            &agent,
+            &client_root,
+            &plan_initial,
+            &policy,
+            &mut v_idx,
+            &ctl,
+            Some(&test_signer),
+            &mut noop_log,
+            |_| {},
+        );
+        assert!(err.is_err(), "injected LocalVersion3.xml fault must fail step");
+
+        // Verify the exact split-brain failure condition occurred on disk:
+        // `ffxivgame.ver` is ALREADY at `v1_view` (`1.0.0.1`), while `LocalVersion3.xml` failed!
+        assert_eq!(
+            fs::read_to_string(client_root.join("game/ffxivgame.ver"))
+                .unwrap()
+                .trim(),
+            v1_view
+        );
+        assert!(
+            client_root.join(PENDING_STEP_COMMIT_JOURNAL_REL).is_file(),
+            "write-ahead step journal must remain on disk when XML commit fails"
+        );
+
+        // 3a. Re-check update plan while `LocalVersion3.xml` is unreadable/missing (journal active):
+        //     MUST NOT report up-to-date!
+        let plan_after_xml_missing = check_cn_update_plan_with_endpoints(
+            &agent,
+            &client_root,
+            &v2v3_url,
+            &v2v3_url,
+            &ver2_url,
+            &ver2_url,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_after_xml_missing.local_v3_version, "1.0.0.0",
+            "write-ahead journal must roll local_v3 back to 1.0.0.0 even when XML is missing"
+        );
+        assert_eq!(plan_after_xml_missing.steps.len(), 1);
+
+        // 3b. Restore older `LocalVersion3.xml` (`1.0.0.0`) AND remove journal to test pure
+        //     `LocalVersion3.xml` vs newer `ffxivgame.ver` reconciliation:
+        fs::remove_dir_all(client_root.join("game/LocalVersion3.xml")).unwrap();
+        commit_local_version3_xml(&client_root.join("game/LocalVersion3.xml"), "1.0.0.0", v0_view)
+            .unwrap();
+        clear_pending_step_commit_journal(&client_root).unwrap();
+
+        let plan_xml_vs_newer_ver = check_cn_update_plan_with_endpoints(
+            &agent,
+            &client_root,
+            &v2v3_url,
+            &v2v3_url,
+            &ver2_url,
+            &ver2_url,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_xml_vs_newer_ver.local_v3_version, "1.0.0.0",
+            "newer ffxivgame.ver must never overwrite older LocalVersion3.xml"
+        );
+        assert_eq!(plan_xml_vs_newer_ver.steps.len(), 1);
+
+        // 4. Retry execution -> idempotently skips already-hydrated files, commits XML, clears journal!
+        let summaries = execute_cn_update_plan_with_signer(
+            &agent,
+            &client_root,
+            &plan_xml_vs_newer_ver,
+            &policy,
+            &mut v_idx,
+            &ctl,
+            Some(&test_signer),
+            &mut noop_log,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(
+            summaries[0].idempotent_skipped >= 2,
+            "retry must idempotently fast-skip already-written files"
+        );
+        assert!(
+            !client_root.join(PENDING_STEP_COMMIT_JOURNAL_REL).exists(),
+            "step commit journal must be cleaned up after full transaction succeeds"
+        );
+
+        let plan_final = check_cn_update_plan_with_endpoints(
+            &agent,
+            &client_root,
+            &v2v3_url,
+            &v2v3_url,
+            &ver2_url,
+            &ver2_url,
+        )
+        .unwrap();
+        assert_eq!(plan_final.local_v3_version, "1.0.0.1");
+        assert!(plan_final.steps.is_empty());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

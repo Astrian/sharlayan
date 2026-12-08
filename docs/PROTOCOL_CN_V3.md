@@ -134,7 +134,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   - `<EmptyPathInfo>` / `<DelPathInfo>`：空文件占位与废弃旧文件清理。
 - **掉电安全提交顺序与 MD5 fail-closed 约束**：
   - `DeltaPathInfo` 条目必须具备有效的 `OriginMD5Info` 与 `ResultMD5Info`（若存在 `DeltaMD5Info` 则在读取 `.delta` 流时同步校验），`NewPathInfo` 条目必须具备有效的 `NewMD5Info`，缺失或校验失败直接中止，严禁写入未校验文件。
-  - 当单跳补丁包含多个 `.zip` 分卷时，**版本标记延迟提交在整个跳（Step）级别生效**：必须先完成该跳全部 `.zip` 分卷中所有普通数据文件的流式合并、`.sharlayan.tmp -> fsync -> rename -> fsync(parent_dir)` 原子替换与废弃文件清理，**最后**才落盘 `game/ffxivgame.ver` 与 `game/LocalVersion3.xml`，防止前序分卷提前写新 `ffxivgame.ver` 导致后续分卷失败后误判“已最新”。
+  - 当单跳补丁包含多个 `.zip` 分卷时，**版本标记延迟提交在整个跳（Step）级别生效并通过预写式提交日志保证事务原子性**：必须先完成该跳全部 `.zip` 分卷中所有普通数据文件的流式合并、`.sharlayan.tmp -> fsync -> rename -> fsync(parent_dir)` 原子替换与废弃文件清理，随后先写入预写式事务日志 `game/.sharlayan-step-tx.json`，再依次落盘 `game/ffxivgame.ver` 与 `game/LocalVersion3.xml`，全部成功落盘后才清除 `game/.sharlayan-step-tx.json`。版本规划时绝不用更新的 `ffxivgame.ver` 覆盖较旧的 `LocalVersion3.xml`，且在检测到残留事务日志时自动回退至 `from_v3` 幂等重放，杜绝 `LocalVersion3.xml` 写入失败后误判“已最新”。
 
 ---
 
