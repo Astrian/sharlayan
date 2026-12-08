@@ -22,7 +22,7 @@ use crate::ui::gamepad::GamepadAction;
 use crate::ui::theme::{gamepad_badge_style, PaletteTokens, FONT_XS, RADIUS_PILL};
 
 /// Left-sidebar category tabs on `Main - Preference page` (`165:5006` / `180:6672`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PrefCategory {
     #[default]
     GameAndEnv = 0,

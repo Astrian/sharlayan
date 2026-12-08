@@ -14,7 +14,7 @@ pub enum FocusDir {
     Right,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LoginRailItem {
     DaoyuQr = 0,
     MobileBrowser = 1,
@@ -50,7 +50,7 @@ pub enum LocalWizardStep {
 }
 
 /// Center 3-Tab page switcher on the Figma Main Dashboard Bottom Bar (`L1` / `R1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DashboardTab {
     #[default]
     News = 0,
@@ -82,7 +82,7 @@ impl DashboardTab {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FocusId {
     // --- First-Run Disclaimer (`Good-to-know`) ---
     DisclaimerAccept,
@@ -573,5 +573,132 @@ mod tests {
             bottom_bar_trigger_jump(t1, false, true),
             FocusId::BottomStartGame
         );
+    }
+
+    #[test]
+    fn exhaustive_focus_graph_has_zero_deadlocks_or_invisible_targets() {
+        use std::collections::{HashSet, VecDeque};
+
+        let tabs = [
+            DashboardTab::News,
+            DashboardTab::SystemStat,
+            DashboardTab::Pref,
+        ];
+        let pref_cats = [
+            PrefCategory::GameAndEnv,
+            PrefCategory::NetworkAndUpdate,
+            PrefCategory::Personalization,
+            PrefCategory::Information,
+        ];
+        let dirs = [
+            FocusDir::Up,
+            FocusDir::Down,
+            FocusDir::Left,
+            FocusDir::Right,
+        ];
+
+        for active_tab in tabs {
+            for can_launch_action in [false, true] {
+                for progress_bento_visible in [false, true] {
+                    for active_pref_cat in pref_cats {
+                        let pref_item_count = match active_pref_cat {
+                            PrefCategory::GameAndEnv => 4,
+                            PrefCategory::NetworkAndUpdate => 2,
+                            PrefCategory::Personalization => 1,
+                            PrefCategory::Information => 7,
+                        };
+                        let ctx = DashboardFocusCtx {
+                            active_tab,
+                            can_launch_action,
+                            quick_link_count: 6,
+                            news_selected_in_lower_half: false,
+                            progress_bento_visible,
+                            active_pref_cat,
+                            pref_item_count,
+                        };
+
+                        // 1. Discover all reachable nodes from the active bottom tab via BFS
+                        let root = FocusId::BottomTab(active_tab);
+                        let mut reachable = HashSet::new();
+                        let mut q = VecDeque::new();
+                        reachable.insert(root);
+                        q.push_back(root);
+
+                        while let Some(cur) = q.pop_front() {
+                            for d in dirs {
+                                let nxt = next_dashboard_focus(cur, d, ctx);
+                                if reachable.insert(nxt) {
+                                    q.push_back(nxt);
+                                }
+                            }
+                        }
+
+                        // 2. Assert zero invisible/disabled focus targets are ever reachable
+                        for &node in &reachable {
+                            if !can_launch_action {
+                                assert_ne!(
+                                    node,
+                                    FocusId::BottomStartGame,
+                                    "disabled BottomStartGame must never be reachable ({ctx:?})"
+                                );
+                            }
+                            if !progress_bento_visible || active_tab != DashboardTab::News {
+                                assert_ne!(
+                                    node,
+                                    FocusId::NewsProgressBento,
+                                    "hidden NewsProgressBento must never be reachable ({ctx:?})"
+                                );
+                            }
+                            if active_tab != DashboardTab::Pref
+                                || active_pref_cat != PrefCategory::Personalization
+                            {
+                                assert!(
+                                    !matches!(node, FocusId::PrefWallpaper(_)),
+                                    "PrefWallpaper must only be reachable in Personalization ({ctx:?})"
+                                );
+                            }
+                            if let FocusId::PrefItem(idx) = node {
+                                assert!(
+                                    idx < pref_item_count,
+                                    "PrefItem({idx}) exceeded count {pref_item_count} ({ctx:?})"
+                                );
+                            }
+
+                            // 3. Assert zero deadlocks: every reachable node can navigate back
+                            // to the bottom bar within <= 10 D-pad presses!
+                            let mut esc_seen = HashSet::new();
+                            let mut esc_q = VecDeque::new();
+                            esc_seen.insert(node);
+                            esc_q.push_back((node, 0usize));
+                            let mut reached_bottom = false;
+                            while let Some((cur, depth)) = esc_q.pop_front() {
+                                if matches!(
+                                    cur,
+                                    FocusId::BottomQuit
+                                        | FocusId::BottomTab(_)
+                                        | FocusId::BottomStartGame
+                                ) {
+                                    reached_bottom = true;
+                                    break;
+                                }
+                                if depth >= 10 {
+                                    continue;
+                                }
+                                for d in dirs {
+                                    let nxt = next_dashboard_focus(cur, d, ctx);
+                                    if esc_seen.insert(nxt) {
+                                        esc_q.push_back((nxt, depth + 1));
+                                    }
+                                }
+                            }
+                            assert!(
+                                reached_bottom,
+                                "FOCUS DEADLOCK: node {node:?} cannot return to bottom bar ({ctx:?})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

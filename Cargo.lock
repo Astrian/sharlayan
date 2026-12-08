@@ -3458,6 +3458,7 @@ dependencies = [
 name = "sharlayan-cn"
 version = "0.1.0"
 dependencies = [
+ "adler2",
  "base64",
  "crc32fast",
  "flate2",
@@ -3465,6 +3466,7 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
+ "sha2",
  "sharlayan-core",
  "sharlayan-lan-auth",
  "ureq",
@@ -3480,6 +3482,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "zeroize",
 ]
 

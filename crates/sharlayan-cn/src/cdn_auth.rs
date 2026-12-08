@@ -57,6 +57,19 @@ impl fmt::Debug for CdnAuthSigner {
 }
 
 impl CdnAuthSigner {
+    /// Creates a deterministic signer instance for offline Mock CDN integration tests.
+    pub fn new_for_testing(
+        auth_type: u8,
+        cdn_key: impl Into<String>,
+        referer: impl Into<String>,
+    ) -> Self {
+        Self {
+            auth_type,
+            cdn_key: cdn_key.into(),
+            referer: referer.into(),
+        }
+    }
+
     /// Fetches `v3ctrl.xml` and initializes a `CdnAuthSigner` for `game_id` (`"100001900"`).
     pub fn fetch_for_game(agent: &ureq::Agent, game_id: &str) -> Result<Self, String> {
         let text = Self::fetch_v3ctrl_xml_text(agent)?;

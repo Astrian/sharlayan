@@ -809,6 +809,37 @@ pub fn execute_cn_update_plan_with_control<F, S>(
     verify_index: &mut VerifyIndex,
     control: &DownloadControl,
     on_progress: &mut F,
+    on_stage: S,
+) -> Result<Vec<PackageApplySummary>, String>
+where
+    F: FnMut(&str),
+    S: FnMut(PatchStageProgress),
+{
+    execute_cn_update_plan_with_signer(
+        agent,
+        client_root,
+        plan,
+        policy,
+        verify_index,
+        control,
+        None,
+        on_progress,
+        on_stage,
+    )
+}
+
+/// Executes all planned patch steps, optionally using a pre-supplied [`CdnAuthSigner`]
+/// (used by offline Mock V3 CDN end-to-end QA tests).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_cn_update_plan_with_signer<F, S>(
+    agent: &ureq::Agent,
+    client_root: &Path,
+    plan: &PatchUpdatePlan,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    control: &DownloadControl,
+    override_signer: Option<&CdnAuthSigner>,
+    on_progress: &mut F,
     mut on_stage: S,
 ) -> Result<Vec<PackageApplySummary>, String>
 where
@@ -832,7 +863,10 @@ where
     on_stage(PatchStageProgress::Preparing {
         detail: auth_msg.to_string(),
     });
-    let signer = CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?;
+    let signer = match override_signer {
+        Some(s) => s.clone(),
+        None => CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?,
+    };
 
     // Pre-fetch all planned `FileList.dat` manifests (typically 1–3 tiny JSONs) so `total_bytes`
     // across the entire patch chain is known accurately before byte streaming begins.
@@ -1300,6 +1334,33 @@ pub fn repair_cn_damaged_files<F>(
     report: &VerifyReport,
     policy: &IoSchedulePolicy,
     verify_index: &mut VerifyIndex,
+    on_progress: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&str),
+{
+    repair_cn_damaged_files_with_signer(
+        agent,
+        client_root,
+        remote,
+        report,
+        policy,
+        verify_index,
+        None,
+        on_progress,
+    )
+}
+
+/// Repairs damaged or missing files, optionally using a pre-supplied [`CdnAuthSigner`].
+#[allow(clippy::too_many_arguments)]
+pub fn repair_cn_damaged_files_with_signer<F>(
+    agent: &ureq::Agent,
+    client_root: &Path,
+    remote: &RemoteAllFilesManifest,
+    report: &VerifyReport,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    override_signer: Option<&CdnAuthSigner>,
     mut on_progress: F,
 ) -> Result<usize, String>
 where
@@ -1309,7 +1370,10 @@ where
         return Ok(0);
     }
     let root = resolve_client_root(client_root);
-    let signer = CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?;
+    let signer = match override_signer {
+        Some(s) => s.clone(),
+        None => CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?,
+    };
     let lookup: HashMap<&str, &ManifestFileEntry> = remote
         .files
         .iter()
@@ -1504,6 +1568,45 @@ pub fn install_cn_client_from_scratch<F, S>(
     verify_index: &mut VerifyIndex,
     verify_index_path: Option<&Path>,
     control: &DownloadControl,
+    on_progress: F,
+    on_stage: S,
+) -> Result<(String, String), String>
+where
+    F: FnMut(&str),
+    S: FnMut(PatchStageProgress),
+{
+    install_cn_client_from_endpoints(
+        agent,
+        CN_ALL_FILES_LIST_URL,
+        CN_ALL_FILES_LIST_BACKUP_URL,
+        CN_LOCAL_VERSION3_TEMPLATE_URL,
+        CN_LOCAL_VERSION3_TEMPLATE_BACKUP_URL,
+        None,
+        target_root,
+        policy,
+        verify_index,
+        verify_index_path,
+        control,
+        on_progress,
+        on_stage,
+    )
+}
+
+/// Endpoint-configurable zero-to-full client installer (used by both production Shengqu CDN
+/// and offline Mock V3 CDN fault-injection QA tests).
+#[allow(clippy::too_many_arguments)]
+pub fn install_cn_client_from_endpoints<F, S>(
+    agent: &ureq::Agent,
+    all_files_url: &str,
+    all_files_backup_url: &str,
+    local_ver_tpl_url: &str,
+    local_ver_tpl_backup_url: &str,
+    override_signer: Option<&CdnAuthSigner>,
+    target_root: &Path,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    verify_index_path: Option<&Path>,
+    control: &DownloadControl,
     mut on_progress: F,
     mut on_stage: S,
 ) -> Result<(String, String), String>
@@ -1523,13 +1626,12 @@ where
         detail: prep_msg.to_string(),
     });
 
-    let manifest_text = fetch_text_with_fallback(
-        agent,
-        CN_ALL_FILES_LIST_URL,
-        CN_ALL_FILES_LIST_BACKUP_URL,
-    )?;
+    let manifest_text = fetch_text_with_fallback(agent, all_files_url, all_files_backup_url)?;
     let remote = parse_all_files_list(&manifest_text)?;
-    let signer = CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?;
+    let signer = match override_signer {
+        Some(s) => s.clone(),
+        None => CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?,
+    };
 
     // Separate regular `game/*` payloads from version markers so markers are committed LAST.
     let is_install_marker = |rel: &str| {
@@ -1701,11 +1803,9 @@ where
     // Ensure `game/LocalVersion3.xml` exists with valid zone100001900_8847_v3 version metadata.
     let local_xml_path = root.join("game/LocalVersion3.xml");
     let mut display_version = remote.v3_version.clone();
-    if let Ok(xml_text) = fetch_text_with_fallback(
-        agent,
-        CN_LOCAL_VERSION3_TEMPLATE_URL,
-        CN_LOCAL_VERSION3_TEMPLATE_BACKUP_URL,
-    ) {
+    if let Ok(xml_text) =
+        fetch_text_with_fallback(agent, local_ver_tpl_url, local_ver_tpl_backup_url)
+    {
         if let Ok((tpl_v3, tpl_view)) = parse_local_version_xml(&xml_text, CN_GAME_ZONE_CODE) {
             display_version = tpl_view.clone();
             if !local_xml_path.is_file() {

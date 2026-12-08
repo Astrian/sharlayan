@@ -20,3 +20,7 @@ ureq.workspace = true
 urlencoding.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+adler2.workspace = true
+sha2.workspace = true
+

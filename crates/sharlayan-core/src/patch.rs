@@ -70,9 +70,36 @@ pub fn apply_xdelta3_file_1read3compute_with_hook<D: Read, F: FnMut(u64)>(
     expected_origin_md5: Option<&str>,
     expected_result_md5: Option<&str>,
     stream_buffer_bytes: usize,
+    on_origin_cursor: F,
+) -> Result<PatchApplyStats, String> {
+    apply_xdelta3_file_1read3compute_with_retention(
+        old_file_path,
+        delta_reader,
+        target_file_path,
+        expected_origin_md5,
+        expected_result_md5,
+        stream_buffer_bytes,
+        SLIDING_RETENTION_BYTES,
+        on_origin_cursor,
+    )
+}
+
+/// Internal/QA entry point allowing a custom sliding retention window (`retention_bytes`) so
+/// multi-window eviction, `VecDeque` wrap-around, and disk fallback-seeks can be stress-tested
+/// deterministically on megabyte-scale fixtures without multi-gigabyte disk I/O.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_xdelta3_file_1read3compute_with_retention<D: Read, F: FnMut(u64)>(
+    old_file_path: &Path,
+    delta_reader: D,
+    target_file_path: &Path,
+    expected_origin_md5: Option<&str>,
+    expected_result_md5: Option<&str>,
+    stream_buffer_bytes: usize,
+    retention_bytes: usize,
     mut on_origin_cursor: F,
 ) -> Result<PatchApplyStats, String> {
     let buf_cap = stream_buffer_bytes.max(64 * 1024);
+    let retention_cap = retention_bytes.max(16 * 1024);
     let old_file = File::open(old_file_path).map_err(|e| {
         format!(
             "failed to open origin file {}: {e}",
@@ -99,11 +126,13 @@ pub fn apply_xdelta3_file_1read3compute_with_hook<D: Read, F: FnMut(u64)>(
             old_file,
             old_file_path,
             buf_cap,
+            retention_cap,
             &mut on_origin_cursor,
         );
         let mut out_writer = HashingTargetWriter::new(BufWriter::with_capacity(buf_cap, tmp_file));
 
-        let windows_decoded = decode_vcdiff_stream(&mut source, delta_reader, &mut out_writer)?;
+        let windows_decoded =
+            decode_vcdiff_stream(&mut source, delta_reader, &mut out_writer, retention_cap)?;
         source.drain_remaining_for_hash()?;
         let (origin_md5_upper, fallback_seeks) = source.finalize();
 
@@ -276,7 +305,7 @@ pub fn decode_vcdiff_in_memory(origin: &[u8], mut delta: &[u8]) -> Result<Vec<u8
     }
     let mut src = SliceSource(origin);
     let mut target = Vec::new();
-    decode_vcdiff_stream(&mut src, &mut delta, &mut target)?;
+    decode_vcdiff_stream(&mut src, &mut delta, &mut target, SLIDING_RETENTION_BYTES)?;
     Ok(target)
 }
 
@@ -294,6 +323,7 @@ struct SequentialHashingSource<'a, F> {
     eof_reached: bool,
     window_start: u64,
     window_ring: VecDeque<u8>,
+    retention_bytes: usize,
     io_buf: Vec<u8>,
     fallback_file: Option<File>,
     fallback_seeks: usize,
@@ -304,6 +334,7 @@ impl<'a, F: FnMut(u64)> SequentialHashingSource<'a, F> {
         seq_file: File,
         origin_path: &'a Path,
         stream_buf_bytes: usize,
+        retention_bytes: usize,
         on_cursor: &'a mut F,
     ) -> Self {
         Self {
@@ -316,6 +347,7 @@ impl<'a, F: FnMut(u64)> SequentialHashingSource<'a, F> {
             eof_reached: false,
             window_start: 0,
             window_ring: VecDeque::new(),
+            retention_bytes,
             io_buf: vec![0u8; stream_buf_bytes.min(4 * 1024 * 1024)],
             fallback_file: None,
             fallback_seeks: 0,
@@ -342,8 +374,8 @@ impl<'a, F: FnMut(u64)> SequentialHashingSource<'a, F> {
             let chunk = &self.io_buf[..n];
             self.hasher.update(chunk);
 
-            // Evict old bytes before `min_keep_offset` (keeping up to SLIDING_RETENTION_BYTES)
-            let retain_floor = min_keep_offset.saturating_sub(SLIDING_RETENTION_BYTES as u64);
+            // Evict old bytes before `min_keep_offset` (keeping up to `self.retention_bytes`)
+            let retain_floor = min_keep_offset.saturating_sub(self.retention_bytes as u64);
             if self.window_start < retain_floor {
                 let drop_n = ((retain_floor - self.window_start) as usize).min(self.window_ring.len());
                 self.window_ring.drain(..drop_n);
@@ -627,6 +659,7 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
     source: &mut S,
     raw_delta: R,
     out: &mut W,
+    retention_bytes: usize,
 ) -> Result<usize, String> {
     let mut delta = io::BufReader::with_capacity(256 * 1024, raw_delta);
     let mut magic = [0u8; 4];
@@ -654,7 +687,7 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
     let mut src_buf = Vec::new();
     let mut delta_win_buf = Vec::new();
     let mut target_win = Vec::new();
-    let mut recent_targets: VecDeque<u8> = VecDeque::with_capacity(SLIDING_RETENTION_BYTES + 65536);
+    let mut recent_targets: VecDeque<u8> = VecDeque::with_capacity(retention_bytes + 65536);
     let mut target_stream_offset: u64 = 0;
     let mut windows_count = 0usize;
 
@@ -802,16 +835,16 @@ fn decode_vcdiff_stream<S: SourceWindowProvider, R: Read, W: Write>(
             .map_err(|e| format!("failed writing decoded VCDIFF target window: {e}"))?;
 
         target_stream_offset += target_win.len() as u64;
-        if target_win.len() >= SLIDING_RETENTION_BYTES {
+        if target_win.len() >= retention_bytes {
             recent_targets.clear();
             recent_targets.extend(
-                target_win[target_win.len() - SLIDING_RETENTION_BYTES..]
+                target_win[target_win.len() - retention_bytes..]
                     .iter()
                     .copied(),
             );
         } else {
             let needed_free = (recent_targets.len() + target_win.len())
-                .saturating_sub(SLIDING_RETENTION_BYTES);
+                .saturating_sub(retention_bytes);
             if needed_free > 0 {
                 recent_targets.drain(..needed_free);
             }
@@ -959,6 +992,116 @@ fn read_varint_usize_slice(s: &mut &[u8]) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+    use std::process::Command;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn push_vcd_varint(out: &mut Vec<u8>, mut val: u64) {
+        let mut tmp = [0u8; 10];
+        let mut i = 9usize;
+        tmp[i] = (val & 0x7F) as u8;
+        val >>= 7;
+        while val > 0 {
+            i -= 1;
+            tmp[i] = ((val & 0x7F) as u8) | 0x80;
+            val >>= 7;
+        }
+        out.extend_from_slice(&tmp[i..]);
+    }
+
+    enum SynthOp<'a> {
+        Add(&'a [u8]),
+        Run { len: usize, byte: u8 },
+        CopySelf { addr: usize, len: usize },
+    }
+
+    struct SynthVcdiffBuilder {
+        bytes: Vec<u8>,
+    }
+
+    impl SynthVcdiffBuilder {
+        fn new() -> Self {
+            let mut bytes = Vec::from(VCDIFF_MAGIC);
+            bytes.push(0x00); // Hdr_Indicator = 0
+            Self { bytes }
+        }
+
+        fn add_window(
+            &mut self,
+            win_kind: u8, // 0, WIN_VCD_SOURCE, or WIN_VCD_TARGET
+            seg_pos: u64,
+            seg_len: usize,
+            expected_target_window: &[u8],
+            ops: &[SynthOp<'_>],
+        ) {
+            let mut data_sec = Vec::new();
+            let mut inst_sec = Vec::new();
+            let mut addr_sec = Vec::new();
+
+            for op in ops {
+                match *op {
+                    SynthOp::Add(slice) => {
+                        inst_sec.push(1); // ADD(size=0)
+                        push_vcd_varint(&mut inst_sec, slice.len() as u64);
+                        data_sec.extend_from_slice(slice);
+                    }
+                    SynthOp::Run { len, byte } => {
+                        inst_sec.push(0); // RUN
+                        push_vcd_varint(&mut inst_sec, len as u64);
+                        data_sec.push(byte);
+                    }
+                    SynthOp::CopySelf { addr, len } => {
+                        inst_sec.push(19); // COPY(size=0, mode=0 VCD_SELF)
+                        push_vcd_varint(&mut inst_sec, len as u64);
+                        push_vcd_varint(&mut addr_sec, addr as u64);
+                    }
+                }
+            }
+
+            let mut delta_enc = Vec::new();
+            push_vcd_varint(&mut delta_enc, expected_target_window.len() as u64);
+            delta_enc.push(0x00); // Delta_Indicator = 0
+            push_vcd_varint(&mut delta_enc, data_sec.len() as u64);
+            push_vcd_varint(&mut delta_enc, inst_sec.len() as u64);
+            push_vcd_varint(&mut delta_enc, addr_sec.len() as u64);
+
+            let adler = adler2::adler32_slice(expected_target_window);
+            delta_enc.extend_from_slice(&adler.to_be_bytes());
+            delta_enc.extend_from_slice(&data_sec);
+            delta_enc.extend_from_slice(&inst_sec);
+            delta_enc.extend_from_slice(&addr_sec);
+
+            let win_ind = win_kind | WIN_VCD_ADLER32;
+            self.bytes.push(win_ind);
+            if win_kind != 0 {
+                push_vcd_varint(&mut self.bytes, seg_len as u64);
+                push_vcd_varint(&mut self.bytes, seg_pos);
+            }
+            push_vcd_varint(&mut self.bytes, delta_enc.len() as u64);
+            self.bytes.extend_from_slice(&delta_enc);
+        }
+
+        fn finish(self) -> Vec<u8> {
+            self.bytes
+        }
+    }
+
+    fn deterministic_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            out.push((s & 0xFF) as u8);
+        }
+        out
+    }
 
     #[test]
     fn decodes_real_ffxivgame_ver_xdelta3_and_verifies_1read3compute_md5() {
@@ -973,7 +1116,10 @@ mod tests {
         let decoded = decode_vcdiff_in_memory(origin, &real_delta).unwrap();
         assert_eq!(decoded, expected_target);
 
-        let dir = PathBuf::from("/tmp/sharlayan-1read3compute-unit");
+        let dir = PathBuf::from(format!(
+            "/tmp/sharlayan-1read3compute-unit-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let ver_file = dir.join("ffxivgame.ver");
@@ -1007,6 +1153,308 @@ mod tests {
         );
         assert!(bad.is_err());
         assert_eq!(fs::read(&ver_file).unwrap(), expected_target);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tortures_sliding_window_eviction_vcd_target_wrap_and_atomic_rollback() {
+        let dir = PathBuf::from(format!(
+            "/tmp/sharlayan-hydration-torture-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 512 KiB origin with a tight 64 KiB sliding retention cap to stress multi-window eviction!
+        let retention = 64 * 1024;
+        let origin = deterministic_bytes(0xFA14_7001, 512 * 1024);
+        let orig_md5 = Md5Hasher::digest_upper_hex(&origin);
+        let orig_sha256 = sha256_hex(&origin);
+
+        // --------------------------------------------------------------------
+        // Case A: 8 overlapping sequential windows -> 0 fallback seeks!
+        // --------------------------------------------------------------------
+        let mut seq_builder = SynthVcdiffBuilder::new();
+        let mut oracle_seq = Vec::new();
+        let inserted_banner = b"SHARLAYAN_QA_INJECTED_HEADER_BLOCK";
+        for w in 0..8usize {
+            let seg_pos = (w * 56 * 1024) as u64;
+            let seg_len = 64 * 1024;
+            let src_slice = &origin[seg_pos as usize..seg_pos as usize + seg_len];
+
+            let mut win_out = Vec::new();
+            win_out.extend_from_slice(&src_slice[..16 * 1024]);
+            win_out.extend_from_slice(inserted_banner);
+            win_out.resize(win_out.len() + 512, (w as u8) ^ 0xA5);
+            win_out.extend_from_slice(&src_slice[20 * 1024..48 * 1024]);
+
+            seq_builder.add_window(
+                WIN_VCD_SOURCE,
+                seg_pos,
+                seg_len,
+                &win_out,
+                &[
+                    SynthOp::CopySelf {
+                        addr: 0,
+                        len: 16 * 1024,
+                    },
+                    SynthOp::Add(inserted_banner),
+                    SynthOp::Run {
+                        len: 512,
+                        byte: (w as u8) ^ 0xA5,
+                    },
+                    SynthOp::CopySelf {
+                        addr: 20 * 1024,
+                        len: 28 * 1024,
+                    },
+                ],
+            );
+            oracle_seq.extend_from_slice(&win_out);
+        }
+        let seq_delta = seq_builder.finish();
+        let oracle_seq_md5 = Md5Hasher::digest_upper_hex(&oracle_seq);
+        let oracle_seq_sha256 = sha256_hex(&oracle_seq);
+
+        let work_a = dir.join("case_a.dat");
+        fs::write(&work_a, &origin).unwrap();
+        let stats_a = apply_xdelta3_file_1read3compute_with_retention(
+            &work_a,
+            &seq_delta[..],
+            &work_a,
+            Some(&orig_md5),
+            Some(&oracle_seq_md5),
+            64 * 1024,
+            retention,
+            |_| {},
+        )
+        .expect("sequential multi-window hydration must succeed");
+        assert_eq!(stats_a.windows_decoded, 8);
+        assert_eq!(
+            stats_a.fallback_seeks, 0,
+            "overlapping forward windows within 64 KiB retention must incur 0 fallback seeks"
+        );
+        let hydrated_a = fs::read(&work_a).unwrap();
+        assert_eq!(hydrated_a, oracle_seq);
+        assert_eq!(sha256_hex(&hydrated_a), oracle_seq_sha256);
+        assert!(!temp_patch_path_for(&work_a).exists());
+
+        // --------------------------------------------------------------------
+        // Case B: Long-range source eviction (`fallback_seeks >= 1`) + `WIN_VCD_TARGET`
+        // ring-buffer wrap-around across `VecDeque` two-slice boundary!
+        // --------------------------------------------------------------------
+        let mut evict_builder = SynthVcdiffBuilder::new();
+        let mut oracle_evict = Vec::new();
+
+        // Emit 5 forward windows advancing past 360 KiB so offset 0..256 KiB is evicted
+        // AND `recent_targets` wraps around its 64 KiB ring capacity multiple times.
+        for w in 0..5usize {
+            let seg_pos = (w * 72 * 1024) as u64;
+            let seg_len = 40 * 1024;
+            let src_slice = &origin[seg_pos as usize..seg_pos as usize + seg_len];
+            evict_builder.add_window(
+                WIN_VCD_SOURCE,
+                seg_pos,
+                seg_len,
+                src_slice,
+                &[SynthOp::CopySelf {
+                    addr: 0,
+                    len: seg_len,
+                }],
+            );
+            oracle_evict.extend_from_slice(src_slice);
+        }
+
+        // Window 6: `WIN_VCD_TARGET` copying the trailing 48 KiB of already-emitted target bytes
+        // (guaranteed to straddle `recent_targets` `VecDeque` internal wrap boundary!).
+        let target_ref_pos = (oracle_evict.len() - 48 * 1024) as u64;
+        let target_ref_slice = oracle_evict[target_ref_pos as usize..].to_vec();
+        evict_builder.add_window(
+            WIN_VCD_TARGET,
+            target_ref_pos,
+            48 * 1024,
+            &target_ref_slice,
+            &[SynthOp::CopySelf {
+                addr: 0,
+                len: 48 * 1024,
+            }],
+        );
+        oracle_evict.extend_from_slice(&target_ref_slice);
+
+        // Window 7: Long-range backward jump to `seg_pos = 0..24 KiB` (evicted long ago!),
+        // forcing `SequentialHashingSource` to open `fallback_file`, seek to 0, while still
+        // draining the remaining tail `392..512 KiB` cleanly for `OriginMD5`!
+        let back_slice = &origin[0..24 * 1024];
+        evict_builder.add_window(
+            WIN_VCD_SOURCE,
+            0,
+            24 * 1024,
+            back_slice,
+            &[SynthOp::CopySelf {
+                addr: 0,
+                len: 24 * 1024,
+            }],
+        );
+        oracle_evict.extend_from_slice(back_slice);
+
+        let evict_delta = evict_builder.finish();
+        let oracle_evict_md5 = Md5Hasher::digest_upper_hex(&oracle_evict);
+        let oracle_evict_sha256 = sha256_hex(&oracle_evict);
+
+        let work_b = dir.join("case_b.dat");
+        fs::write(&work_b, &origin).unwrap();
+        let stats_b = apply_xdelta3_file_1read3compute_with_retention(
+            &work_b,
+            &evict_delta[..],
+            &work_b,
+            Some(&orig_md5),
+            Some(&oracle_evict_md5),
+            64 * 1024,
+            retention,
+            |_| {},
+        )
+        .expect("eviction + VCD_TARGET wrap hydration must succeed");
+        assert_eq!(stats_b.windows_decoded, 7);
+        assert!(
+            stats_b.fallback_seeks >= 1,
+            "backward jump past 64 KiB retention must exercise fallback disk seek"
+        );
+        let hydrated_b = fs::read(&work_b).unwrap();
+        assert_eq!(hydrated_b, oracle_evict);
+        assert_eq!(sha256_hex(&hydrated_b), oracle_evict_sha256);
+
+        // --------------------------------------------------------------------
+        // Case C: Bit-flip corruption in delta must abort & preserve origin untouched!
+        // --------------------------------------------------------------------
+        let work_c = dir.join("case_c.dat");
+        fs::write(&work_c, &origin).unwrap();
+        let mut corrupted_delta = seq_delta.clone();
+        let mid = corrupted_delta.len() / 2;
+        corrupted_delta[mid] ^= 0x40;
+
+        let err_adler = apply_xdelta3_file_1read3compute_with_retention(
+            &work_c,
+            &corrupted_delta[..],
+            &work_c,
+            Some(&orig_md5),
+            Some(&oracle_seq_md5),
+            64 * 1024,
+            retention,
+            |_| {},
+        );
+        assert!(err_adler.is_err(), "tampered delta stream must fail verification");
+        assert_eq!(
+            sha256_hex(&fs::read(&work_c).unwrap()),
+            orig_sha256,
+            "failed patch must leave original file 100% untouched"
+        );
+        assert!(
+            !temp_patch_path_for(&work_c).exists(),
+            "failed patch must clean up staging .sharlayan.tmp file"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn differential_oracle_against_system_xdelta3_cli() {
+        let has_xdelta3 = Command::new("xdelta3")
+            .arg("-V")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_xdelta3 {
+            assert!(
+                std::env::var_os("SHARLAYAN_CI_REQUIRE_XDELTA3").is_none(),
+                "SHARLAYAN_CI_REQUIRE_XDELTA3=1 is set, but `xdelta3` CLI was not found on PATH"
+            );
+            return;
+        }
+
+        let dir = PathBuf::from(format!(
+            "/tmp/sharlayan-xdelta3-cli-diff-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a 1.5 MiB synthetic `.dat` V1 and complex mutated V2:
+        // - modified header
+        // - 17 KiB mid-file insertion (shifts all downstream offsets)
+        // - 32 KiB repetitive run block
+        // - trailing 64 KiB block relocated from offset 0 (crosses 128 KiB test retention window!)
+        let v1 = deterministic_bytes(0x2026_1208, 1536 * 1024);
+        let mut v2 = Vec::with_capacity(1700 * 1024);
+        v2.extend_from_slice(b"SHARLAYAN_XDELTA3_CLI_ORACLE_V2_MAGIC");
+        v2.extend_from_slice(&v1[64..512 * 1024]);
+        v2.extend_from_slice(&deterministic_bytes(0xCAFE_BABE, 17 * 1024));
+        v2.extend_from_slice(&v1[512 * 1024..1024 * 1024]);
+        v2.resize(v2.len() + 32 * 1024, 0x7E);
+        v2.extend_from_slice(&v1[1024 * 1024..]);
+        v2.extend_from_slice(&v1[0..64 * 1024]);
+
+        let v1_path = dir.join("v1.dat");
+        let v2_path = dir.join("v2_oracle.dat");
+        fs::write(&v1_path, &v1).unwrap();
+        fs::write(&v2_path, &v2).unwrap();
+
+        let v1_md5 = Md5Hasher::digest_upper_hex(&v1);
+        let v2_md5 = Md5Hasher::digest_upper_hex(&v2);
+        let v2_sha256 = sha256_hex(&v2);
+
+        // Test both default window sizing and small multi-window `-B 262144 -W 65536`!
+        let flag_sets: &[&[&str]] = &[
+            &["-e", "-f", "-S", "none"],
+            &["-e", "-f", "-S", "none", "-B", "262144", "-W", "65536"],
+        ];
+
+        for (idx, flags) in flag_sets.iter().enumerate() {
+            let delta_path = dir.join(format!("patch_{idx}.vcdiff"));
+            let c_ref_path = dir.join(format!("c_ref_{idx}.dat"));
+            let rust_work_path = dir.join(format!("rust_work_{idx}.dat"));
+
+            let enc_status = Command::new("xdelta3")
+                .args(*flags)
+                .arg("-s")
+                .arg(&v1_path)
+                .arg(&v2_path)
+                .arg(&delta_path)
+                .status()
+                .expect("invoke xdelta3 -e");
+            assert!(enc_status.success(), "xdelta3 -e failed for flag set {idx}");
+
+            // Decode with official C reference `xdelta3 -d`
+            let dec_status = Command::new("xdelta3")
+                .args(["-d", "-f", "-s"])
+                .arg(&v1_path)
+                .arg(&delta_path)
+                .arg(&c_ref_path)
+                .status()
+                .expect("invoke xdelta3 -d");
+            assert!(dec_status.success(), "xdelta3 -d failed for flag set {idx}");
+
+            // Hydrate with Sharlayan 1-Read-3-Compute using tight 128 KiB sliding retention
+            fs::copy(&v1_path, &rust_work_path).unwrap();
+            let delta_file = File::open(&delta_path).unwrap();
+            let stats = apply_xdelta3_file_1read3compute_with_retention(
+                &rust_work_path,
+                delta_file,
+                &rust_work_path,
+                Some(&v1_md5),
+                Some(&v2_md5),
+                64 * 1024,
+                128 * 1024,
+                |_| {},
+            )
+            .expect("Sharlayan 1-Read-3-Compute hydration must match xdelta3 CLI output");
+
+            assert!(stats.windows_decoded >= 1);
+            let rust_bytes = fs::read(&rust_work_path).unwrap();
+            let c_ref_bytes = fs::read(&c_ref_path).unwrap();
+            assert_eq!(rust_bytes, c_ref_bytes, "Rust output diverged from C xdelta3 -d");
+            assert_eq!(rust_bytes, v2, "Rust output diverged from V2 ground-truth oracle");
+            assert_eq!(sha256_hex(&rust_bytes), v2_sha256);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

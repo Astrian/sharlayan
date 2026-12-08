@@ -4787,4 +4787,79 @@ mod tests {
 
         assert!(compute_canvas_window_scale(Size::new(0.0, 0.0), 1.0).is_none());
     }
+
+    #[test]
+    fn window_icon_rasterizes_and_streaming_migration_preserves_client_tree() {
+        assert!(
+            load_sharlayan_window_icon().is_some(),
+            "embedded sharlayan.svg must rasterize cleanly into a 128x128 window::Icon"
+        );
+
+        let base = PathBuf::from(format!(
+            "/tmp/sharlayan-qa-migration-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let src = base.join("src_client");
+        let dst_copy = base.join("dst_cross_fs");
+        let dst_move = base.join("dst_move");
+        fs::create_dir_all(src.join("game/sqpack/ffxiv")).unwrap();
+        fs::create_dir_all(src.join("sdo/sdologin")).unwrap();
+
+        let payload_dat = vec![0x5Au8; 384 * 1024];
+        let payload_sdo = b"SDO_LOGIN_RUNTIME_DLL".to_vec();
+        fs::write(src.join("game/sqpack/ffxiv/000000.win32.dat0"), &payload_dat).unwrap();
+        fs::write(src.join("sdo/sdologin/sdologin.dll"), &payload_sdo).unwrap();
+
+        // 1. Directly exercise `copy_dir_recursive_with_progress` (the cross-mount 4 MiB streaming path!)
+        let total = dir_total_bytes(&src);
+        assert_eq!(total, (payload_dat.len() + payload_sdo.len()) as u64);
+        let mut copied = 0u64;
+        let t0 = Instant::now();
+        let mut last_emit = Instant::now();
+        let mut max_reported = 0u64;
+        copy_dir_recursive_with_progress(
+            &src,
+            &dst_copy,
+            total,
+            &mut copied,
+            t0,
+            &mut last_emit,
+            &mut |done, tot, _bps| {
+                assert!(done <= tot);
+                max_reported = max_reported.max(done);
+            },
+        )
+        .expect("cross-filesystem streaming copy must succeed");
+        assert_eq!(copied, total);
+        assert_eq!(
+            fs::read(dst_copy.join("game/sqpack/ffxiv/000000.win32.dat0")).unwrap(),
+            payload_dat
+        );
+        assert_eq!(
+            fs::read(dst_copy.join("sdo/sdologin/sdologin.dll")).unwrap(),
+            payload_sdo
+        );
+
+        // 2. Exercise `migrate_client_directory_with_progress` end-to-end
+        let mut saw_completion = false;
+        migrate_client_directory_with_progress(&src, &dst_move, |done, tot, _bps| {
+            if tot > 0 && done == tot {
+                saw_completion = true;
+            }
+        })
+        .expect("full client directory migration must succeed");
+        assert!(saw_completion);
+        assert_eq!(
+            fs::read(dst_move.join("game/sqpack/ffxiv/000000.win32.dat0")).unwrap(),
+            payload_dat
+        );
+        assert_eq!(
+            fs::read(dst_move.join("sdo/sdologin/sdologin.dll")).unwrap(),
+            payload_sdo
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
