@@ -15,6 +15,9 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -24,7 +27,7 @@ use sharlayan_core::patch::{
     write_verified_new_file_with_hook,
 };
 use sharlayan_core::region::RegionProvider;
-use sharlayan_core::storage::IoSchedulePolicy;
+use sharlayan_core::storage::{format_free_space_gb, statvfs_free_bytes, IoSchedulePolicy};
 use sharlayan_core::verify::{
     compute_file_md5_upper, normalize_rel_path, verify_manifest_files, ManifestFileEntry,
     VerifyIndex, VerifyMode, VerifyReport,
@@ -33,18 +36,123 @@ use sharlayan_core::verify::{
 use crate::cdn_auth::CdnAuthSigner;
 use crate::zip_archive::PatchZipArchive;
 use crate::{
-    plan_shortest_patch_chain, CnSdoProvider, PatchEdge, CN_ALL_FILES_LIST_URL, CN_GAME_APP_ID,
-    CN_GAME_ZONE_CODE, CN_VER2_DAT_URL,
+    parse_local_version_xml, plan_shortest_patch_chain, CnSdoProvider, PatchEdge,
+    CN_ALL_FILES_LIST_URL, CN_GAME_APP_ID, CN_GAME_ZONE_CODE, CN_VER2_DAT_URL,
 };
 
 pub const CN_VER2_DAT_BACKUP_URL: &str =
     "https://v3launchertraffic1.jijiagames.com/v3launcher/build/ver2data/100001900/8847/-1/ver2.dat";
 pub const CN_ALL_FILES_LIST_BACKUP_URL: &str =
     "https://v3launchertraffic1.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/client_all_files_list.dat";
+pub const CN_PRE_ALL_FILES_LIST_URL: &str =
+    "https://ff.autopatch.sdo.com/v3launcher/build/791000814/8821/client-all-files-list/client_all_files_list.dat";
+pub const CN_PRE_ALL_FILES_LIST_BACKUP_URL: &str =
+    "https://fftraffic1.jijiagames.com/v3launcher/build/791000814/8821/client-all-files-list/client_all_files_list.dat";
+pub const CN_LOCAL_VERSION3_TEMPLATE_URL: &str =
+    "https://v3launcher.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/LocalVersion3.xml";
+pub const CN_LOCAL_VERSION3_TEMPLATE_BACKUP_URL: &str =
+    "https://v3launchertraffic1.jijiagames.com/v3launcher/build/100001900/8847/client-all-files-list/LocalVersion3.xml";
 pub const CN_V2V3_MAPPING_URL: &str =
     "https://ff.autopatch.sdo.com/v3launcher/mapping/v2v3Check.json";
 pub const CN_V2V3_MAPPING_BACKUP_URL: &str =
     "https://fftraffic1.jijiagames.com/v3launcher/mapping/v2v3Check.json";
+
+/// Shared lock-free control handle for cooperative pause/resume and live download throttling.
+#[derive(Debug, Clone, Default)]
+pub struct DownloadControl {
+    pub paused: Arc<AtomicBool>,
+    /// Speed limit in KiB/s (`0` = unlimited).
+    pub speed_limit_kbps: Arc<AtomicU64>,
+}
+
+impl DownloadControl {
+    pub fn new(speed_limit_kbps: u64) -> Self {
+        Self {
+            paused: Arc::new(AtomicBool::new(false)),
+            speed_limit_kbps: Arc::new(AtomicU64::new(speed_limit_kbps)),
+        }
+    }
+
+    pub fn unlimited() -> Self {
+        Self::new(0)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_speed_limit_kbps(&self, kbps: u64) {
+        self.speed_limit_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    pub fn speed_limit_kbps(&self) -> u64 {
+        self.speed_limit_kbps.load(Ordering::Relaxed)
+    }
+}
+
+/// Smooth token-bucket rate limiter that responds instantaneously to live `DownloadControl` updates.
+struct TokenBucketLimiter {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucketLimiter {
+    fn new() -> Self {
+        Self {
+            tokens: 0.0,
+            last_refill: Instant::now(),
+        }
+    }
+
+    /// Consumes `bytes` from the bucket, sleeping smoothly if the configured KiB/s cap is exceeded.
+    fn consume(&mut self, bytes: u64, control: &DownloadControl) {
+        let kbps = control.speed_limit_kbps();
+        if kbps == 0 {
+            self.tokens = 0.0;
+            self.last_refill = Instant::now();
+            return;
+        }
+        let rate_bps = (kbps as f64) * 1024.0;
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+
+        let burst_cap = (rate_bps * 0.5).max(64.0 * 1024.0);
+        self.tokens = (self.tokens + elapsed * rate_bps).min(burst_cap) - (bytes as f64);
+
+        while self.tokens < 0.0 {
+            let live_kbps = control.speed_limit_kbps();
+            if live_kbps == 0 {
+                self.tokens = 0.0;
+                self.last_refill = Instant::now();
+                return;
+            }
+            let live_rate = (live_kbps as f64) * 1024.0;
+            let wait_secs = (-self.tokens / live_rate).clamp(0.005, 0.25);
+            thread::sleep(Duration::from_secs_f64(wait_secs));
+            let after = Instant::now();
+            let dt = after.duration_since(self.last_refill).as_secs_f64();
+            self.last_refill = after;
+            self.tokens += dt * live_rate;
+        }
+    }
+}
+
+/// Cooperatively sleeps while `control.is_paused()` is true, returning total paused time.
+fn wait_while_paused(control: &DownloadControl) -> Duration {
+    if !control.is_paused() {
+        return Duration::ZERO;
+    }
+    let started = Instant::now();
+    while control.is_paused() {
+        thread::sleep(Duration::from_millis(60));
+    }
+    started.elapsed()
+}
 
 #[derive(Debug, Clone)]
 pub struct RemoteVer2Manifest {
@@ -364,6 +472,10 @@ pub fn discover_cn_client_root(
         probe_list.extend(expand_compat_data_client_candidates(env_cd));
     }
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        probe_list.push(resolve_client_root(&home.join(".sharlayan/game_bin")));
+        probe_list.extend(expand_compat_data_client_candidates(
+            &home.join(".sharlayan/prefix"),
+        ));
         probe_list.extend(expand_compat_data_client_candidates(
             &home.join(".local/share/ff14-cn"),
         ));
@@ -669,6 +781,34 @@ pub fn execute_cn_update_plan_with_stats<F, S>(
     policy: &IoSchedulePolicy,
     verify_index: &mut VerifyIndex,
     on_progress: &mut F,
+    on_stage: S,
+) -> Result<Vec<PackageApplySummary>, String>
+where
+    F: FnMut(&str),
+    S: FnMut(PatchStageProgress),
+{
+    execute_cn_update_plan_with_control(
+        agent,
+        client_root,
+        plan,
+        policy,
+        verify_index,
+        &DownloadControl::unlimited(),
+        on_progress,
+        on_stage,
+    )
+}
+
+/// Executes all planned patch steps with cooperative pause/resume & live speed-limit throttling.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_cn_update_plan_with_control<F, S>(
+    agent: &ureq::Agent,
+    client_root: &Path,
+    plan: &PatchUpdatePlan,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    control: &DownloadControl,
+    on_progress: &mut F,
     mut on_stage: S,
 ) -> Result<Vec<PackageApplySummary>, String>
 where
@@ -769,19 +909,21 @@ where
             let prev_net_bytes = net_transferred_bytes;
             let prev_net_elapsed = net_transfer_elapsed;
 
-            download_signed_file_resumable_with_hook(
+            let paused_dur = download_file_resumable_with_control(
                 agent,
-                &signer,
+                Some(&signer),
                 &zip_url,
                 &zip_backup,
                 &staged_zip,
                 expected_size,
                 Some(&item.md5),
                 policy.stream_buffer_bytes,
-                |cur_file_bytes, net_delta| {
+                control,
+                |cur_file_bytes, net_delta, cur_paused| {
                     file_net_bytes = file_net_bytes.saturating_add(net_delta);
                     let tot_net = prev_net_bytes.saturating_add(file_net_bytes);
-                    let tot_elapsed = (prev_net_elapsed + dl_t0.elapsed()).as_secs_f64();
+                    let active_file_dt = dl_t0.elapsed().saturating_sub(cur_paused);
+                    let tot_elapsed = (prev_net_elapsed + active_file_dt).as_secs_f64();
                     let bps = if tot_elapsed >= 0.05 && tot_net > 0 {
                         tot_net as f64 / tot_elapsed
                     } else {
@@ -797,7 +939,7 @@ where
 
             if file_net_bytes > 0 {
                 net_transferred_bytes = net_transferred_bytes.saturating_add(file_net_bytes);
-                net_transfer_elapsed += dl_t0.elapsed();
+                net_transfer_elapsed += dl_t0.elapsed().saturating_sub(paused_dur);
             }
             let finished_sz = expected_size
                 .or_else(|| fs::metadata(&staged_zip).ok().map(|m| m.len()))
@@ -1213,6 +1355,415 @@ where
     Ok(repaired)
 }
 
+/// Extracts the relative path underneath `sdo/` for `791000814/8821` manifest entries
+/// (supporting both `sdo/...` and `Launcher3Update/sdo/...`).
+pub fn extract_sdo_subpath(rel_path: &str) -> Option<String> {
+    let norm = normalize_rel_path(rel_path);
+    let lower = norm.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("sdo/") {
+        if !rest.is_empty() {
+            return Some(norm[4..].to_string());
+        }
+    } else if let Some(idx) = lower.find("/sdo/") {
+        let after = &norm[idx + 5..];
+        if !after.is_empty() {
+            return Some(after.to_string());
+        }
+    }
+    None
+}
+
+/// Bootstraps Shengqu's standalone SDO login COM runtime (`sdo/sdologin/*`, ~15 MB) directly from
+/// the official `791000814/8821` launcher-shell manifest into `sdo_dir` (typically `~/.sharlayan/sdo`).
+///
+/// Already-present files matching expected size & MD5 are skipped. Uses direct `No Auth` CDN
+/// downloads first, falling back lazily to `CdnAuthSigner::fetch_launcher_shell_signers`.
+pub fn bootstrap_sdo_runtime_components<F>(
+    agent: &ureq::Agent,
+    sdo_dir: &Path,
+    mut on_progress: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&str),
+{
+    fs::create_dir_all(sdo_dir)
+        .map_err(|e| format!("failed creating SDO runtime dir {}: {e}", sdo_dir.display()))?;
+
+    on_progress("正在获取盛趣 SDO 登录组件清单 (791000814/8821)...");
+    let manifest_text = fetch_text_with_fallback(
+        agent,
+        CN_PRE_ALL_FILES_LIST_URL,
+        CN_PRE_ALL_FILES_LIST_BACKUP_URL,
+    )?;
+    let remote = parse_all_files_list(&manifest_text)?;
+
+    let mut targets: Vec<(&ManifestFileEntry, String)> = Vec::new();
+    for entry in &remote.files {
+        if let Some(sub) = extract_sdo_subpath(&entry.rel_path) {
+            validate_safe_rel_path(&sub)?;
+            targets.push((entry, sub));
+        }
+    }
+    if targets.is_empty() {
+        return Err("791000814/8821 清单中未找到 sdo/ 登录组件条目".to_string());
+    }
+
+    let unlimited = DownloadControl::unlimited();
+    let mut cached_signers: Option<Vec<CdnAuthSigner>> = None;
+    let mut downloaded = 0usize;
+    let mut md5_buf = vec![0u8; 256 * 1024];
+
+    for (idx, (entry, sub_rel)) in targets.iter().enumerate() {
+        let dest = sdo_dir.join(sub_rel);
+        if dest.is_file() {
+            if let Ok(meta) = fs::metadata(&dest) {
+                if meta.len() == entry.size {
+                    if let Ok(cur_md5) = compute_file_md5_upper(&dest, &mut md5_buf) {
+                        if cur_md5.eq_ignore_ascii_case(&entry.md5_upper) {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        on_progress(&format!(
+            "[{}/{}] 正在拉取 SDO 登录组件 sdo/{sub_rel}...",
+            idx + 1,
+            targets.len()
+        ));
+        let raw_url = build_apppc_file_url(
+            &remote.apppc_base_url,
+            &remote.app_id,
+            &remote.v3_version,
+            &entry.rel_path,
+        );
+        let backup_url = raw_url
+            .replace("ff14.jijiagames.com", "ff14traffic1.jijiagames.com")
+            .replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
+
+        // `791000814/8821` apppc assets are typically accessible without auth; fall back to
+        // `791000827` / `100001900` v3ctrl signers if the CDN requires a signature.
+        let mut dl_res = download_file_resumable_with_control(
+            agent,
+            None,
+            &raw_url,
+            &backup_url,
+            &dest,
+            Some(entry.size),
+            Some(&entry.md5_upper),
+            512 * 1024,
+            &unlimited,
+            |_, _, _| {},
+        );
+        if dl_res.is_err() {
+            if cached_signers.is_none() {
+                cached_signers = CdnAuthSigner::fetch_launcher_shell_signers(agent).ok();
+            }
+            if let Some(ref signers) = cached_signers {
+                for signer in signers {
+                    dl_res = download_file_resumable_with_control(
+                        agent,
+                        Some(signer),
+                        &raw_url,
+                        &backup_url,
+                        &dest,
+                        Some(entry.size),
+                        Some(&entry.md5_upper),
+                        512 * 1024,
+                        &unlimited,
+                        |_, _, _| {},
+                    );
+                    if dl_res.is_ok() {
+                        break;
+                    }
+                }
+            }
+        }
+        dl_res?;
+        downloaded += 1;
+    }
+
+    Ok(downloaded)
+}
+
+/// Zero-to-full Mainland China client installer (`100001900/8847` `client_all_files_list.dat`).
+///
+/// Streams every `game/*` file directly into `target_root/game/*` with:
+/// - `statvfs` free-space pre-check (`remaining_bytes + 4 GiB` safety headroom),
+/// - crash-resilient resume via `verify_index` + HTTP `Range` `.part` files,
+/// - cooperative pause/resume & live `DownloadControl` token-bucket throttling,
+/// - deferred commit of `game/ffxivgame.ver` & `game/LocalVersion3.xml` LAST.
+///
+/// Returns `(display_version, v3_version)` upon completion.
+#[allow(clippy::too_many_arguments)]
+pub fn install_cn_client_from_scratch<F, S>(
+    agent: &ureq::Agent,
+    target_root: &Path,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+    verify_index_path: Option<&Path>,
+    control: &DownloadControl,
+    mut on_progress: F,
+    mut on_stage: S,
+) -> Result<(String, String), String>
+where
+    F: FnMut(&str),
+    S: FnMut(PatchStageProgress),
+{
+    const FREE_SPACE_SAFETY_MARGIN: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB headroom
+
+    let root = resolve_client_root(target_root);
+    fs::create_dir_all(root.join("game"))
+        .map_err(|e| format!("failed creating install directory {}: {e}", root.display()))?;
+
+    let prep_msg = "正在拉取国服完整客户端文件清单 (100001900/8847)...";
+    on_progress(prep_msg);
+    on_stage(PatchStageProgress::Preparing {
+        detail: prep_msg.to_string(),
+    });
+
+    let manifest_text = fetch_text_with_fallback(
+        agent,
+        CN_ALL_FILES_LIST_URL,
+        CN_ALL_FILES_LIST_BACKUP_URL,
+    )?;
+    let remote = parse_all_files_list(&manifest_text)?;
+    let signer = CdnAuthSigner::fetch_for_game(agent, CN_GAME_APP_ID)?;
+
+    // Separate regular `game/*` payloads from version markers so markers are committed LAST.
+    let is_install_marker = |rel: &str| {
+        let lower = rel.to_ascii_lowercase();
+        lower == "game/ffxivgame.ver"
+            || lower == "game/localversion3.xml"
+            || lower.ends_with("/ffxivgame.ver")
+            || lower.ends_with("/localversion3.xml")
+    };
+    let mut payload_entries: Vec<&ManifestFileEntry> = Vec::new();
+    let mut marker_entries: Vec<&ManifestFileEntry> = Vec::new();
+    for entry in &remote.files {
+        let norm = normalize_rel_path(&entry.rel_path);
+        if !norm.to_ascii_lowercase().starts_with("game/") {
+            continue;
+        }
+        validate_safe_rel_path(&norm)?;
+        if is_install_marker(&norm) {
+            marker_entries.push(entry);
+        } else {
+            payload_entries.push(entry);
+        }
+    }
+    if payload_entries.is_empty() {
+        return Err("client_all_files_list.dat 中未包含有效的 game/* 客户端文件".to_string());
+    }
+
+    on_stage(PatchStageProgress::Preparing {
+        detail: "正在扫描已下载文件并检查磁盘空间...".to_string(),
+    });
+
+    let total_bytes: u64 = payload_entries
+        .iter()
+        .chain(marker_entries.iter())
+        .map(|e| e.size)
+        .sum();
+    let mut already_done_bytes = 0u64;
+    let mut pending_payloads: Vec<&ManifestFileEntry> = Vec::with_capacity(payload_entries.len());
+    let mut chk_buf = vec![0u8; 256 * 1024];
+
+    for entry in payload_entries {
+        let dest = root.join(&entry.rel_path);
+        if is_verified_on_disk(&dest, entry, verify_index, &mut chk_buf) {
+            already_done_bytes = already_done_bytes.saturating_add(entry.size);
+        } else {
+            pending_payloads.push(entry);
+        }
+    }
+
+    let remaining_bytes = total_bytes.saturating_sub(already_done_bytes);
+    if let Some(free_bytes) = statvfs_free_bytes(&root) {
+        let required_bytes = remaining_bytes.saturating_add(FREE_SPACE_SAFETY_MARGIN);
+        if free_bytes < required_bytes {
+            return Err(format!(
+                "目标磁盘剩余空间不足：需要 {}（含 4 GB 缓冲），当前可用 {}",
+                format_free_space_gb(required_bytes),
+                format_free_space_gb(free_bytes)
+            ));
+        }
+    }
+
+    let mut completed_bytes = already_done_bytes;
+    let mut net_transferred_bytes = 0u64;
+    let mut net_transfer_elapsed = Duration::ZERO;
+    let mut since_last_index_flush = 0usize;
+
+    on_stage(PatchStageProgress::Downloading {
+        downloaded_bytes: completed_bytes,
+        total_bytes,
+        bytes_per_sec: 0.0,
+    });
+
+    for (idx, entry) in pending_payloads.iter().enumerate() {
+        let raw_url = build_apppc_file_url(
+            &remote.apppc_base_url,
+            &remote.app_id,
+            &remote.v3_version,
+            &entry.rel_path,
+        );
+        let backup_url = raw_url
+            .replace("ff14.jijiagames.com", "ff14traffic1.jijiagames.com")
+            .replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
+        let dest = root.join(&entry.rel_path);
+
+        on_progress(&format!(
+            "[{}/{}] 正在下载 {}...",
+            idx + 1,
+            pending_payloads.len(),
+            entry.rel_path
+        ));
+
+        let base_done = completed_bytes;
+        let dl_t0 = Instant::now();
+        let mut file_net_bytes = 0u64;
+        let prev_net_bytes = net_transferred_bytes;
+        let prev_net_elapsed = net_transfer_elapsed;
+
+        let paused_dur = download_file_resumable_with_control(
+            agent,
+            Some(&signer),
+            &raw_url,
+            &backup_url,
+            &dest,
+            Some(entry.size),
+            Some(&entry.md5_upper),
+            policy.stream_buffer_bytes,
+            control,
+            |cur_file_bytes, net_delta, cur_paused| {
+                file_net_bytes = file_net_bytes.saturating_add(net_delta);
+                let tot_net = prev_net_bytes.saturating_add(file_net_bytes);
+                let active_file_dt = dl_t0.elapsed().saturating_sub(cur_paused);
+                let tot_elapsed = (prev_net_elapsed + active_file_dt).as_secs_f64();
+                let bps = if tot_elapsed >= 0.05 && tot_net > 0 {
+                    tot_net as f64 / tot_elapsed
+                } else {
+                    0.0
+                };
+                on_stage(PatchStageProgress::Downloading {
+                    downloaded_bytes: base_done.saturating_add(cur_file_bytes),
+                    total_bytes,
+                    bytes_per_sec: bps,
+                });
+            },
+        )?;
+
+        if file_net_bytes > 0 {
+            net_transferred_bytes = net_transferred_bytes.saturating_add(file_net_bytes);
+            net_transfer_elapsed += dl_t0.elapsed().saturating_sub(paused_dur);
+        }
+        completed_bytes = completed_bytes.saturating_add(entry.size);
+        verify_index.record_known_file(&entry.rel_path, &dest, entry.md5_upper.clone());
+        since_last_index_flush += 1;
+        if since_last_index_flush >= 20 {
+            if let Some(idx_path) = verify_index_path {
+                let _ = verify_index.save_to(idx_path);
+            }
+            since_last_index_flush = 0;
+        }
+    }
+
+    // Commit deferred version markers LAST (`game/ffxivgame.ver`, `game/LocalVersion3.xml`).
+    on_progress("正在写入版本标记 (ffxivgame.ver / LocalVersion3.xml)...");
+    for entry in &marker_entries {
+        let raw_url = build_apppc_file_url(
+            &remote.apppc_base_url,
+            &remote.app_id,
+            &remote.v3_version,
+            &entry.rel_path,
+        );
+        let backup_url = raw_url
+            .replace("ff14.jijiagames.com", "ff14traffic1.jijiagames.com")
+            .replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
+        let dest = root.join(&entry.rel_path);
+        let _ = download_file_resumable_with_control(
+            agent,
+            Some(&signer),
+            &raw_url,
+            &backup_url,
+            &dest,
+            Some(entry.size),
+            Some(&entry.md5_upper),
+            policy.stream_buffer_bytes,
+            control,
+            |_, _, _| {},
+        )?;
+        verify_index.record_known_file(&entry.rel_path, &dest, entry.md5_upper.clone());
+    }
+
+    // Ensure `game/LocalVersion3.xml` exists with valid zone100001900_8847_v3 version metadata.
+    let local_xml_path = root.join("game/LocalVersion3.xml");
+    let mut display_version = remote.v3_version.clone();
+    if let Ok(xml_text) = fetch_text_with_fallback(
+        agent,
+        CN_LOCAL_VERSION3_TEMPLATE_URL,
+        CN_LOCAL_VERSION3_TEMPLATE_BACKUP_URL,
+    ) {
+        if let Ok((tpl_v3, tpl_view)) = parse_local_version_xml(&xml_text, CN_GAME_ZONE_CODE) {
+            display_version = tpl_view.clone();
+            if !local_xml_path.is_file() {
+                commit_local_version3_xml(&local_xml_path, &tpl_v3, &tpl_view)?;
+            }
+        }
+    }
+    if !local_xml_path.is_file() {
+        commit_local_version3_xml(&local_xml_path, &remote.v3_version, &display_version)?;
+    }
+
+    if let Some(idx_path) = verify_index_path {
+        let _ = verify_index.save_to(idx_path);
+    }
+
+    on_stage(PatchStageProgress::Downloading {
+        downloaded_bytes: total_bytes,
+        total_bytes,
+        bytes_per_sec: 0.0,
+    });
+    Ok((display_version, remote.v3_version))
+}
+
+fn is_verified_on_disk(
+    dest: &Path,
+    entry: &ManifestFileEntry,
+    verify_index: &mut VerifyIndex,
+    chk_buf: &mut [u8],
+) -> bool {
+    let Ok(meta) = fs::metadata(dest) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != entry.size {
+        return false;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Some(cached) = verify_index.entries.get(&entry.rel_path) {
+        if cached.size == entry.size
+            && cached.mtime_sec == mtime
+            && cached.md5_upper.eq_ignore_ascii_case(&entry.md5_upper)
+        {
+            return true;
+        }
+    }
+    if let Ok(actual_md5) = compute_file_md5_upper(dest, chk_buf) {
+        if actual_md5.eq_ignore_ascii_case(&entry.md5_upper) {
+            verify_index.record_known_file(&entry.rel_path, dest, actual_md5);
+            return true;
+        }
+    }
+    false
+}
+
 /// Computes Shengqu `ClientAllFilesCheck.dll`'s `apppc` single-file CDN URL:
 /// `<apppc_base_url>/<parent_dir_slash><MD5_UPPER_HEX(UTF16LE("{app_id}_{v3_version}_{rel_win_path}"))>`.
 pub fn build_apppc_file_url(
@@ -1332,7 +1883,41 @@ fn download_signed_file_resumable_with_hook<P>(
 where
     P: FnMut(u64, u64),
 {
+    let _ = download_file_resumable_with_control(
+        agent,
+        Some(signer),
+        primary_url,
+        backup_url,
+        dest_path,
+        expected_size,
+        expected_md5,
+        stream_buf_bytes,
+        &DownloadControl::unlimited(),
+        |cur, delta, _| on_chunk(cur, delta),
+    )?;
+    Ok(())
+}
+
+/// Resumable HTTP `Range` download with optional `CdnAuthSigner`, cooperative pause/resume,
+/// and live `TokenBucketLimiter` throttling. Returns total time spent paused during this file.
+#[allow(clippy::too_many_arguments)]
+fn download_file_resumable_with_control<P>(
+    agent: &ureq::Agent,
+    signer: Option<&CdnAuthSigner>,
+    primary_url: &str,
+    backup_url: &str,
+    dest_path: &Path,
+    expected_size: Option<u64>,
+    expected_md5: Option<&str>,
+    stream_buf_bytes: usize,
+    control: &DownloadControl,
+    mut on_chunk: P,
+) -> Result<Duration, String>
+where
+    P: FnMut(u64, u64, Duration),
+{
     let buf_cap = stream_buf_bytes.clamp(64 * 1024, 4 * 1024 * 1024);
+    let mut total_paused = wait_while_paused(control);
 
     // Reuse already-downloaded file if size + MD5 already match!
     if dest_path.is_file() {
@@ -1343,8 +1928,8 @@ where
                     let mut buf = vec![0u8; buf_cap];
                     if let Ok(cur_md5) = compute_file_md5_upper(dest_path, &mut buf) {
                         if cur_md5.eq_ignore_ascii_case(exp_md5) {
-                            on_chunk(meta.len(), 0);
-                            return Ok(());
+                            on_chunk(meta.len(), 0, total_paused);
+                            return Ok(total_paused);
                         }
                     }
                 }
@@ -1361,11 +1946,16 @@ where
     let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
 
     let try_url = |raw_u: &str, resume_from: u64| -> Result<(u16, Box<dyn Read + Send + Sync>), String> {
-        let signed = signer.sign_url_now(raw_u)?;
-        let mut req = agent.get(&signed.url);
-        if let Some(ref r) = signed.referer {
-            req = req.set("Referer", r);
-        }
+        let mut req = if let Some(s) = signer {
+            let signed = s.sign_url_now(raw_u)?;
+            let mut r = agent.get(&signed.url);
+            if let Some(ref referer) = signed.referer {
+                r = r.set("Referer", referer);
+            }
+            r
+        } else {
+            agent.get(raw_u)
+        };
         if resume_from > 0 {
             req = req.set("Range", &format!("bytes={resume_from}-"));
         }
@@ -1386,7 +1976,7 @@ where
 
     let append_mode = existing_len > 0 && status == 206;
     let mut cur_file_bytes = if append_mode { existing_len } else { 0 };
-    on_chunk(cur_file_bytes, 0);
+    on_chunk(cur_file_bytes, 0, total_paused);
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -1397,27 +1987,42 @@ where
         .map_err(|e| format!("failed opening part file {}: {e}", part_path.display()))?;
 
     let mut io_buf = vec![0u8; buf_cap];
+    let mut limiter = TokenBucketLimiter::new();
     let mut last_report = Instant::now();
     let mut pending_net_delta = 0u64;
     loop {
+        let p_dt = wait_while_paused(control);
+        if !p_dt.is_zero() {
+            total_paused += p_dt;
+            last_report = Instant::now();
+        }
+
+        let live_kbps = control.speed_limit_kbps();
+        let max_read = if live_kbps > 0 {
+            ((live_kbps as usize).saturating_mul(1024) / 4).clamp(16 * 1024, buf_cap)
+        } else {
+            buf_cap
+        };
+
         let n = net_reader
-            .read(&mut io_buf)
+            .read(&mut io_buf[..max_read])
             .map_err(|e| format!("network read error downloading {}: {e}", dest_path.display()))?;
         if n == 0 {
             break;
         }
         file.write_all(&io_buf[..n])
             .map_err(|e| format!("disk write error on {}: {e}", part_path.display()))?;
+        limiter.consume(n as u64, control);
         cur_file_bytes = cur_file_bytes.saturating_add(n as u64);
         pending_net_delta = pending_net_delta.saturating_add(n as u64);
         if last_report.elapsed() >= Duration::from_millis(120) {
-            on_chunk(cur_file_bytes, pending_net_delta);
+            on_chunk(cur_file_bytes, pending_net_delta, total_paused);
             pending_net_delta = 0;
             last_report = Instant::now();
         }
     }
     if pending_net_delta > 0 {
-        on_chunk(cur_file_bytes, pending_net_delta);
+        on_chunk(cur_file_bytes, pending_net_delta, total_paused);
     }
     file.sync_all()
         .map_err(|e| format!("fsync failed on {}: {e}", part_path.display()))?;
@@ -1447,7 +2052,8 @@ where
     }
 
     fs::rename(&part_path, dest_path)
-        .map_err(|e| format!("failed committing downloaded file {}: {e}", dest_path.display()))
+        .map_err(|e| format!("failed committing downloaded file {}: {e}", dest_path.display()))?;
+    Ok(total_paused)
 }
 
 fn join_url_path(base: &str, rel: &str) -> String {
@@ -1756,5 +2362,37 @@ mod tests {
         assert_eq!(full_ver, "2026.11.25.0000.0000_7.58 (0.0.0.31)");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extracts_sdo_runtime_subpaths_from_pre_manifest() {
+        assert_eq!(
+            extract_sdo_subpath("sdo\\sdologin\\SdoLoginComServer.exe").as_deref(),
+            Some("sdologin/SdoLoginComServer.exe")
+        );
+        assert_eq!(
+            extract_sdo_subpath("Launcher3Update/sdo/sdologin/sdologin.dll").as_deref(),
+            Some("sdologin/sdologin.dll")
+        );
+        assert_eq!(extract_sdo_subpath("FFXIVBootV3.exe"), None);
+        assert_eq!(extract_sdo_subpath("game/ffxiv_dx11.exe"), None);
+    }
+
+    #[test]
+    fn download_control_and_token_bucket_limiter_respect_dynamic_limits() {
+        let ctrl = DownloadControl::new(0);
+        assert!(!ctrl.is_paused());
+        assert_eq!(ctrl.speed_limit_kbps(), 0);
+
+        let mut limiter = TokenBucketLimiter::new();
+        let t0 = Instant::now();
+        limiter.consume(256 * 1024, &ctrl);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // 1000 KiB/s cap: consuming 200 KiB after 0 burst should throttle noticeably (>= 100ms)
+        ctrl.set_speed_limit_kbps(1000);
+        let t1 = Instant::now();
+        limiter.consume(200 * 1024, &ctrl);
+        assert!(t1.elapsed() >= Duration::from_millis(80));
     }
 }

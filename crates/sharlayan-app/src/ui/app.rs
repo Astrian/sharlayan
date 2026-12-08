@@ -32,6 +32,7 @@ use rand::Rng;
 use sharlayan_cn::auth::{
     LoginPollOutcome, PrimaryCredentialOutcome, PushLoginChallenge, QrLoginChallenge, SdoCasClient,
 };
+use sharlayan_cn::com_bridge::prepare_prefix_compat;
 use sharlayan_cn::lan_bridge::CnLanAuthBackend;
 use sharlayan_cn::news::{
     fetch_banner_image_bytes, fetch_cn_launcher_feed, load_or_fetch_launcher_background,
@@ -39,17 +40,21 @@ use sharlayan_cn::news::{
     CnAreaWorldGroup, CnBannerItem, CnNewsItem, BENTO_QUICK_LINKS,
 };
 use sharlayan_cn::updater::{
-    build_patch_http_agent, check_cn_update_plan, default_verify_index_path,
-    discover_cn_client_root, execute_cn_update_plan_with_stats, is_valid_cn_client_root,
-    read_local_binary_version_summary, repair_cn_damaged_files, verify_cn_client,
-    PatchStageProgress, PatchUpdatePlan,
+    bootstrap_sdo_runtime_components, build_patch_http_agent, check_cn_update_plan,
+    default_verify_index_path, discover_cn_client_root, execute_cn_update_plan_with_control,
+    install_cn_client_from_scratch, is_valid_cn_client_root, read_local_binary_version_summary,
+    repair_cn_damaged_files, verify_cn_client, DownloadControl, PatchStageProgress,
+    PatchUpdatePlan,
 };
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::browser::{
     open_external_url, open_steam_onscreen_keyboard, try_pick_directory_native,
 };
 use sharlayan_core::config::{ControllerPromptStyle, LauncherConfig, SavedAuthSession};
-use sharlayan_core::proton::{discover_all_installed_protons, discover_proton_with_preference};
+use sharlayan_core::proton::{
+    assemble_prefix_ff14_symlinks, default_sharlayan_prefix_dir, default_sharlayan_sdo_dir,
+    discover_all_installed_protons, discover_proton_with_preference,
+};
 use sharlayan_core::region::{DataCenterRoute, RegionProvider, SensitiveTicket};
 use sharlayan_core::storage::{
     detect_storage_kind, discover_external_cn_game_dirs, discover_partition_volumes,
@@ -356,7 +361,8 @@ struct SharlayanGuiApp {
     progress_bento: ProgressBentoState,
     pending_update_plan: Option<PatchUpdatePlan>,
     patch_rx: Option<mpsc::Receiver<PatchWorkerMsg>>,
-    patch_paused_flag: Arc<AtomicBool>,
+    download_control: DownloadControl,
+    patch_is_install: bool,
     last_patch_ratio: f32,
     last_patch_bytes: (u64, u64),
     last_stage_was_applying: bool,
@@ -567,7 +573,10 @@ impl SharlayanGuiApp {
             progress_bento: initial_bento,
             pending_update_plan: None,
             patch_rx: None,
-            patch_paused_flag: Arc::new(AtomicBool::new(false)),
+            download_control: DownloadControl::new(
+                speed_limit_input.parse::<u64>().unwrap_or(0),
+            ),
+            patch_is_install: false,
             last_patch_ratio: 0.0,
             last_patch_bytes: (0, 0),
             last_stage_was_applying: false,
@@ -1080,9 +1089,13 @@ impl SharlayanGuiApp {
         }
 
         let root = client_root.clone();
+        let sdcard_direct_write = self.launcher_cfg.sdcard_direct_write;
         let (tx, rx) = mpsc::channel::<PatchWorkerMsg>();
-        let pause_flag = Arc::new(AtomicBool::new(false));
-        self.patch_paused_flag = Arc::clone(&pause_flag);
+        self.download_control.set_paused(false);
+        self.download_control
+            .set_speed_limit_kbps(self.launcher_cfg.download_speed_limit_kbps);
+        let control = self.download_control.clone();
+        self.patch_is_install = false;
         self.patch_rx = Some(rx);
         self.last_patch_ratio = 0.0;
         self.last_patch_bytes = (0, 0);
@@ -1095,26 +1108,21 @@ impl SharlayanGuiApp {
             let threads = thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            let policy = IoSchedulePolicy::for_path(&root, threads);
+            let policy = IoSchedulePolicy::for_path_with_options(&root, threads, sdcard_direct_write);
             let agent = build_patch_http_agent();
             let idx_path = default_verify_index_path(&root);
             let mut verify_index = VerifyIndex::load_from(&idx_path);
             let tx_stage = tx.clone();
 
-            let res = execute_cn_update_plan_with_stats(
+            let res = execute_cn_update_plan_with_control(
                 &agent,
                 &root,
                 &plan,
                 &policy,
                 &mut verify_index,
+                &control,
                 &mut |_| {},
                 move |stage| {
-                    // Cooperative pause gate strictly during `Downloading` (never during `Applying` hydration!)
-                    if matches!(stage, PatchStageProgress::Downloading { .. }) {
-                        while pause_flag.load(Ordering::Relaxed) {
-                            thread::sleep(Duration::from_millis(80));
-                        }
-                    }
                     let _ = tx_stage.send(PatchWorkerMsg::Stage(stage));
                 },
             );
@@ -1133,6 +1141,77 @@ impl SharlayanGuiApp {
                             (view, plan.target_v3_version.clone())
                         }
                     };
+                    let _ = tx.send(PatchWorkerMsg::Finished(Ok((disp, v3))));
+                }
+                Err(err) => {
+                    let _ = tx.send(PatchWorkerMsg::Finished(Err(err)));
+                }
+            }
+        });
+    }
+
+    fn start_full_install_worker(&mut self) {
+        if self.patch_rx.is_some() {
+            return;
+        }
+        let target_root = self.effective_storage_path();
+        self.client_root = Some(target_root.clone());
+        self.launcher_cfg.game_root_path = Some(target_root.clone());
+        self.save_config();
+
+        let sdcard_direct_write = self.launcher_cfg.sdcard_direct_write;
+        let compat_dir = self
+            .launcher_cfg
+            .compat_data_path
+            .clone()
+            .unwrap_or_else(default_sharlayan_prefix_dir);
+        let (tx, rx) = mpsc::channel::<PatchWorkerMsg>();
+        self.download_control.set_paused(false);
+        self.download_control
+            .set_speed_limit_kbps(self.launcher_cfg.download_speed_limit_kbps);
+        let control = self.download_control.clone();
+        self.patch_is_install = true;
+        self.patch_rx = Some(rx);
+        self.last_patch_ratio = 0.0;
+        self.last_patch_bytes = (0, 0);
+        self.last_stage_was_applying = false;
+        self.action_state = BottomActionState::CountingResources;
+        self.progress_bento = ProgressBentoState::ResourcesCounting;
+        self.sanitize_dashboard_focus();
+
+        thread::spawn(move || {
+            let threads = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let policy =
+                IoSchedulePolicy::for_path_with_options(&target_root, threads, sdcard_direct_write);
+            let agent = build_patch_http_agent();
+            let idx_path = default_verify_index_path(&target_root);
+            let mut verify_index = VerifyIndex::load_from(&idx_path);
+            let tx_stage = tx.clone();
+
+            let res = install_cn_client_from_scratch(
+                &agent,
+                &target_root,
+                &policy,
+                &mut verify_index,
+                Some(&idx_path),
+                &control,
+                |_| {},
+                move |stage| {
+                    let _ = tx_stage.send(PatchWorkerMsg::Stage(stage));
+                },
+            );
+            let _ = verify_index.save_to(&idx_path);
+
+            match res {
+                Ok((disp, v3)) => {
+                    // Best-effort standalone SDO login runtime bootstrap & prefix symlink assembly
+                    let sdo_dir = default_sharlayan_sdo_dir();
+                    if !sdo_dir.join("sdologin/SdoLoginComServer.exe").is_file() {
+                        let _ = bootstrap_sdo_runtime_components(&agent, &sdo_dir, |_| {});
+                    }
+                    let _ = assemble_prefix_ff14_symlinks(&compat_dir, &target_root, &sdo_dir);
                     let _ = tx.send(PatchWorkerMsg::Finished(Ok((disp, v3))));
                 }
                 Err(err) => {
@@ -2091,6 +2170,7 @@ impl SharlayanGuiApp {
                     parsed.to_string()
                 };
                 self.launcher_cfg.download_speed_limit_kbps = parsed;
+                self.download_control.set_speed_limit_kbps(parsed);
                 self.consecutive_input_lefts = 0;
                 self.save_config();
                 Task::none()
@@ -2523,7 +2603,7 @@ impl SharlayanGuiApp {
                 }
             }
             UiMessage::AutoPatchStage(stage) => {
-                if self.patch_paused_flag.load(Ordering::Relaxed)
+                if self.download_control.is_paused()
                     && matches!(stage, PatchStageProgress::Downloading { .. })
                 {
                     return Task::none();
@@ -2619,7 +2699,9 @@ impl SharlayanGuiApp {
             }
             UiMessage::AutoPatchFinished(res) => {
                 self.patch_rx = None;
-                self.patch_paused_flag.store(false, Ordering::Relaxed);
+                self.download_control.set_paused(false);
+                let was_install = self.patch_is_install;
+                self.patch_is_install = false;
                 match res {
                     Ok((disp, v3)) => {
                         self.pending_update_plan = None;
@@ -2627,6 +2709,7 @@ impl SharlayanGuiApp {
                         self.version_label = format!("{disp} ({v3})");
                         self.action_state = BottomActionState::Ready;
                         self.progress_bento = ProgressBentoState::Hidden;
+                        self.refresh_storage_telemetry();
                         if self.screen == ScreenMode::Dashboard && self.can_launch_or_login() {
                             self.focus = FocusId::BottomStartGame;
                         }
@@ -2639,8 +2722,9 @@ impl SharlayanGuiApp {
                                 reason: err,
                             };
                         } else {
-                            self.action_state =
-                                BottomActionState::DownloadError { is_install: false };
+                            self.action_state = BottomActionState::DownloadError {
+                                is_install: was_install,
+                            };
                             self.progress_bento = ProgressBentoState::DownloadError {
                                 ratio_0_to_1: self.last_patch_ratio,
                                 reason: err,
@@ -3241,9 +3325,11 @@ impl SharlayanGuiApp {
                 Task::none()
             }
             BottomActionState::Downloading { ratio_0_to_1, .. } => {
-                self.patch_paused_flag.store(true, Ordering::Relaxed);
+                self.download_control.set_paused(true);
                 let (dl, tot) = self.last_patch_bytes;
-                self.action_state = BottomActionState::DownloadPaused { is_install: false };
+                self.action_state = BottomActionState::DownloadPaused {
+                    is_install: self.patch_is_install,
+                };
                 self.progress_bento = ProgressBentoState::DownloadPaused {
                     percent_text: format!("{:.0}%", (ratio_0_to_1 * 100.0).floor()),
                     ratio_0_to_1,
@@ -3252,25 +3338,30 @@ impl SharlayanGuiApp {
                 self.sanitize_dashboard_focus();
                 Task::none()
             }
-            BottomActionState::DownloadPaused { is_install: false } => {
-                self.patch_paused_flag.store(false, Ordering::Relaxed);
-                let (dl, tot) = self.last_patch_bytes;
-                let ratio = self.last_patch_ratio;
-                self.action_state = BottomActionState::Downloading {
-                    ratio_0_to_1: ratio,
-                    dock_text: "正在下载 - 恢复中".to_string(),
-                };
-                self.progress_bento = ProgressBentoState::Downloading {
-                    percent_text: format!("{:.0}%", (ratio * 100.0).floor()),
-                    ratio_0_to_1: ratio,
-                    bytes_and_speed: format_bento_bytes_only(dl, tot),
-                    eta_text: "正在恢复...".to_string(),
-                };
-                self.sanitize_dashboard_focus();
-                Task::none()
+            BottomActionState::DownloadPaused { is_install } => {
+                if self.patch_rx.is_some() {
+                    self.download_control.set_paused(false);
+                    let (dl, tot) = self.last_patch_bytes;
+                    let ratio = self.last_patch_ratio;
+                    self.action_state = BottomActionState::Downloading {
+                        ratio_0_to_1: ratio,
+                        dock_text: "正在下载 - 恢复中".to_string(),
+                    };
+                    self.progress_bento = ProgressBentoState::Downloading {
+                        percent_text: format!("{:.0}%", (ratio * 100.0).floor()),
+                        ratio_0_to_1: ratio,
+                        bytes_and_speed: format_bento_bytes_only(dl, tot),
+                        eta_text: "正在恢复...".to_string(),
+                    };
+                    self.sanitize_dashboard_focus();
+                    Task::none()
+                } else if is_install {
+                    self.prompt_or_begin_install()
+                } else {
+                    Task::none()
+                }
             }
-            BottomActionState::DownloadPaused { is_install: true }
-            | BottomActionState::DownloadError { is_install: true } => {
+            BottomActionState::DownloadError { is_install: true } => {
                 self.prompt_or_begin_install()
             }
             BottomActionState::DownloadError { is_install: false }
@@ -3298,12 +3389,7 @@ impl SharlayanGuiApp {
             self.progress_bento = ProgressBentoState::Hidden;
             return spawn_bootstrap_task(self.client_root.clone());
         }
-        self.switch_dashboard_tab(DashboardTab::Pref);
-        self.active_pref_cat = PrefCategory::GameAndEnv;
-        self.focus = FocusId::PrefItem(2);
-        self.verify_banner = "请确认存储位置（或直接关联已安装的客户端目录）。".to_string();
-        self.pref_context_menu =
-            Some(self.build_pref_context_menu(PrefContextMenuKind::StorageLocation));
+        self.start_full_install_worker();
         Task::none()
     }
 
@@ -3424,14 +3510,10 @@ impl SharlayanGuiApp {
             .launcher_cfg
             .compat_data_path
             .clone()
-            .unwrap_or_else(|| {
-                env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".sharlayan/prefix")
-            });
+            .unwrap_or_else(default_sharlayan_prefix_dir);
+        let game_root = self.effective_storage_path();
         let preferred_proton = self.launcher_cfg.preferred_proton_name.clone();
-        self.verify_banner = "正在初始化并修复 Proton 兼容层环境...".to_string();
+        self.verify_banner = "正在初始化并修复 Proton 兼容层与 SDO 组件...".to_string();
         self.action_state = BottomActionState::Verifying;
         self.sanitize_dashboard_focus();
 
@@ -3448,14 +3530,26 @@ impl SharlayanGuiApp {
                     .command_in_prefix(&compat_dir, "wineboot", &["-u"])
                     .status()
                     .map_err(|e| format!("调用 Proton ({}) 失败: {e}", proton.proton_name))?;
-                if status.success() {
-                    Ok(format!(
-                        "✓ 已使用 {} 完成兼容层修复（角色宏与界面存档已保留）",
-                        proton.proton_name
-                    ))
-                } else {
-                    Err(format!("wineboot 退出码异常: {status}"))
+                if !status.success() {
+                    return Err(format!("wineboot 退出码异常: {status}"));
                 }
+                // Ensure standalone SDO runtime (`~/.sharlayan/sdo`) + `drive_c/FF14/{game,sdo}` symlinks + COM bridge!
+                let sdo_dir = default_sharlayan_sdo_dir();
+                let has_sdo = game_root
+                    .join("sdo/sdologin/SdoLoginComServer.exe")
+                    .is_file()
+                    || sdo_dir.join("sdologin/SdoLoginComServer.exe").is_file();
+                if !has_sdo {
+                    let agent = build_patch_http_agent();
+                    bootstrap_sdo_runtime_components(&agent, &sdo_dir, |_| {})?;
+                }
+                let prefix_ff14 = assemble_prefix_ff14_symlinks(&compat_dir, &game_root, &sdo_dir)?;
+                prepare_prefix_compat(&proton, &compat_dir, &prefix_ff14)?;
+
+                Ok(format!(
+                    "✓ 已使用 {} 完成兼容层与 SDO 组件修复（角色宏与界面存档已保留）",
+                    proton.proton_name
+                ))
             },
             UiMessage::ProtonRepairFinished,
         )

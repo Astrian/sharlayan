@@ -35,8 +35,23 @@ pub struct IoSchedulePolicy {
 impl IoSchedulePolicy {
     /// Computes the optimal I/O schedule policy for `target_dir` given `cpu_threads`.
     pub fn for_path(target_dir: &Path, cpu_threads: usize) -> Self {
+        Self::for_path_with_options(target_dir, cpu_threads, false)
+    }
+
+    /// Computes the optimal I/O schedule policy for `target_dir`, honoring `sdcard_direct_write`
+    /// when targeting half-duplex removable flash media (e.g. MicroSD).
+    pub fn for_path_with_options(
+        target_dir: &Path,
+        cpu_threads: usize,
+        sdcard_direct_write: bool,
+    ) -> Self {
         let storage_kind = detect_storage_kind(target_dir);
-        Self::from_storage_kind(storage_kind, target_dir, cpu_threads)
+        Self::from_storage_kind_with_options(
+            storage_kind,
+            target_dir,
+            cpu_threads,
+            sdcard_direct_write,
+        )
     }
 
     pub fn from_storage_kind(
@@ -44,15 +59,36 @@ impl IoSchedulePolicy {
         target_dir: &Path,
         cpu_threads: usize,
     ) -> Self {
+        Self::from_storage_kind_with_options(storage_kind, target_dir, cpu_threads, false)
+    }
+
+    pub fn from_storage_kind_with_options(
+        storage_kind: StorageKind,
+        target_dir: &Path,
+        cpu_threads: usize,
+        sdcard_direct_write: bool,
+    ) -> Self {
         let clamped_threads = cpu_threads.clamp(1, 8);
         match storage_kind {
-            StorageKind::RemovableFlash | StorageKind::RotationalHdd => Self {
+            StorageKind::RemovableFlash => Self {
                 storage_kind,
-                // Strictly serialize writes on half-duplex MicroSD / rotational media
-                // to prevent I/O queue thrashing and write-speed collapse.
+                // Strictly serialize writes on half-duplex MicroSD to prevent I/O queue thrashing
+                // and write-speed collapse. When `sdcard_direct_write` is disabled (default),
+                // stage downloads in persistent internal SSD cache (`~/.cache/sharlayan/staging`)
+                // instead of RAM-backed `/tmp` so large patches survive reboots.
                 file_concurrency: 1,
                 stream_buffer_bytes: 8 * 1024 * 1024, // 8 MiB sequential buffer
-                staging_dir: PathBuf::from("/tmp/sharlayan-staging"),
+                staging_dir: if sdcard_direct_write {
+                    target_dir.join(".sharlayan-staging")
+                } else {
+                    default_persistent_staging_dir()
+                },
+            },
+            StorageKind::RotationalHdd => Self {
+                storage_kind,
+                file_concurrency: 1,
+                stream_buffer_bytes: 8 * 1024 * 1024,
+                staging_dir: default_persistent_staging_dir(),
             },
             StorageKind::NvmeSsd => Self {
                 storage_kind,
@@ -68,6 +104,24 @@ impl IoSchedulePolicy {
             },
         }
     }
+}
+
+/// Persistent internal-disk staging directory (`$XDG_CACHE_HOME/sharlayan/staging` or
+/// `~/.cache/sharlayan/staging`, falling back to `/tmp/sharlayan-staging`).
+pub fn default_persistent_staging_dir() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_CACHE_HOME") {
+        let p = PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            return p.join("sharlayan").join("staging");
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let p = PathBuf::from(home);
+        if !p.as_os_str().is_empty() {
+            return p.join(".cache").join("sharlayan").join("staging");
+        }
+    }
+    PathBuf::from("/tmp/sharlayan-staging")
 }
 
 /// Classifies a Linux block device name (e.g., `mmcblk0p1`, `nvme0n1p3`, `sda1`).
@@ -390,7 +444,19 @@ mod tests {
             16,
         );
         assert_eq!(sd_policy.file_concurrency, 1);
-        assert_eq!(sd_policy.staging_dir, PathBuf::from("/tmp/sharlayan-staging"));
+        assert_eq!(sd_policy.staging_dir, default_persistent_staging_dir());
+
+        let sd_direct_policy = IoSchedulePolicy::from_storage_kind_with_options(
+            StorageKind::RemovableFlash,
+            Path::new("/run/media/Astrian/sdcard/ff14-cn"),
+            16,
+            true,
+        );
+        assert_eq!(sd_direct_policy.file_concurrency, 1);
+        assert_eq!(
+            sd_direct_policy.staging_dir,
+            PathBuf::from("/run/media/Astrian/sdcard/ff14-cn/.sharlayan-staging")
+        );
 
         let nvme_policy = IoSchedulePolicy::from_storage_kind(
             StorageKind::NvmeSsd,

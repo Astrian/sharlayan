@@ -208,10 +208,17 @@ pub fn launch_cn_game(
         return Err("timed out waiting for SdoComBridge COM server readiness".to_string());
     }
 
-    // Launch ffxiv_dx11.exe inside the same Proton prefix using its clean C:\FF14\game\... path!
+    // Launch ffxiv_dx11.exe inside the same Proton prefix using its clean C:\FF14\game\... path
+    // while propagating any external SD card / partition mounts referenced by symlinks!
     let game_args = route.to_command_line_args();
     let win_game_exe = host_to_prefix_win_path(compat_data_path, &game_exe_host);
-    let mut game_cmd = proton.command_in_prefix(compat_data_path, &win_game_exe, &game_args);
+    let sdo_dir = ff14_root.join("sdo");
+    let mut game_cmd = proton.command_in_prefix_with_mounts(
+        compat_data_path,
+        &[&game_dir, &sdo_dir],
+        &win_game_exe,
+        &game_args,
+    );
     game_cmd
         .current_dir(&game_dir)
         .stdin(Stdio::null())

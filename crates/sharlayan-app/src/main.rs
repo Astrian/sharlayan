@@ -15,14 +15,18 @@ use sharlayan_cn::auth::{LoginPollOutcome, SdoCasClient};
 use sharlayan_cn::com_bridge::{launch_cn_game, prepare_prefix_compat};
 use sharlayan_cn::lan_bridge::CnLanAuthBackend;
 use sharlayan_cn::updater::{
-    build_patch_http_agent, check_cn_update_plan, default_verify_index_path,
-    discover_cn_client_root, execute_cn_update_plan, is_valid_cn_client_root,
-    repair_cn_damaged_files, resolve_client_root, verify_cn_client,
+    bootstrap_sdo_runtime_components, build_patch_http_agent, check_cn_update_plan,
+    default_verify_index_path, discover_cn_client_root, execute_cn_update_plan,
+    is_valid_cn_client_root, repair_cn_damaged_files, resolve_client_root, verify_cn_client,
 };
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::browser::is_gamescope_compositor;
 use sharlayan_core::config::{LauncherConfig, SavedAuthSession};
-use sharlayan_core::proton::{discover_default_proton, discover_proton, ProtonInstallation};
+use sharlayan_core::proton::{
+    assemble_prefix_ff14_symlinks, default_sharlayan_game_bin_dir, default_sharlayan_prefix_dir,
+    default_sharlayan_sdo_dir, discover_default_proton, discover_proton,
+    discover_proton_with_preference, ProtonInstallation,
+};
 use sharlayan_core::region::{DataCenterRoute, RegionProvider, SensitiveTicket};
 use sharlayan_core::storage::IoSchedulePolicy;
 use sharlayan_core::verify::{FileIssueKind, VerifyIndex, VerifyMode};
@@ -320,9 +324,36 @@ fn supervisor_launch_game_blocking(
         let _ = cfg.save_to(cp);
     }
 
-    prepare_prefix_compat(&proton, &compat_data, &game_dir)?;
-    let _outcome = launch_cn_game(&proton, &compat_data, &game_dir, &route, ticket, true)?;
+    let prefix_ff14_root = ensure_sdo_runtime_and_symlinks(&compat_data, &game_dir)?;
+    prepare_prefix_compat(&proton, &compat_data, &prefix_ff14_root)?;
+    let _outcome = launch_cn_game(
+        &proton,
+        &compat_data,
+        &prefix_ff14_root,
+        &route,
+        ticket,
+        true,
+    )?;
     Ok(())
+}
+
+fn ensure_sdo_runtime_and_symlinks(
+    compat_data: &Path,
+    game_dir: &Path,
+) -> Result<PathBuf, String> {
+    let sdo_dir = default_sharlayan_sdo_dir();
+    let game_root = resolve_client_root(game_dir);
+    let has_local_sdo = game_root
+        .join("sdo/sdologin/SdoLoginComServer.exe")
+        .is_file()
+        || sdo_dir.join("sdologin/SdoLoginComServer.exe").is_file();
+    if !has_local_sdo {
+        let agent = build_patch_http_agent();
+        bootstrap_sdo_runtime_components(&agent, &sdo_dir, |msg| {
+            eprintln!("[Sharlayan SDO] {msg}");
+        })?;
+    }
+    assemble_prefix_ff14_symlinks(compat_data, &game_root, &sdo_dir)
 }
 
 fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
@@ -793,9 +824,7 @@ fn resolve_environment(
         .clone()
         .or_else(|| cfg.compat_data_path.clone())
         .or_else(|| env_cd.clone())
-        .ok_or_else(|| {
-            "未指定 Proton compatdata 目录，首次运行请传入 `--compat-data <path>`".to_string()
-        })?;
+        .unwrap_or_else(default_sharlayan_prefix_dir);
 
     let game_dir = discover_cn_client_root(
         flags.game_dir.as_deref(),
@@ -804,7 +833,7 @@ fn resolve_environment(
         Some(&compat_data),
         env_cd.as_deref(),
     )
-    .unwrap_or_else(|| compat_data.join("pfx/drive_c/FF14"));
+    .unwrap_or_else(default_sharlayan_game_bin_dir);
 
     let proton =
         if let Some(ref sr) = flags.steam_root.clone().or_else(|| cfg.steam_root_path.clone()) {
@@ -815,7 +844,7 @@ fn resolve_environment(
                 )
             })?
         } else {
-            discover_default_proton()
+            discover_proton_with_preference(cfg.preferred_proton_name.as_deref())
                 .ok_or_else(|| "未能在默认 Steam 路径探测到 Proton 与 SteamLinuxRuntime".to_string())?
         };
 
@@ -840,8 +869,9 @@ fn cmd_prepare_compat(args: &[String]) -> Result<(), String> {
         let _ = cfg.save_to(p);
     }
 
-    println!("正在准备兼容层组件 (纯只读提取官方 TYPELIB + 编译 SdoComBridge)...");
-    let prepared = prepare_prefix_compat(&proton, &compat_data, &game_dir)?;
+    println!("正在准备兼容层组件 (检查 SDO 组件 + 软链接组装 + 只读提取 TYPELIB + 编译 SdoComBridge)...");
+    let prefix_ff14_root = ensure_sdo_runtime_and_symlinks(&compat_data, &game_dir)?;
+    let prepared = prepare_prefix_compat(&proton, &compat_data, &prefix_ff14_root)?;
     println!("✓ 独立兼容类型库 : {}", prepared.tlb_path.display());
     println!("✓ 进程外 COM 桥接: {}", prepared.bridge_exe_path.display());
     Ok(())
@@ -950,7 +980,8 @@ fn cmd_launch(args: &[String]) -> Result<(), String> {
         let _ = cfg.save_to(p);
     }
 
-    prepare_prefix_compat(&proton, &compat_data, &game_dir)?;
+    let prefix_ff14_root = ensure_sdo_runtime_and_symlinks(&compat_data, &game_dir)?;
+    prepare_prefix_compat(&proton, &compat_data, &prefix_ff14_root)?;
 
     let cas = SdoCasClient::new();
     let sess_path = SavedAuthSession::default_cn_path();
@@ -981,7 +1012,7 @@ fn cmd_launch(args: &[String]) -> Result<(), String> {
     let outcome = launch_cn_game(
         &proton,
         &compat_data,
-        &game_dir,
+        &prefix_ff14_root,
         &route,
         &ticket,
         !flags.no_wait,
