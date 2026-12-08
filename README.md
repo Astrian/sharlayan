@@ -1,6 +1,6 @@
 <div>
 
-<img src="./repo_assets/banner.png" alt="Sharlayan repo marketing banner" align="center" />
+<p align="center"><img src="./repo_assets/banner.png" alt="Sharlayan repo marketing banner" /></p>
 
 <p align="center"><i>「知识不求人」 (Knowledge seeks no man)</i></p>
 
