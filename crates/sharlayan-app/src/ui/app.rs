@@ -30,7 +30,8 @@ use iced::widget::{column, container, image, scrollable, stack, text_input};
 use iced::{window, ContentFit, Element, Font, Length, Size, Subscription, Task, Theme};
 use rand::Rng;
 use sharlayan_cn::auth::{
-    LoginPollOutcome, PrimaryCredentialOutcome, PushLoginChallenge, QrLoginChallenge, SdoCasClient,
+    is_cas_risk_control_error, LoginPollOutcome, PrimaryCredentialOutcome, PushLoginChallenge,
+    QrLoginChallenge, SdoCasClient,
 };
 use sharlayan_cn::com_bridge::prepare_prefix_compat;
 use sharlayan_cn::lan_bridge::CnLanAuthBackend;
@@ -4248,24 +4249,6 @@ fn classify_primary_password_attempt(
             }
         }
     }
-}
-
-fn is_cas_risk_control_error(err: &str) -> bool {
-    const RISK_KEYWORDS: &[&str] = &[
-        "额外安全校验",
-        "二次验证",
-        "登录保护",
-        "风控",
-        "异地",
-        "行为异常",
-        "滑块",
-        "极验",
-        "图形验证码",
-        "短信验证",
-        "手机验证",
-        "安全验证",
-    ];
-    RISK_KEYWORDS.iter().any(|kw| err.contains(kw))
 }
 
 fn clean_cas_user_error(err: &str) -> String {

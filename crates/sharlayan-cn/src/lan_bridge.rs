@@ -18,8 +18,8 @@ use sharlayan_lan_auth::{
 use zeroize::Zeroize;
 
 use crate::auth::{
-    LoginPollOutcome, PendingSecondaryOtp, PrimaryCredentialOutcome, PushLoginChallenge,
-    SdoCasClient,
+    is_cas_risk_control_error, LoginPollOutcome, PendingSecondaryOtp, PrimaryCredentialOutcome,
+    PushLoginChallenge, SdoCasClient,
 };
 
 #[derive(Default)]
@@ -288,17 +288,31 @@ impl CnLanAuthBackend {
                     output: (ticket, session),
                 })
             }
-            Ok(PrimaryCredentialOutcome::NeedSecondaryOtp { pending, prompt }) => {
+            Ok(PrimaryCredentialOutcome::NeedSecondaryOtp { .. }) => {
                 let masked = mask_account(account);
                 if let Ok(mut guard) = self.inner.lock() {
-                    guard.pending_secondary = Some(pending);
+                    guard.pending_secondary = None;
                 }
                 Ok(CredentialStepOutcome::NeedSecondaryOtp {
                     account_masked: masked,
-                    prompt,
+                    prompt: "服务器要求你进行额外验证。这导致 Sharlayan 无法直接登录到你的通行证。"
+                        .to_string(),
                 })
             }
-            Err(msg) => Ok(CredentialStepOutcome::RetryError { message: msg }),
+            Err(msg) => {
+                if is_cas_risk_control_error(&msg) {
+                    let masked = mask_account(account);
+                    if let Ok(mut guard) = self.inner.lock() {
+                        guard.pending_secondary = None;
+                    }
+                    return Ok(CredentialStepOutcome::NeedSecondaryOtp {
+                        account_masked: masked,
+                        prompt: "服务器要求你进行额外验证。这导致 Sharlayan 无法直接登录到你的通行证。"
+                            .to_string(),
+                    });
+                }
+                Ok(CredentialStepOutcome::RetryError { message: msg })
+            }
         }
     }
 }

@@ -26,6 +26,28 @@ const SDO_SERVICE_URL: &str = "http://www.sdo.com";
 const SDO_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; Trident/7.0; rv:11.0) like Gecko sdologin-Launcher";
 
+/// Returns `true` if a Shengqu CAS error string indicates extra verification / risk-control
+/// (e.g. abnormal login location, Geetest captcha, SMS/phone security check, or login protection)
+/// that cannot be completed directly via static password login.
+pub fn is_cas_risk_control_error(err: &str) -> bool {
+    const RISK_KEYWORDS: &[&str] = &[
+        "额外安全校验",
+        "额外验证",
+        "二次验证",
+        "登录保护",
+        "风控",
+        "异地",
+        "行为异常",
+        "滑块",
+        "极验",
+        "图形验证码",
+        "短信验证",
+        "手机验证",
+        "安全验证",
+    ];
+    RISK_KEYWORDS.iter().any(|kw| err.contains(kw))
+}
+
 /// Decoded 1-bit QR matrix from SDO's `getCodeKey.json` PNG response.
 #[derive(Debug, Clone)]
 pub struct QrBitmap {

@@ -25,13 +25,33 @@ type BottomBarElement = HTMLElement & {
 	completed?: boolean
 }
 
+const RISK_CONTROL_KEYWORDS = [
+	"额外安全校验",
+	"额外验证",
+	"二次验证",
+	"登录保护",
+	"风控",
+	"异地",
+	"行为异常",
+	"滑块",
+	"极验",
+	"图形验证码",
+	"短信验证",
+	"手机验证",
+	"安全验证",
+]
+
+function isRiskControlMessage(msg: string): boolean {
+	return RISK_CONTROL_KEYWORDS.some((kw) => msg.includes(kw))
+}
+
 class App extends HTMLElement {
 	// stage code:
 	// 0 = initial verification (4-digit SAS)
 	// 1 = login name input
 	// 2 = daoyu one-click auth
 	// 3 = password / dynamic code input
-	// 4 = secondary OTP verification (static password login protection)
+	// 4 = blocked by risk control / extra verification ("无法登录")
 	// 5 = completed
 	// -1 = session-level / fatal error indication
 	private stage = 0
@@ -45,7 +65,6 @@ class App extends HTMLElement {
 	private username = ""
 	private pushSerialNum = ""
 	private passwordNotice = ""
-	private secondaryPrompt = ""
 
 	private submitting = false
 	// Tier-1 inline recoverable error shown inside the active form stage
@@ -293,24 +312,16 @@ class App extends HTMLElement {
 				return
 			}
 
-			this.secondaryPrompt = outcome.prompt
+			// Extra verification / risk-control requested -> block with console-aligned "无法登录" view
 			this.changeStage(4)
 		} catch (err) {
-			this.handleStepError(err)
-		}
-	}
-
-	secondaryOtpSubmit = async (otp: string) => {
-		if (!this.session || this.submitting) return
-		this.stepError = ""
-		this.setSubmitting(true)
-
-		try {
-			await this.session.submitSecondaryOtp(otp)
-			this.submitting = false
-			this.changeStage(5)
-		} catch (err) {
-			this.handleStepError(err)
+			const typed = toLanAuthError(err)
+			if (!isFatalLanError(typed) && isRiskControlMessage(typed.message)) {
+				this.submitting = false
+				this.changeStage(4)
+				return
+			}
+			this.handleStepError(typed)
 		}
 	}
 
@@ -385,17 +396,7 @@ class App extends HTMLElement {
 				)
 				break
 			case 4:
-				stageNode = (
-					<x-stage-secondary-otp
-						prompt={this.secondaryPrompt}
-						errorMsg={this.stepError}
-						loading={this.submitting}
-						onsubmit-secondary-otp={(e: CustomEvent<{ otp: string }>) =>
-							this.secondaryOtpSubmit(e.detail.otp)
-						}
-						onback-password={() => this.changeStage(3)}
-					/>
-				)
+				stageNode = <x-stage-secondary-otp />
 				break
 			case 5:
 				stageNode = <x-stage-complete />

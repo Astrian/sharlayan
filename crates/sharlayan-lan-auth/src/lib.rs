@@ -1612,6 +1612,14 @@ const MOBILE_V2_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
     </form>
   </div>
 
+  <div id="stepBlocked" class="step">
+    <h2 style="color:var(--err);margin:0 0 10px;font-size:19px;">无法登录</h2>
+    <p style="font-size:14px;line-height:1.6;margin:0 0 10px;">服务器要求你进行额外验证。这导致 Sharlayan 无法直接登录到你的通行证。</p>
+    <p style="font-size:14px;line-height:1.6;margin:0 0 10px;">这可能是因为你在异地登录、行为异常所导致的风控。在特殊时期，从海外登录的玩家可能也会受到影响。</p>
+    <p style="font-size:13px;color:var(--muted);line-height:1.6;margin:0 0 14px;">你可以尝试在手机上绑定「叨鱼」app，以便使用其他方式登录。</p>
+    <button class="secondary" id="btnBackFromBlocked" type="button">返回改用叨鱼动态密码</button>
+  </div>
+
   <div id="stepDone" class="step" style="text-align:center;padding:20px 6px;">
     <h2 style="color:var(--ok);margin:0 0 8px;">✓ 掌机已完成登录</h2>
     <p style="font-size:14px;color:var(--muted);">临时局域网端口已自动销毁，现在可关闭此页面并回到掌机游玩。</p>
@@ -1877,22 +1885,21 @@ const MOBILE_V2_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
     else badge.textContent = "待输入";
   });
 
+  document.getElementById("btnBackFromBlocked").addEventListener("click", () => {
+    enterSecretStep("请输入 6 位叨鱼动态密码登录");
+  });
+
   document.getElementById("secretForm").addEventListener("submit", async e => {
     e.preventDefault();
     const secret = secretInput.value;
     if (!secret.trim()) { showErr("请输入密码或动态密码"); return; }
-    const channel = secondaryMode ? "secondary_otp" : (/^[A-Za-z0-9]{6}$/.test(secret.trim()) ? "daoyu_otp" : "password");
+    const channel = /^[A-Za-z0-9]{6}$/.test(secret.trim()) ? "daoyu_otp" : "password";
     try {
       const r = await sendAction({ type: "submit_credential", channel, secret });
       if (r.type === "authenticated") { secretInput.value = ""; showStep("stepDone"); }
       else if (r.type === "need_secondary_otp") {
-        secondaryMode = true;
         secretInput.value = "";
-        secretInput.type = "text";
-        secretInput.autocomplete = "one-time-code";
-        document.getElementById("secretTitle").textContent = "5. 二次安全验证";
-        document.getElementById("secretHint").textContent = r.prompt;
-        badge.textContent = "请输入叨鱼 6 位动态密码";
+        showStep("stepBlocked");
       } else if (r.type === "retry_error") { showErr(r.message); }
     } catch (err) { showErr(err.message); }
   });
