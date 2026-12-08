@@ -265,11 +265,13 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 - **请求 URL**（见 `LauncherSkin3.0/js/rtnav.js`）：
   `https://ff14act.web.sdo.com/api/serverStatus/getServerStatus`
 - **返回结构与字段拼写注意**：
-  顶层数组按四大区（`AreaName`：`陆行鸟`、`莫古力`、`猫小胖`、`豆豆柴`）分组，子项 `Group[]` 包含各服务器实时状态：
-  - `name`：服务器名称（如 `红玉海`、`旅人栈桥`）；
-  - `runing`：**注意官方字段名少一个 `n`（拼写即为 `runing`）**，`true` 表示运行中，`false` 表示维护/关闭；
-  - `isnew` / `isint`：新服 / 优待服标识；
-  - `iscreate`：是否允许创建新角色（`true`=可建角，`false`=限制建角）。
+  顶层数组按四大区（`AreaName`：`陆行鸟`、`莫古力`、`猫小胖`、`豆豆柴`）分组，子项 `Group[]` 包含各服务器实时状态（对应启动器 `systemstat` 页 `110.5 × 57` `World tile` 矩阵）：
+  - `name`：服务器名称（如 `拉诺西亚`、`红玉海`、`旅人栈桥`；需过滤空名或 `"—"` 占位项）；
+  - `runing`：**注意官方字段名少一个 `n`（拼写即为 `runing`）**，`true` 表示运行中（`#10B981`），`false` 表示停机维护（`#EF4444`）；
+  - `isout`：是否开放角色迁出（`true`=允许迁出，`false`=限制迁出）；
+  - `isint`：是否开放角色迁入（`true`=允许迁入，`false`=限制迁入）；
+  - `iscreate`：是否允许创建新角色（`true`=可建角，`false`=限制建角）；
+  - `isnew` / `isupgrade`：服务器优待等级标识——`isnew == true` 显示为 **`特别优待`**（新服/特别优待服），否则若 `isupgrade == true` 显示为 **`优待`**（优待服），其余为普通服。
 - **`server.json` 与 `getServerStatus` 的维护状态偏差对齐（重要）**：
   实测在国服例行全区全服维护期间（如版本更新停机窗口），CDN 上的 `server.json` 仍可能对四大区返回 `state: 1`（`is_open = true`），仅 `getServerStatus` 会将所有小服的 `runing` 置为 `false`。因此启动器拉取到 `getServerStatus` 后**必须与大区路由表做交叉对齐**：当某一 `AreaName` 下全部非占位服务器的 `runing` 均为 `false` 时，强制将该大区状态修正为 `维护中`（`is_open = false`），并禁用「启动游戏」按钮防止玩家误入报错。
 

@@ -1,4 +1,8 @@
+use std::collections::HashSet;
+use std::env;
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Physical storage class detected for the target game installation directory.
@@ -129,6 +133,238 @@ fn strip_partition_suffix(dev_name: &str) -> &str {
         }
     }
     dev_name.trim_end_matches(|c: char| c.is_ascii_digit())
+}
+
+/// Discovered logical filesystem partition/volume suitable for `<mount>/.sharlayan/game_bin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageVolumeCandidate {
+    pub mount_path: PathBuf,
+    pub display_label: String,
+    pub storage_kind: StorageKind,
+    pub free_bytes: Option<u64>,
+}
+
+/// Queries `(available_bytes_for_unprivileged_user, f_fsid)` via POSIX `statvfs`.
+pub fn statvfs_free_and_fsid(path: &Path) -> Option<(u64, u64)> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut buf) };
+    if rc != 0 {
+        return None;
+    }
+    let free = (buf.f_bavail as u64).saturating_mul(buf.f_frsize as u64);
+    #[allow(clippy::useless_conversion)]
+    let fsid = u64::from(buf.f_fsid);
+    Some((free, fsid))
+}
+
+/// Queries available free space in bytes for `path` (walking up to existing ancestor if needed).
+pub fn statvfs_free_bytes(path: &Path) -> Option<u64> {
+    statvfs_free_and_fsid(path).map(|(free, _)| free)
+}
+
+/// Formats byte counts into human-friendly decimal/binary `GB` labels matching Figma (`"723 GB"`).
+pub fn format_free_space_gb(bytes: u64) -> String {
+    let gib = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 10.0 {
+        format!("{:.0} GB", gib.round())
+    } else {
+        format!("{gib:.1} GB")
+    }
+}
+
+fn unescape_proc_mount_field(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Enumerates mounted data partitions distinct from `$HOME`'s filesystem pool (deduplicating
+/// Btrfs subvolumes that share the same `f_fsid` or block device partition).
+pub fn discover_partition_volumes() -> Vec<StorageVolumeCandidate> {
+    let home_dir = env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let home_fsid = statvfs_free_and_fsid(&home_dir)
+        .map(|(_, id)| id)
+        .filter(|&id| id != 0);
+
+    let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+
+    let mut seen_fsids = HashSet::new();
+    if let Some(hid) = home_fsid {
+        seen_fsids.insert(hid);
+    }
+    let mut seen_devs = HashSet::new();
+    // Also record `$HOME`'s backing `/dev/*` device so Btrfs subvolumes with `f_fsid == 0` are deduplicated
+    if let Some(hdev) = backing_block_dev_for_path(&home_dir, &mounts) {
+        seen_devs.insert(hdev);
+    }
+
+    let mut out = Vec::new();
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(dev), Some(raw_mnt), Some(fstype), Some(opts)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !dev.starts_with("/dev/") {
+            continue;
+        }
+        let short_dev = dev.trim_start_matches("/dev/");
+        if short_dev.starts_with("loop")
+            || short_dev.starts_with("zram")
+            || short_dev.starts_with("ram")
+            || short_dev.starts_with("sr")
+        {
+            continue;
+        }
+        // Exclude FAT32 (`4 GiB - 1` max file size breaks sqpack `.dat` archives) and read-only media
+        if matches!(
+            fstype,
+            "vfat" | "msdos" | "iso9660" | "udf" | "squashfs" | "erofs" | "swap"
+        ) {
+            continue;
+        }
+        if opts.split(',').any(|o| o == "ro") {
+            continue;
+        }
+
+        let mnt_str = unescape_proc_mount_field(raw_mnt);
+        let is_user_data_mount = mnt_str.starts_with("/run/media/")
+            || mnt_str.starts_with("/var/mnt/")
+            || mnt_str.starts_with("/mnt/")
+            || mnt_str.starts_with("/media/");
+        if !is_user_data_mount {
+            continue;
+        }
+
+        let mnt_path = PathBuf::from(&mnt_str);
+        if !seen_devs.insert(dev.to_string()) {
+            continue;
+        }
+        let stats = statvfs_free_and_fsid(&mnt_path);
+        if let Some((_, fsid)) = stats {
+            if fsid != 0 && !seen_fsids.insert(fsid) {
+                continue;
+            }
+        }
+
+        let kind = detect_storage_kind(&mnt_path);
+        let display_label = format_volume_display_label(&mnt_path, kind);
+        out.push(StorageVolumeCandidate {
+            display_label,
+            mount_path: mnt_path,
+            storage_kind: kind,
+            free_bytes: stats.map(|(free, _)| free),
+        });
+    }
+    out
+}
+
+fn looks_like_uuid(name: &str) -> bool {
+    name.len() == 36
+        && name.chars().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+fn format_volume_display_label(mount_path: &Path, kind: StorageKind) -> String {
+    let leaf = mount_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .trim();
+    match kind {
+        StorageKind::RemovableFlash => {
+            if leaf.is_empty() || looks_like_uuid(leaf) {
+                "SD 卡根目录".to_string()
+            } else {
+                format!("SD 卡（{leaf}）")
+            }
+        }
+        _ => {
+            if leaf.is_empty() || looks_like_uuid(leaf) {
+                mount_path.display().to_string()
+            } else {
+                format!("分区（{leaf}）")
+            }
+        }
+    }
+}
+
+fn backing_block_dev_for_path(target_dir: &Path, mounts: &str) -> Option<String> {
+    let canonical = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    let mut best_len = 0usize;
+    let mut best_dev = None;
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(dev), Some(raw_mnt)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !dev.starts_with("/dev/") {
+            continue;
+        }
+        let mnt_str = unescape_proc_mount_field(raw_mnt);
+        let mnt_path = Path::new(&mnt_str);
+        if canonical.starts_with(mnt_path) && mnt_str.len() >= best_len {
+            best_len = mnt_str.len();
+            best_dev = Some(dev.to_string());
+        }
+    }
+    best_dev
+}
+
+/// Scans well-known external FFXIV CN launcher installations (e.g. XIVLauncher CN `~/.xlcore_cn`,
+/// Flatpak XIVLauncher, and local Wine/Proton prefixes) so users can link them in 1 click.
+pub fn discover_external_cn_game_dirs() -> Vec<(String, PathBuf)> {
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let candidates = [
+        ("XIVLauncher CN (~/.xlcore_cn)", home.join(".xlcore_cn/ffxiv")),
+        (
+            "XIVLauncher CN (Flatpak)",
+            home.join(".var/app/dev.goats.xivlauncher/data/xlcore_cn/ffxiv"),
+        ),
+        (
+            "XIVLauncher CN (Flatpak CN)",
+            home.join(".var/app/cn.ottercorp.xivlauncher_cn/data/xlcore_cn/ffxiv"),
+        ),
+        (
+            "本地 Wine 客户端 (~/.local/share/ff14-cn)",
+            home.join(".local/share/ff14-cn/pfx/drive_c/Program Files/上海数龙科技有限公司/最终幻想XIV"),
+        ),
+    ];
+
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for (label, base) in candidates {
+        let game_dir = if base.join("ffxiv_dx11.exe").is_file() || base.join("ffxivgame.ver").is_file()
+        {
+            base
+        } else if base.join("game/ffxiv_dx11.exe").is_file()
+            || base.join("game/ffxivgame.ver").is_file()
+        {
+            base.join("game")
+        } else {
+            continue;
+        };
+        let canon = fs::canonicalize(&game_dir).unwrap_or_else(|_| game_dir.clone());
+        if seen.insert(canon) {
+            found.push((label.to_string(), game_dir));
+        }
+    }
+    found
 }
 
 #[cfg(test)]

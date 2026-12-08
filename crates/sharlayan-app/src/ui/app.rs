@@ -2,15 +2,18 @@
 //!
 //! Connects pure stateless views in `ui/views/*` with:
 //! - First-run `Good-to-know` (`使用前须知`) persistence + `<5ms` read-only `m_def.jpg` background loader
-//! - 60Hz `evdev` Xbox gamepad polling + 250ms UI timer (`Subscription::run`)
+//! - 60Hz `evdev` gamepad polling + 80ms UI timer (`Subscription::run`) for smooth Hold-to-Quit fill
 //! - Official Daoyu QR polling (`WaitingScan` -> `ScannedPendingConfirm` -> `Authenticated`)
 //! - Ephemeral LAN Auth v2 HTTP listener (`QR` -> `4-digit SAS` -> `Phone Await` -> `Authenticated`)
 //! - Handheld Virtual Keyboard Wizard (`Account` -> `Auto Daoyu Push` -> `Password/OTP` -> `Risk Control`)
 //! - `Options (≡) 暂时跳过` unauthenticated Dashboard browse/update mode
+//! - 3-Tab Dashboard (`News` + `Progress bento`, Surge-style `SystemStat` matrix, 4-category `Pref` + overlays)
 //! - Single-use ticket minting right when `[A] 启动游戏` is pressed, handing off cleanly to the supervisor!
 
 use std::collections::HashMap;
 use std::env;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,27 +26,35 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key};
 use iced::mouse;
 use iced::touch;
-use iced::widget::{column, container, image, stack, text_input};
+use iced::widget::{column, container, image, scrollable, stack, text_input};
 use iced::{window, ContentFit, Element, Font, Length, Size, Subscription, Task, Theme};
+use rand::Rng;
 use sharlayan_cn::auth::{
     LoginPollOutcome, PrimaryCredentialOutcome, PushLoginChallenge, QrLoginChallenge, SdoCasClient,
 };
 use sharlayan_cn::lan_bridge::CnLanAuthBackend;
 use sharlayan_cn::news::{
     fetch_banner_image_bytes, fetch_cn_launcher_feed, load_or_fetch_launcher_background,
-    CnAreaWorldGroup, CnBannerItem, CnNewsItem, BENTO_QUICK_LINKS, SECONDARY_PORTAL_LINKS,
+    load_or_fetch_m_def_background, load_or_fetch_wallpaper_item_bytes, wallpaper_key_for_item,
+    CnAreaWorldGroup, CnBannerItem, CnNewsItem, BENTO_QUICK_LINKS,
 };
 use sharlayan_cn::updater::{
     build_patch_http_agent, check_cn_update_plan, default_verify_index_path,
-    discover_cn_client_root, execute_cn_update_plan_with_stats, format_patch_apply_status,
-    format_patch_download_status, is_valid_cn_client_root, read_local_binary_version_summary,
-    repair_cn_damaged_files, verify_cn_client, PatchStageProgress, PatchUpdatePlan,
+    discover_cn_client_root, execute_cn_update_plan_with_stats, is_valid_cn_client_root,
+    read_local_binary_version_summary, repair_cn_damaged_files, verify_cn_client,
+    PatchStageProgress, PatchUpdatePlan,
 };
 use sharlayan_cn::CnSdoProvider;
-use sharlayan_core::browser::{open_external_url, open_steam_onscreen_keyboard};
-use sharlayan_core::config::{LauncherConfig, SavedAuthSession};
+use sharlayan_core::browser::{
+    open_external_url, open_steam_onscreen_keyboard, try_pick_directory_native,
+};
+use sharlayan_core::config::{ControllerPromptStyle, LauncherConfig, SavedAuthSession};
+use sharlayan_core::proton::{discover_all_installed_protons, discover_proton_with_preference};
 use sharlayan_core::region::{DataCenterRoute, RegionProvider, SensitiveTicket};
-use sharlayan_core::storage::IoSchedulePolicy;
+use sharlayan_core::storage::{
+    detect_storage_kind, discover_external_cn_game_dirs, discover_partition_volumes,
+    format_free_space_gb, statvfs_free_bytes, IoSchedulePolicy, StorageKind,
+};
 use sharlayan_core::verify::{VerifyIndex, VerifyMode};
 use sharlayan_lan_auth::{
     classify_credential_channel, detect_lan_ipv4, CredentialChannel, EphemeralLanAuthV2Session,
@@ -59,18 +70,30 @@ use crate::ui::gamepad::{GamepadAction, GamepadPoller};
 use crate::ui::mica::{DashboardMicaSet, LoadedWallpaperMicaBundle, MicaWallpaperSource};
 use crate::ui::qr_render::{
     render_carousel_banner_handle, render_daoyu_qr_handle, render_url_qr_handle,
+    render_wallpaper_thumb_handle,
 };
 use crate::ui::theme::{app_root_style, PaletteTokens, LOGICAL_HEIGHT, LOGICAL_WIDTH};
 use crate::ui::views::bottom_bar::{
-    view_bottom_bar, BottomActionState, BottomBarProps, DcOverallIndicator,
+    view_bottom_bar, view_quit_hold_tooltip, BottomActionState, BottomBarProps, DcOverallIndicator,
 };
-use crate::ui::views::dashboard::{view_upper_content, DashboardUpperProps};
+use crate::ui::views::dashboard::{
+    view_upper_content, DashboardUpperProps, NEWS_COMPACT_SCROLL_ID,
+};
 use crate::ui::views::login::{
     view_good_to_know, view_login, GoodToKnowProps, LoginViewProps, LOGIN_WIZARD_INPUT_ID,
 };
-use crate::ui::views::{
-    set_svg_raster_scale, LocalAccountStepOutcome, LocalPasswordStepOutcome, UiMessage,
+use crate::ui::views::preferences::{
+    pref_item_count_for_category, view_blocking_task_modal, view_custom_storage_path_modal,
+    view_pref_context_menu_overlay, view_reinstall_confirm_modal, BlockingTaskModalProps,
+    ContextMenuAction, PrefContextMenuItem, PrefContextMenuModal, PreferencesTabProps,
+    PREF_BODY_SCROLL_ID, PREF_CUSTOM_PATH_INPUT_ID, PREF_SPEED_LIMIT_INPUT_ID,
 };
+use crate::ui::views::{
+    set_svg_raster_scale, LocalAccountStepOutcome, LocalPasswordStepOutcome, PrefCategory,
+    PrefContextMenuKind, ProgressBentoState, ReinstallChallengeKey, UiMessage,
+};
+
+const QUIT_HOLD_DURATION: Duration = Duration::from_millis(900);
 
 /// Initial paths & overrides passed into a single GUI window session.
 #[derive(Debug, Clone, Default)]
@@ -118,6 +141,15 @@ enum PatchWorkerMsg {
     Finished(Result<(String, String), String>),
 }
 
+enum MigrationWorkerMsg {
+    Progress {
+        copied_bytes: u64,
+        total_bytes: u64,
+        bytes_per_sec: f64,
+    },
+    Finished(Result<(PathBuf, String), String>),
+}
+
 fn detect_system_cjk_sans_font() -> Font {
     let mut mi_sans_dirs = vec![
         PathBuf::from("/usr/local/share/fonts/MiSans"),
@@ -157,6 +189,27 @@ fn focus_wizard_text_input() -> Task<UiMessage> {
     ])
 }
 
+fn focus_speed_limit_text_input() -> Task<UiMessage> {
+    Task::batch([
+        text_input::focus(text_input::Id::new(PREF_SPEED_LIMIT_INPUT_ID)),
+        text_input::move_cursor_to_end(text_input::Id::new(PREF_SPEED_LIMIT_INPUT_ID)),
+    ])
+}
+
+fn focus_custom_path_text_input() -> Task<UiMessage> {
+    Task::batch([
+        text_input::focus(text_input::Id::new(PREF_CUSTOM_PATH_INPUT_ID)),
+        text_input::move_cursor_to_end(text_input::Id::new(PREF_CUSTOM_PATH_INPUT_ID)),
+    ])
+}
+
+fn default_home_game_bin_path() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".sharlayan/game_bin")
+}
+
 /// Runs a single GUI window instance and returns [`GuiExitDecision`] once closed or launching game.
 pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String> {
     let shared_decision = Arc::new(Mutex::new(GuiExitDecision::QuitLauncher));
@@ -192,7 +245,10 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
     let mut guard = shared_decision
         .lock()
         .map_err(|_| "GUI 退出状态锁异常".to_string())?;
-    Ok(std::mem::replace(&mut *guard, GuiExitDecision::QuitLauncher))
+    Ok(std::mem::replace(
+        &mut *guard,
+        GuiExitDecision::QuitLauncher,
+    ))
 }
 
 /// Computes `(application_scale_factor, effective_physical_scale)` so any physical window surface
@@ -238,7 +294,6 @@ struct SharlayanGuiApp {
     saved_session: Option<SavedAuthSession>,
     client_root: Option<PathBuf>,
     lan_ip_override: Option<String>,
-    storage_summary: String,
     m_def_bg_image: Option<image::Handle>,
     mica_wallpaper_src: Option<MicaWallpaperSource>,
     mica_dashboard_set: Option<DashboardMicaSet>,
@@ -246,6 +301,10 @@ struct SharlayanGuiApp {
     screen: ScreenMode,
     focus: FocusId,
     active_dashboard_tab: DashboardTab,
+
+    // --- Hold-to-Quit State (`147:2887`) ---
+    quit_hovered: bool,
+    quit_hold_started_at: Option<Instant>,
 
     // --- Shared Data Centers & Version ---
     routes: Vec<DataCenterRoute>,
@@ -292,11 +351,38 @@ struct SharlayanGuiApp {
     topic_items: Vec<CnNewsItem>,
     selected_news_idx: usize,
     world_groups: Vec<CnAreaWorldGroup>,
-    active_world_area_idx: usize,
 
     action_state: BottomActionState,
+    progress_bento: ProgressBentoState,
+    pending_update_plan: Option<PatchUpdatePlan>,
     patch_rx: Option<mpsc::Receiver<PatchWorkerMsg>>,
+    patch_paused_flag: Arc<AtomicBool>,
+    last_patch_ratio: f32,
+    last_patch_bytes: (u64, u64),
+    last_stage_was_applying: bool,
     verify_banner: String,
+
+    // --- 4-Category Preferences & Modal Overlays (`165:5006`) ---
+    active_pref_cat: PrefCategory,
+    pref_context_menu: Option<PrefContextMenuModal>,
+    reinstall_modal: Option<([ReinstallChallengeKey; 5], usize)>,
+    custom_path_modal: Option<String>,
+    speed_limit_input: String,
+    speed_limit_editing: bool,
+    storage_display_label: String,
+    storage_free_space_footer: String,
+    storage_migrating: bool,
+    migration_rx: Option<mpsc::Receiver<MigrationWorkerMsg>>,
+    migration_progress: Option<(f32, String, String)>,
+    migration_target_display: String,
+    is_sdcard_target: bool,
+    proton_repairing: bool,
+    verify_running: bool,
+    verify_deep_mode: bool,
+    modal_pulse_tick: u32,
+    wallpaper_items: Vec<CnBannerItem>,
+    wallpaper_thumbs: [Option<image::Handle>; 8],
+    selected_wallpaper_slot: usize,
 }
 
 impl Drop for SharlayanGuiApp {
@@ -328,6 +414,11 @@ impl SharlayanGuiApp {
         );
 
         let mut cfg_dirty = false;
+        if launcher_cfg.controller_prompt_style.is_none() {
+            launcher_cfg.controller_prompt_style =
+                Some(ControllerPromptStyle::detect_default_for_host());
+            cfg_dirty = true;
+        }
         if let Some(ref cd) = gui_cfg.explicit_compat_data {
             if launcher_cfg.compat_data_path.as_ref() != Some(cd) {
                 launcher_cfg.compat_data_path = Some(cd.clone());
@@ -362,18 +453,8 @@ impl SharlayanGuiApp {
 
         let mut version_label = "未检测到本地客户端".to_string();
         let mut binary_version_label = "未安装".to_string();
-        let mut storage_summary = "客户端路径未配置（可通过 --compat-data 或 --game-dir 指定）".to_string();
+        let has_installed_client = client_root.as_deref().is_some_and(is_valid_cn_client_root);
         if let Some(ref root) = client_root {
-            let threads = thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4);
-            let policy = IoSchedulePolicy::for_path(root, threads);
-            storage_summary = format!(
-                "客户端目录: {}  |  介质: {:?} (并发度 {})",
-                root.display(),
-                policy.storage_kind,
-                policy.file_concurrency
-            );
             if let Some((disp, full)) = read_local_binary_version_summary(root) {
                 binary_version_label = disp;
                 version_label = full;
@@ -384,7 +465,10 @@ impl SharlayanGuiApp {
         let (screen, initial_focus) = if !launcher_cfg.disclaimer_accepted {
             (ScreenMode::GoodToKnow, FocusId::DisclaimerAccept)
         } else if has_session {
-            (ScreenMode::Dashboard, FocusId::BottomTab(DashboardTab::News))
+            (
+                ScreenMode::Dashboard,
+                FocusId::BottomTab(DashboardTab::News),
+            )
         } else {
             (
                 ScreenMode::Login,
@@ -394,12 +478,29 @@ impl SharlayanGuiApp {
 
         let compat_for_bg = launcher_cfg.compat_data_path.clone();
         let wallpaper_key_for_bg = launcher_cfg.wallpaper_key.clone();
+        let speed_limit_input = if launcher_cfg.download_speed_limit_kbps == 0 {
+            String::new()
+        } else {
+            launcher_cfg.download_speed_limit_kbps.to_string()
+        };
 
-        let app = Self {
+        let (initial_action, initial_bento) = if has_installed_client {
+            (
+                BottomActionState::CheckingVersion,
+                ProgressBentoState::Hidden,
+            )
+        } else {
+            (
+                BottomActionState::AwaitInstall,
+                ProgressBentoState::AwaitDownload,
+            )
+        };
+
+        let mut app = Self {
             decision_sink,
             window_scale: 1.0,
             logical_viewport: Size::new(LOGICAL_WIDTH, LOGICAL_HEIGHT),
-            scale_sync_ticks_remaining: 8,
+            scale_sync_ticks_remaining: 16,
             is_fullscreen: true,
             base_sans_font,
             launcher_cfg_path,
@@ -408,7 +509,6 @@ impl SharlayanGuiApp {
             saved_session,
             client_root: client_root.clone(),
             lan_ip_override: gui_cfg.lan_ip_override,
-            storage_summary,
             m_def_bg_image: None,
             mica_wallpaper_src: None,
             mica_dashboard_set: None,
@@ -416,6 +516,9 @@ impl SharlayanGuiApp {
             screen,
             focus: initial_focus,
             active_dashboard_tab: DashboardTab::News,
+
+            quit_hovered: false,
+            quit_hold_started_at: None,
 
             routes: default_fallback_routes(),
             selected_area_id: selected_area_id.clone(),
@@ -459,21 +562,58 @@ impl SharlayanGuiApp {
             topic_items: Vec::new(),
             selected_news_idx: 0,
             world_groups: Vec::new(),
-            active_world_area_idx: 0,
 
-            action_state: if client_root.is_some() {
-                BottomActionState::CheckingVersion
-            } else {
-                BottomActionState::Error("未配置客户端目录 (--compat-data)".to_string())
-            },
+            action_state: initial_action,
+            progress_bento: initial_bento,
+            pending_update_plan: None,
             patch_rx: None,
+            patch_paused_flag: Arc::new(AtomicBool::new(false)),
+            last_patch_ratio: 0.0,
+            last_patch_bytes: (0, 0),
+            last_stage_was_applying: false,
             verify_banner: String::new(),
+
+            active_pref_cat: PrefCategory::GameAndEnv,
+            pref_context_menu: None,
+            reinstall_modal: None,
+            custom_path_modal: None,
+            speed_limit_input,
+            speed_limit_editing: false,
+            storage_display_label: String::new(),
+            storage_free_space_footer: String::new(),
+            storage_migrating: false,
+            migration_rx: None,
+            migration_progress: None,
+            migration_target_display: String::new(),
+            is_sdcard_target: false,
+            proton_repairing: false,
+            verify_running: false,
+            verify_deep_mode: false,
+            modal_pulse_tick: 0,
+            wallpaper_items: Vec::new(),
+            wallpaper_thumbs: std::array::from_fn(|_| None),
+            selected_wallpaper_slot: 0,
         };
+        app.refresh_storage_telemetry();
 
         let mut tasks = vec![
-            spawn_m_def_bg_task(client_root.clone(), compat_for_bg, wallpaper_key_for_bg),
-            spawn_bootstrap_task(client_root),
+            spawn_m_def_bg_task(
+                client_root.clone(),
+                compat_for_bg.clone(),
+                wallpaper_key_for_bg.clone(),
+            ),
+            spawn_bootstrap_task(client_root.filter(|p| is_valid_cn_client_root(p))),
         ];
+        // Ensure slot 0 (`m_def.jpg`) thumbnail loads even if startup wallpaper is a custom `bg*` key
+        if wallpaper_key_for_bg
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty() && !k.eq_ignore_ascii_case("default"))
+        {
+            tasks.push(spawn_default_m_def_thumb_task(
+                app.client_root.clone(),
+                compat_for_bg,
+            ));
+        }
         if screen == ScreenMode::Login {
             tasks.push(spawn_daoyu_qr_task(selected_area_id));
         }
@@ -501,6 +641,98 @@ impl SharlayanGuiApp {
         PaletteTokens::for_mode(self.launcher_cfg.dark_mode)
     }
 
+    fn controller_style(&self) -> ControllerPromptStyle {
+        self.launcher_cfg.effective_controller_style()
+    }
+
+    fn save_config(&self) {
+        if let Some(ref cp) = self.launcher_cfg_path {
+            let _ = self.launcher_cfg.save_to(cp);
+        }
+    }
+
+    fn effective_storage_path(&self) -> PathBuf {
+        self.client_root
+            .clone()
+            .or_else(|| self.launcher_cfg.game_root_path.clone())
+            .unwrap_or_else(default_home_game_bin_path)
+    }
+
+    fn refresh_storage_telemetry(&mut self) {
+        let target = self.effective_storage_path();
+        let home_default = default_home_game_bin_path();
+
+        let target_canon = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let home_canon = fs::canonicalize(&home_default).unwrap_or_else(|_| home_default.clone());
+
+        self.storage_display_label = if target_canon == home_canon {
+            "用户目录".to_string()
+        } else if let Some((ext_label, _)) =
+            discover_external_cn_game_dirs().into_iter().find(|(_, p)| {
+                let root = normalize_client_root_candidate(p);
+                fs::canonicalize(&root).unwrap_or(root) == target_canon
+            })
+        {
+            ext_label
+        } else if let Some(part) = discover_partition_volumes().into_iter().find(|v| {
+            let part_bin = v.mount_path.join(".sharlayan/game_bin");
+            fs::canonicalize(&part_bin).unwrap_or(part_bin) == target_canon
+        }) {
+            part.display_label
+        } else {
+            "自定义".to_string()
+        };
+
+        self.is_sdcard_target = detect_storage_kind(&target) == StorageKind::RemovableFlash;
+        self.storage_free_space_footer = match statvfs_free_bytes(&target) {
+            Some(free) => format!(
+                "目前选择的位置有约 {} 的剩余空间。",
+                format_free_space_gb(free)
+            ),
+            None => "目前选择的位置将在首次写入时自动创建目录。".to_string(),
+        };
+    }
+
+    fn refresh_local_version_labels(&mut self) {
+        if let Some(ref root) = self.client_root {
+            if let Some((disp, full)) = read_local_binary_version_summary(root) {
+                self.binary_version_label = disp;
+                self.version_label = full;
+                return;
+            }
+        }
+        self.binary_version_label = "未安装".to_string();
+        self.version_label = "未检测到本地客户端".to_string();
+    }
+
+    fn proton_display_label(&self) -> &str {
+        self.launcher_cfg
+            .preferred_proton_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && *s != "自动")
+            .unwrap_or("自动")
+    }
+
+    fn has_blocking_task_modal(&self) -> bool {
+        self.storage_migrating || self.proton_repairing || self.verify_running
+    }
+
+    fn has_critical_background_task(&self) -> bool {
+        self.has_blocking_task_modal()
+            || matches!(
+                self.action_state,
+                BottomActionState::ApplyingPatch { .. } | BottomActionState::Verifying
+            )
+    }
+
+    fn has_active_pref_overlay(&self) -> bool {
+        self.has_blocking_task_modal()
+            || self.pref_context_menu.is_some()
+            || self.reinstall_modal.is_some()
+            || self.custom_path_modal.is_some()
+    }
+
     fn current_wizard_input_char_len(&self) -> usize {
         match self.wizard_step {
             LocalWizardStep::AccountInput => self.local_account.chars().count(),
@@ -516,6 +748,12 @@ impl SharlayanGuiApp {
                 self.wizard_step,
                 LocalWizardStep::AccountInput | LocalWizardStep::PasswordInput
             )
+    }
+
+    fn is_any_text_input_editing(&self) -> bool {
+        (self.input_editing && self.is_wizard_input_focusable())
+            || (self.screen == ScreenMode::Dashboard
+                && (self.speed_limit_editing || self.custom_path_modal.is_some()))
     }
 
     fn selected_route(&self) -> Option<&DataCenterRoute> {
@@ -562,28 +800,17 @@ impl SharlayanGuiApp {
     fn dashboard_focus_ctx(&self) -> DashboardFocusCtx {
         let total_news = self.visible_news_total_count();
         let in_lower_half = total_news > 0 && self.selected_news_idx >= (total_news / 2).max(3);
-        let area_tab_count = if !self.routes.is_empty() {
-            self.routes.len()
-        } else {
-            self.world_groups.len()
-        };
-        let active_area_idx = if !self.routes.is_empty() {
-            self.routes
-                .iter()
-                .position(|r| r.effective_area_id() == self.selected_area_id)
-                .unwrap_or(0)
-        } else {
-            self.active_world_area_idx
-        };
         DashboardFocusCtx {
             active_tab: self.active_dashboard_tab,
-            is_logged_in: self.saved_session.is_some(),
             can_launch_action: self.can_launch_or_login(),
             quick_link_count: BENTO_QUICK_LINKS.len(),
             news_selected_in_lower_half: in_lower_half,
-            area_tab_count,
-            active_area_idx,
-            secondary_link_count: SECONDARY_PORTAL_LINKS.len(),
+            progress_bento_visible: self.progress_bento.is_visible(),
+            active_pref_cat: self.active_pref_cat,
+            pref_item_count: pref_item_count_for_category(
+                self.active_pref_cat,
+                self.is_sdcard_target,
+            ),
         }
     }
 
@@ -592,10 +819,20 @@ impl SharlayanGuiApp {
             return;
         }
         let invalid_launch = self.focus == FocusId::BottomStartGame && !self.can_launch_or_login();
-        let invalid_logout =
-            self.focus == FocusId::SettingsLogout && self.saved_session.is_none();
-        if invalid_launch || invalid_logout {
+        let invalid_progress =
+            self.focus == FocusId::NewsProgressBento && !self.progress_bento.is_visible();
+        if invalid_launch || invalid_progress {
             self.focus = FocusId::BottomTab(self.active_dashboard_tab);
+        }
+        if let FocusId::PrefItem(idx) = self.focus {
+            let max_items =
+                pref_item_count_for_category(self.active_pref_cat, self.is_sdcard_target);
+            if idx >= max_items {
+                self.focus = FocusId::PrefItem(max_items.saturating_sub(1));
+            }
+        }
+        if self.focus != FocusId::BottomQuit && !self.quit_hovered {
+            self.quit_hold_started_at = None;
         }
         let total = self.visible_news_total_count();
         if total == 0 {
@@ -606,6 +843,8 @@ impl SharlayanGuiApp {
     }
 
     fn switch_dashboard_tab(&mut self, new_tab: DashboardTab) {
+        self.speed_limit_editing = false;
+        self.quit_hold_started_at = None;
         self.active_dashboard_tab = new_tab;
         if matches!(self.focus, FocusId::BottomTab(_)) {
             self.focus = FocusId::BottomTab(new_tab);
@@ -614,15 +853,32 @@ impl SharlayanGuiApp {
         }
     }
 
-    fn sync_world_tab_to_selected_area(&mut self) {
-        let target_name = self.selected_area_name().to_string();
-        if let Some(pos) = self
-            .world_groups
-            .iter()
-            .position(|g| g.area_name == target_name)
-        {
-            self.active_world_area_idx = pos;
-        }
+    fn snap_pref_body_for_focus(&self) -> Task<UiMessage> {
+        let rel_y = match self.focus {
+            FocusId::PrefWallpaper(slot) => {
+                if slot < 4 {
+                    0.0
+                } else {
+                    0.35
+                }
+            }
+            FocusId::PrefItem(idx) => {
+                let count =
+                    pref_item_count_for_category(self.active_pref_cat, self.is_sdcard_target);
+                if self.active_pref_cat == PrefCategory::Personalization {
+                    1.0
+                } else if count <= 1 {
+                    0.0
+                } else {
+                    (idx as f32 / (count - 1) as f32).clamp(0.0, 1.0)
+                }
+            }
+            _ => return Task::none(),
+        };
+        scrollable::snap_to(
+            scrollable::Id::new(PREF_BODY_SCROLL_ID),
+            scrollable::RelativeOffset { x: 0.0, y: rel_y },
+        )
     }
 
     fn reconcile_routes_with_world_status(&mut self) {
@@ -639,6 +895,9 @@ impl SharlayanGuiApp {
                 if !any_world_running {
                     route.is_open = false;
                     route.status_label = "维护中".to_string();
+                } else {
+                    route.is_open = true;
+                    route.status_label = "开放".to_string();
                 }
             }
         }
@@ -753,6 +1012,11 @@ impl SharlayanGuiApp {
         self.active_rail = LoginRailItem::DaoyuQr;
         self.focus = FocusId::LoginRail(LoginRailItem::DaoyuQr);
         self.input_editing = false;
+        self.speed_limit_editing = false;
+        self.quit_hold_started_at = None;
+        self.pref_context_menu = None;
+        self.reinstall_modal = None;
+        self.custom_path_modal = None;
         self.consecutive_input_lefts = 0;
         let mut tasks = vec![unfocus_all_text_inputs()];
         if self.daoyu_challenge.is_none() || self.daoyu_expired {
@@ -764,10 +1028,7 @@ impl SharlayanGuiApp {
         Task::batch(tasks)
     }
 
-    fn complete_login_and_enter_dashboard(
-        &mut self,
-        session: SavedAuthSession,
-    ) -> Task<UiMessage> {
+    fn complete_login_and_enter_dashboard(&mut self, session: SavedAuthSession) -> Task<UiMessage> {
         self.stop_lan_session();
         self.cancel_local_push_if_any();
         self.daoyu_challenge = None;
@@ -794,8 +1055,16 @@ impl SharlayanGuiApp {
             FocusId::BottomTab(self.active_dashboard_tab)
         };
 
-        if matches!(self.action_state, BottomActionState::Error(_)) && self.client_root.is_some() {
+        if matches!(
+            self.action_state,
+            BottomActionState::DownloadError { .. } | BottomActionState::AssetMergeError
+        ) && self
+            .client_root
+            .as_deref()
+            .is_some_and(is_valid_cn_client_root)
+        {
             self.action_state = BottomActionState::CheckingVersion;
+            self.progress_bento = ProgressBentoState::Hidden;
             self.sanitize_dashboard_focus();
             return spawn_bootstrap_task(self.client_root.clone());
         }
@@ -812,8 +1081,14 @@ impl SharlayanGuiApp {
 
         let root = client_root.clone();
         let (tx, rx) = mpsc::channel::<PatchWorkerMsg>();
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        self.patch_paused_flag = Arc::clone(&pause_flag);
         self.patch_rx = Some(rx);
-        self.action_state = BottomActionState::CheckingVersion;
+        self.last_patch_ratio = 0.0;
+        self.last_patch_bytes = (0, 0);
+        self.last_stage_was_applying = false;
+        self.action_state = BottomActionState::CountingResources;
+        self.progress_bento = ProgressBentoState::ResourcesCounting;
         self.sanitize_dashboard_focus();
 
         thread::spawn(move || {
@@ -834,6 +1109,12 @@ impl SharlayanGuiApp {
                 &mut verify_index,
                 &mut |_| {},
                 move |stage| {
+                    // Cooperative pause gate strictly during `Downloading` (never during `Applying` hydration!)
+                    if matches!(stage, PatchStageProgress::Downloading { .. }) {
+                        while pause_flag.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                    }
                     let _ = tx_stage.send(PatchWorkerMsg::Stage(stage));
                 },
             );
@@ -861,14 +1142,459 @@ impl SharlayanGuiApp {
         });
     }
 
+    // ------------------------------------------------------------------------
+    // Preferences Context Menu Builders & Action Dispatch
+    // ------------------------------------------------------------------------
+
+    fn build_pref_context_menu(&self, kind: PrefContextMenuKind) -> PrefContextMenuModal {
+        let mut items = Vec::new();
+        let mut title = None;
+
+        match &kind {
+            PrefContextMenuKind::StorageLocation => {
+                let current_target = fs::canonicalize(self.effective_storage_path())
+                    .unwrap_or_else(|_| self.effective_storage_path());
+                let home_default = default_home_game_bin_path();
+                let home_canon =
+                    fs::canonicalize(&home_default).unwrap_or_else(|_| home_default.clone());
+                let mut any_checked = false;
+
+                let home_checked = current_target == home_canon;
+                if home_checked {
+                    any_checked = true;
+                }
+                items.push(PrefContextMenuItem {
+                    section_header_above: None,
+                    divider_above: false,
+                    label: "用户目录".to_string(),
+                    sublabel: statvfs_free_bytes(&home_default).map(|b| {
+                        format!("内置存储 (~/.sharlayan) · 可用 {}", format_free_space_gb(b))
+                    }),
+                    checked: home_checked,
+                    dangerous: false,
+                    action: ContextMenuAction::SelectStorageHomeDefault,
+                });
+
+                let partitions = discover_partition_volumes();
+                for (i, vol) in partitions.into_iter().enumerate() {
+                    let target_dir = vol.mount_path.join(".sharlayan/game_bin");
+                    let canon =
+                        fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
+                    let checked = !any_checked && current_target == canon;
+                    if checked {
+                        any_checked = true;
+                    }
+                    let short_mnt = shorten_path_for_pref(&vol.mount_path);
+                    let sub = match vol.free_bytes {
+                        Some(b) => Some(format!("{short_mnt} · 可用 {}", format_free_space_gb(b))),
+                        None => Some(short_mnt),
+                    };
+                    items.push(PrefContextMenuItem {
+                        section_header_above: if i == 0 {
+                            Some("分区".to_string())
+                        } else {
+                            None
+                        },
+                        divider_above: i == 0,
+                        label: vol.display_label.clone(),
+                        sublabel: sub,
+                        checked,
+                        dangerous: false,
+                        action: ContextMenuAction::SelectStoragePartition {
+                            mount_path: vol.mount_path,
+                            label: vol.display_label,
+                        },
+                    });
+                }
+
+                let externals = discover_external_cn_game_dirs();
+                for (i, (ext_label, ext_game_dir)) in externals.into_iter().enumerate() {
+                    let root_dir = normalize_client_root_candidate(&ext_game_dir);
+                    let canon = fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
+                    let checked = !any_checked && current_target == canon;
+                    if checked {
+                        any_checked = true;
+                    }
+                    items.push(PrefContextMenuItem {
+                        section_header_above: if i == 0 {
+                            Some("已检测客户端".to_string())
+                        } else {
+                            None
+                        },
+                        divider_above: i == 0,
+                        label: ext_label.clone(),
+                        sublabel: Some(shorten_path_for_pref(&root_dir)),
+                        checked,
+                        dangerous: false,
+                        action: ContextMenuAction::SelectStorageExternal {
+                            game_path: root_dir,
+                            label: ext_label,
+                        },
+                    });
+                }
+
+                items.push(PrefContextMenuItem {
+                    section_header_above: None,
+                    divider_above: true,
+                    label: "自定义...".to_string(),
+                    sublabel: if !any_checked {
+                        Some(shorten_path_for_pref(&self.effective_storage_path()))
+                    } else {
+                        None
+                    },
+                    checked: !any_checked,
+                    dangerous: false,
+                    action: ContextMenuAction::PickCustomStorageDirectory,
+                });
+            }
+
+            PrefContextMenuKind::StorageMigrationConfirm {
+                target_path,
+                target_label,
+            } => {
+                title = Some(format!("切换存储位置至 {target_label}"));
+                items.push(PrefContextMenuItem {
+                    section_header_above: None,
+                    divider_above: false,
+                    label: "迁移现有游戏文件".to_string(),
+                    sublabel: Some("将当前客户端资源移动到新位置".to_string()),
+                    checked: false,
+                    dangerous: false,
+                    action: ContextMenuAction::ConfirmMigrateExistingFiles {
+                        target_path: target_path.clone(),
+                    },
+                });
+                items.push(PrefContextMenuItem {
+                    section_header_above: None,
+                    divider_above: false,
+                    label: "仅切换路径并重新下载".to_string(),
+                    sublabel: Some("保留原位置文件不作改动".to_string()),
+                    checked: false,
+                    dangerous: false,
+                    action: ContextMenuAction::ConfirmSwitchWithoutMigration {
+                        target_path: target_path.clone(),
+                    },
+                });
+            }
+
+            PrefContextMenuKind::ProtonVersion => {
+                let current_pref = self
+                    .launcher_cfg
+                    .preferred_proton_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && *s != "自动");
+
+                items.push(PrefContextMenuItem {
+                    section_header_above: None,
+                    divider_above: false,
+                    label: "自动".to_string(),
+                    sublabel: discover_proton_with_preference(None)
+                        .map(|p| format!("当前默认: {}", p.proton_name)),
+                    checked: current_pref.is_none(),
+                    dangerous: false,
+                    action: ContextMenuAction::SelectProtonAuto,
+                });
+
+                for (i, inst) in discover_all_installed_protons().into_iter().enumerate() {
+                    let checked = current_pref == Some(inst.proton_name.as_str());
+                    items.push(PrefContextMenuItem {
+                        section_header_above: if i == 0 {
+                            Some("已安装版本".to_string())
+                        } else {
+                            None
+                        },
+                        divider_above: i == 0,
+                        label: inst.proton_name.clone(),
+                        sublabel: None,
+                        checked,
+                        dangerous: false,
+                        action: ContextMenuAction::SelectProtonNamed(inst.proton_name),
+                    });
+                }
+            }
+
+            PrefContextMenuKind::EntryDataCenter => {
+                for route in &self.routes {
+                    let area_id = route.effective_area_id().to_string();
+                    let checked = area_id == self.selected_area_id;
+                    items.push(PrefContextMenuItem {
+                        section_header_above: None,
+                        divider_above: false,
+                        label: route.name.clone(),
+                        sublabel: None,
+                        checked,
+                        dangerous: false,
+                        action: ContextMenuAction::SelectDataCenter(area_id),
+                    });
+                }
+            }
+
+            PrefContextMenuKind::GameRepair => {
+                items.push(PrefContextMenuItem {
+                    section_header_above: None,
+                    divider_above: false,
+                    label: "快速完整性校验".to_string(),
+                    sublabel: Some("约 2 秒校验全部文件大小与索引".to_string()),
+                    checked: false,
+                    dangerous: false,
+                    action: ContextMenuAction::RunFastVerify,
+                });
+                items.push(PrefContextMenuItem {
+                    section_header_above: None,
+                    divider_above: false,
+                    label: "完整资源修复".to_string(),
+                    sublabel: Some("全盘 MD5 校验并单文件修复异常资源".to_string()),
+                    checked: false,
+                    dangerous: false,
+                    action: ContextMenuAction::RunDeepRepair,
+                });
+                items.push(PrefContextMenuItem {
+                    section_header_above: None,
+                    divider_above: true,
+                    label: "重新安装游戏".to_string(),
+                    sublabel: None,
+                    checked: false,
+                    dangerous: true,
+                    action: ContextMenuAction::OpenReinstallModal,
+                });
+            }
+
+            PrefContextMenuKind::ControllerStyle => {
+                let current = self.controller_style();
+                for style in [
+                    ControllerPromptStyle::SteamDeck,
+                    ControllerPromptStyle::Xbox,
+                ] {
+                    items.push(PrefContextMenuItem {
+                        section_header_above: None,
+                        divider_above: false,
+                        label: style.display_label().to_string(),
+                        sublabel: None,
+                        checked: current == style,
+                        dangerous: false,
+                        action: ContextMenuAction::SelectControllerStyle(style),
+                    });
+                }
+            }
+        }
+
+        let focused_idx = items.iter().position(|it| it.checked).unwrap_or(0);
+        PrefContextMenuModal {
+            title,
+            items,
+            focused_idx,
+        }
+    }
+
+    fn handle_storage_target_choice(
+        &mut self,
+        raw_target: PathBuf,
+        target_label: String,
+    ) -> Task<UiMessage> {
+        let target = normalize_client_root_candidate(&raw_target);
+        let current = self.effective_storage_path();
+        let target_canon = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let current_canon = fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
+        if target_canon == current_canon {
+            return Task::none();
+        }
+
+        // A1 rule: if target already has an FFXIV CN client, link/switch immediately!
+        if is_valid_cn_client_root(&target) {
+            return self.commit_storage_target_switch(target);
+        }
+
+        // If current install exists and target is empty, ask whether to migrate or switch cleanly
+        if self
+            .client_root
+            .as_deref()
+            .is_some_and(is_valid_cn_client_root)
+        {
+            let modal =
+                self.build_pref_context_menu(PrefContextMenuKind::StorageMigrationConfirm {
+                    target_path: target,
+                    target_label,
+                });
+            self.pref_context_menu = Some(modal);
+            return Task::none();
+        }
+
+        self.commit_storage_target_switch(target)
+    }
+
+    fn commit_storage_target_switch(&mut self, target_root: PathBuf) -> Task<UiMessage> {
+        self.client_root = Some(target_root.clone());
+        self.launcher_cfg.game_root_path = Some(target_root.clone());
+        self.save_config();
+        self.refresh_storage_telemetry();
+        self.refresh_local_version_labels();
+
+        if is_valid_cn_client_root(&target_root) {
+            self.verify_banner = format!(
+                "✓ 已切换客户端目录至 {}，正在检查版本状态...",
+                shorten_path_for_pref(&target_root)
+            );
+            self.action_state = BottomActionState::CheckingVersion;
+            self.progress_bento = ProgressBentoState::Hidden;
+            self.sanitize_dashboard_focus();
+            spawn_bootstrap_task(Some(target_root))
+        } else {
+            self.verify_banner = format!(
+                "已将安装目标设为 {}，可返回新闻页安装游戏。",
+                shorten_path_for_pref(&target_root)
+            );
+            self.action_state = BottomActionState::AwaitInstall;
+            self.progress_bento = ProgressBentoState::AwaitDownload;
+            self.sanitize_dashboard_focus();
+            Task::none()
+        }
+    }
+
+    fn spawn_storage_migration_task(&mut self, target_root: PathBuf) -> Task<UiMessage> {
+        if self.storage_migrating {
+            return Task::none();
+        }
+        let Some(src_root) = self.client_root.clone() else {
+            return self.commit_storage_target_switch(target_root);
+        };
+        let target_short = shorten_path_for_pref(&target_root);
+        let (tx, rx) = mpsc::channel::<MigrationWorkerMsg>();
+        self.storage_migrating = true;
+        self.quit_hold_started_at = None;
+        self.migration_rx = Some(rx);
+        self.migration_progress = None;
+        self.migration_target_display = target_short.clone();
+        self.verify_banner = format!("正在将游戏资源迁移至 {target_short}，请勿关闭启动器...");
+        self.action_state = BottomActionState::Verifying;
+        self.sanitize_dashboard_focus();
+
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let res = migrate_client_directory_with_progress(
+                &src_root,
+                &target_root,
+                move |copied_bytes, total_bytes, bytes_per_sec| {
+                    let _ = tx_prog.send(MigrationWorkerMsg::Progress {
+                        copied_bytes,
+                        total_bytes,
+                        bytes_per_sec,
+                    });
+                },
+            );
+            let msg = match res {
+                Ok(()) => Ok((
+                    target_root.clone(),
+                    format!("✓ 已完成客户端文件迁移至 {}", target_root.display()),
+                )),
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(MigrationWorkerMsg::Finished(msg));
+        });
+
+        Task::none()
+    }
+
+    fn execute_context_menu_action(&mut self, action: ContextMenuAction) -> Task<UiMessage> {
+        self.pref_context_menu = None;
+        match action {
+            ContextMenuAction::SelectStorageHomeDefault => {
+                self.handle_storage_target_choice(default_home_game_bin_path(), "用户目录".into())
+            }
+            ContextMenuAction::SelectStoragePartition { mount_path, label } => {
+                self.handle_storage_target_choice(mount_path.join(".sharlayan/game_bin"), label)
+            }
+            ContextMenuAction::SelectStorageExternal { game_path, label } => {
+                self.handle_storage_target_choice(game_path, label)
+            }
+            ContextMenuAction::PickCustomStorageDirectory => {
+                let start_dir = self.effective_storage_path();
+                perform_blocking(
+                    move || try_pick_directory_native(Some(&start_dir)),
+                    UiMessage::NativeDirectoryPicked,
+                )
+            }
+            ContextMenuAction::ConfirmMigrateExistingFiles { target_path } => {
+                self.spawn_storage_migration_task(target_path)
+            }
+            ContextMenuAction::ConfirmSwitchWithoutMigration { target_path } => {
+                self.commit_storage_target_switch(target_path)
+            }
+            ContextMenuAction::SelectProtonAuto => {
+                self.launcher_cfg.preferred_proton_name = None;
+                self.save_config();
+                Task::none()
+            }
+            ContextMenuAction::SelectProtonNamed(name) => {
+                self.launcher_cfg.preferred_proton_name = Some(name);
+                self.save_config();
+                Task::none()
+            }
+            ContextMenuAction::SelectDataCenter(area_id) => {
+                self.update(UiMessage::SelectDataCenter(area_id))
+            }
+            ContextMenuAction::RunFastVerify => self.update(UiMessage::StartVerify {
+                deep_and_repair: false,
+            }),
+            ContextMenuAction::RunDeepRepair => self.update(UiMessage::StartVerify {
+                deep_and_repair: true,
+            }),
+            ContextMenuAction::OpenReinstallModal => {
+                self.update(UiMessage::OpenReinstallConfirmModal)
+            }
+            ContextMenuAction::SelectControllerStyle(style) => {
+                self.launcher_cfg.controller_prompt_style = Some(style);
+                self.save_config();
+                Task::none()
+            }
+        }
+    }
+
+    fn execute_reinstall_reset(&mut self) -> Task<UiMessage> {
+        let target = self.effective_storage_path();
+        // Safety guard: only delete files if `target` is Sharlayan's own managed `.sharlayan/game_bin`
+        // directory, NEVER an external launcher's shared game folder (`~/.xlcore_cn` etc.)!
+        let is_managed_game_bin = target.to_string_lossy().contains(".sharlayan/game_bin");
+
+        if is_managed_game_bin && target.exists() {
+            let game_sub = target.join("game");
+            let _ = if game_sub.is_dir() {
+                fs::remove_dir_all(&game_sub)
+            } else {
+                fs::remove_dir_all(&target)
+            };
+            let _ = fs::create_dir_all(&target);
+            self.verify_banner = "已清理受管客户端目录，切换至待安装状态。".to_string();
+        } else {
+            // For external linked directories, unlink back to managed `~/.sharlayan/game_bin` cleanly!
+            let home_bin = default_home_game_bin_path();
+            self.client_root = Some(home_bin.clone());
+            self.launcher_cfg.game_root_path = Some(home_bin);
+            self.save_config();
+            self.verify_banner =
+                "已解除外部客户端关联并重置为用户目录全新安装状态（外部原文件未删除）。"
+                    .to_string();
+        }
+
+        self.refresh_storage_telemetry();
+        self.refresh_local_version_labels();
+        self.pending_update_plan = None;
+        self.action_state = BottomActionState::AwaitInstall;
+        self.progress_bento = ProgressBentoState::AwaitDownload;
+        self.sanitize_dashboard_focus();
+        Task::none()
+    }
+
     fn subscription(&self) -> Subscription<UiMessage> {
         let gamepad_sub = Subscription::run(gamepad_and_tick_stream);
         let open_sub = window::open_events().map(UiMessage::WindowOpened);
         let resize_sub = window::resize_events().map(|(id, _)| UiMessage::QueryWindowScale(id));
-        let event_sub = if self.input_editing && self.is_wizard_input_focusable() {
+        let event_sub = if self.is_any_text_input_editing() {
             event::listen_with(map_runtime_event_editing)
         } else if self.screen == ScreenMode::Login {
             event::listen_with(map_runtime_event_login_nav)
+        } else if self.reinstall_modal.is_some() {
+            event::listen_with(map_runtime_event_reinstall_modal)
         } else {
             event::listen_with(map_runtime_event_dashboard_nav)
         };
@@ -880,7 +1606,7 @@ impl SharlayanGuiApp {
         match msg {
             UiMessage::Tick250ms => self.on_tick_250ms(),
             UiMessage::WindowOpened(id) => {
-                self.scale_sync_ticks_remaining = 8;
+                self.scale_sync_ticks_remaining = 16;
                 let metrics_task = query_window_metrics_task(id);
                 if self.is_fullscreen {
                     Task::batch([
@@ -892,7 +1618,7 @@ impl SharlayanGuiApp {
                 }
             }
             UiMessage::QueryWindowScale(id) => {
-                self.scale_sync_ticks_remaining = 6;
+                self.scale_sync_ticks_remaining = 12;
                 query_window_metrics_task(id)
             }
             UiMessage::WindowMetricsDetected {
@@ -923,7 +1649,7 @@ impl SharlayanGuiApp {
             }
             UiMessage::ToggleFullscreen => {
                 self.is_fullscreen = !self.is_fullscreen;
-                self.scale_sync_ticks_remaining = 6;
+                self.scale_sync_ticks_remaining = 12;
                 let target_mode = if self.is_fullscreen {
                     window::Mode::Fullscreen
                 } else {
@@ -942,9 +1668,7 @@ impl SharlayanGuiApp {
             // --- First-Run Disclaimer ---
             UiMessage::AcceptDisclaimer => {
                 self.launcher_cfg.disclaimer_accepted = true;
-                if let Some(ref cp) = self.launcher_cfg_path {
-                    let _ = self.launcher_cfg.save_to(cp);
-                }
+                self.save_config();
                 if self.saved_session.is_some() {
                     self.screen = ScreenMode::Dashboard;
                     self.focus = if self.can_launch_or_login() {
@@ -1021,8 +1745,9 @@ impl SharlayanGuiApp {
             }
             UiMessage::PointerClickedOutsideInput => {
                 self.input_editing = false;
+                self.speed_limit_editing = false;
                 self.consecutive_input_lefts = 0;
-                Task::none()
+                unfocus_all_text_inputs()
             }
             UiMessage::QuickTypeIntoInput(mut ch_str) => {
                 if self.is_wizard_input_focusable()
@@ -1032,8 +1757,8 @@ impl SharlayanGuiApp {
                     match self.wizard_step {
                         LocalWizardStep::AccountInput => self.local_account.push_str(&ch_str),
                         LocalWizardStep::PasswordInput => self.local_secret.push_str(&ch_str),
-                        LocalWizardStep::DaoyuPushConfirm
-                        | LocalWizardStep::BlockedRiskControl => {}
+                        LocalWizardStep::DaoyuPushConfirm | LocalWizardStep::BlockedRiskControl => {
+                        }
                     }
                     ch_str.zeroize();
                     self.local_error.clear();
@@ -1045,6 +1770,21 @@ impl SharlayanGuiApp {
                 Task::none()
             }
             UiMessage::CapturedArrowLeftInInput => {
+                if self.screen == ScreenMode::Dashboard && self.speed_limit_editing {
+                    if self.speed_limit_input.is_empty()
+                        || self.consecutive_input_lefts >= self.speed_limit_input.chars().count()
+                    {
+                        self.speed_limit_editing = false;
+                        self.consecutive_input_lefts = 0;
+                        self.focus = FocusId::PrefSidebar(self.active_pref_cat);
+                        return unfocus_all_text_inputs();
+                    }
+                    self.consecutive_input_lefts += 1;
+                    return Task::none();
+                }
+                if self.custom_path_modal.is_some() {
+                    return Task::none();
+                }
                 let char_len = self.current_wizard_input_char_len();
                 if char_len == 0 || self.consecutive_input_lefts >= char_len {
                     self.input_editing = false;
@@ -1056,6 +1796,15 @@ impl SharlayanGuiApp {
                 Task::none()
             }
             UiMessage::ExitInputEditingOrBack => {
+                if self.custom_path_modal.is_some() {
+                    self.custom_path_modal = None;
+                    return unfocus_all_text_inputs();
+                }
+                if self.speed_limit_editing {
+                    self.speed_limit_editing = false;
+                    self.consecutive_input_lefts = 0;
+                    return unfocus_all_text_inputs();
+                }
                 self.input_editing = false;
                 self.consecutive_input_lefts = 0;
                 let t_unfocus = unfocus_all_text_inputs();
@@ -1116,7 +1865,7 @@ impl SharlayanGuiApp {
                 Task::batch([unfocus_all_text_inputs(), submit_task])
             }
 
-            // --- Dashboard Bento News, Links & Worlds ---
+            // --- Dashboard Bento News, Progress Bento, Links & Worlds ---
             UiMessage::OpenExternalUrl(url) => {
                 let _ = open_external_url(&url);
                 Task::none()
@@ -1147,12 +1896,20 @@ impl SharlayanGuiApp {
                         .clamp(0, total.saturating_sub(1) as isize)
                         as usize;
                     self.selected_news_idx = next;
+                    if self.progress_bento.is_visible() && total > 1 {
+                        let rel_y = (next as f32 / (total - 1) as f32).clamp(0.0, 1.0);
+                        return scrollable::snap_to(
+                            scrollable::Id::new(NEWS_COMPACT_SCROLL_ID),
+                            scrollable::RelativeOffset { x: 0.0, y: rel_y },
+                        );
+                    }
                 }
                 Task::none()
             }
             UiMessage::HoverNewsCarousel => {
                 if self.screen == ScreenMode::Dashboard
                     && self.active_dashboard_tab == DashboardTab::News
+                    && !self.has_active_pref_overlay()
                 {
                     self.focus = FocusId::NewsCarousel;
                 }
@@ -1162,6 +1919,7 @@ impl SharlayanGuiApp {
                 if self.screen == ScreenMode::Dashboard
                     && self.active_dashboard_tab == DashboardTab::News
                     && !matches!(self.focus, FocusId::NewsQuickLink(_))
+                    && !self.has_active_pref_overlay()
                 {
                     self.focus = FocusId::NewsQuickLink(0);
                 }
@@ -1170,14 +1928,17 @@ impl SharlayanGuiApp {
             UiMessage::HoverQuickLink(idx) => {
                 if self.screen == ScreenMode::Dashboard
                     && self.active_dashboard_tab == DashboardTab::News
+                    && !self.has_active_pref_overlay()
                 {
-                    self.focus = FocusId::NewsQuickLink(idx.min(BENTO_QUICK_LINKS.len().saturating_sub(1)));
+                    self.focus =
+                        FocusId::NewsQuickLink(idx.min(BENTO_QUICK_LINKS.len().saturating_sub(1)));
                 }
                 Task::none()
             }
             UiMessage::HoverNewsRow(linear_idx) => {
                 if self.screen == ScreenMode::Dashboard
                     && self.active_dashboard_tab == DashboardTab::News
+                    && !self.has_active_pref_overlay()
                 {
                     let total = self.visible_news_total_count();
                     if total > 0 {
@@ -1187,44 +1948,61 @@ impl SharlayanGuiApp {
                 }
                 Task::none()
             }
-            UiMessage::SelectWorldAreaTab(idx) => {
-                if idx < self.world_groups.len() {
-                    self.active_world_area_idx = idx;
-                    if let Some(grp) = self.world_groups.get(idx) {
-                        if let Some(matched) = self
-                            .routes
-                            .iter()
-                            .find(|r| r.name == grp.area_name)
-                        {
-                            let area_id = matched.effective_area_id().to_string();
-                            return self.update(UiMessage::SelectDataCenter(area_id));
-                        }
+            UiMessage::HoverProgressBento => {
+                if self.screen == ScreenMode::Dashboard
+                    && self.active_dashboard_tab == DashboardTab::News
+                    && self.progress_bento.is_visible()
+                    && !self.has_active_pref_overlay()
+                {
+                    self.focus = FocusId::NewsProgressBento;
+                }
+                Task::none()
+            }
+            UiMessage::ProgressBentoActionPressed => self.on_progress_bento_action_pressed(),
+            UiMessage::RefreshDashboardData => spawn_bootstrap_task(
+                self.client_root
+                    .clone()
+                    .filter(|p| is_valid_cn_client_root(p)),
+            ),
+
+            // --- Floating Bottom Bar (`72:419`) & Hold-to-Quit ---
+            UiMessage::SelectDashboardTab(tab) => {
+                self.switch_dashboard_tab(tab);
+                unfocus_all_text_inputs()
+            }
+            UiMessage::PrevDashboardTab => {
+                self.switch_dashboard_tab(self.active_dashboard_tab.prev());
+                unfocus_all_text_inputs()
+            }
+            UiMessage::NextDashboardTab => {
+                self.switch_dashboard_tab(self.active_dashboard_tab.next());
+                unfocus_all_text_inputs()
+            }
+            UiMessage::HoverBottomQuit(inside) => {
+                self.quit_hovered = inside;
+                if inside && self.screen == ScreenMode::Dashboard && !self.has_active_pref_overlay()
+                {
+                    self.focus = FocusId::BottomQuit;
+                } else if !inside && self.focus != FocusId::BottomQuit {
+                    self.quit_hold_started_at = None;
+                }
+                Task::none()
+            }
+            UiMessage::QuitHoldStarted => {
+                if self.screen == ScreenMode::Dashboard
+                    && !self.has_active_pref_overlay()
+                    && !self.has_critical_background_task()
+                {
+                    self.focus = FocusId::BottomQuit;
+                    if self.quit_hold_started_at.is_none() {
+                        self.quit_hold_started_at = Some(Instant::now());
                     }
                 }
                 Task::none()
             }
-            UiMessage::RefreshDashboardData => spawn_bootstrap_task(self.client_root.clone()),
-
-            // --- Floating Bottom Bar (`72:419`) ---
-            UiMessage::SelectDashboardTab(tab) => {
-                self.switch_dashboard_tab(tab);
+            UiMessage::QuitHoldReleased => {
+                self.quit_hold_started_at = None;
                 Task::none()
-            }
-            UiMessage::PrevDashboardTab => {
-                self.switch_dashboard_tab(self.active_dashboard_tab.prev());
-                Task::none()
-            }
-            UiMessage::NextDashboardTab => {
-                self.switch_dashboard_tab(self.active_dashboard_tab.next());
-                Task::none()
-            }
-            UiMessage::QuitLauncherPressed => {
-                self.stop_lan_session();
-                self.cancel_local_push_if_any();
-                if let Ok(mut guard) = self.decision_sink.lock() {
-                    *guard = GuiExitDecision::QuitLauncher;
-                }
-                iced::exit()
             }
             UiMessage::ConfirmLogout => {
                 if let Some(ref sp) = self.session_path {
@@ -1238,49 +2016,268 @@ impl SharlayanGuiApp {
             UiMessage::SelectDataCenter(area_id) => {
                 self.selected_area_id = area_id.clone();
                 self.launcher_cfg.selected_area_id = Some(area_id);
-                if let Some(ref cp) = self.launcher_cfg_path {
-                    let _ = self.launcher_cfg.save_to(cp);
-                }
-                self.sync_world_tab_to_selected_area();
+                self.save_config();
                 self.sanitize_dashboard_focus();
                 Task::none()
             }
             UiMessage::StartGamePressed => self.on_start_game_pressed(),
 
-            // --- Settings & Verify (`pref` tab) ---
-            UiMessage::ToggleDarkMode => {
-                self.launcher_cfg.dark_mode = !self.launcher_cfg.dark_mode;
-                if let Some(ref cp) = self.launcher_cfg_path {
-                    let _ = self.launcher_cfg.save_to(cp);
+            // --- 4-Category Preferences (`165:5006`) ---
+            UiMessage::SelectPrefCategory(cat) => {
+                self.active_pref_cat = cat;
+                self.speed_limit_editing = false;
+                self.focus = FocusId::PrefSidebar(cat);
+                Task::batch([
+                    unfocus_all_text_inputs(),
+                    scrollable::snap_to(
+                        scrollable::Id::new(PREF_BODY_SCROLL_ID),
+                        scrollable::RelativeOffset { x: 0.0, y: 0.0 },
+                    ),
+                ])
+            }
+            UiMessage::HoverPrefItem(idx) => {
+                if self.screen == ScreenMode::Dashboard
+                    && self.active_dashboard_tab == DashboardTab::Pref
+                    && !self.has_active_pref_overlay()
+                {
+                    let max_items =
+                        pref_item_count_for_category(self.active_pref_cat, self.is_sdcard_target);
+                    if max_items > 0 {
+                        self.focus = FocusId::PrefItem(idx.min(max_items - 1));
+                    }
                 }
                 Task::none()
             }
+            UiMessage::OpenPrefContextMenu(kind) => {
+                if self.storage_migrating && matches!(kind, PrefContextMenuKind::StorageLocation) {
+                    return Task::none();
+                }
+                self.speed_limit_editing = false;
+                self.pref_context_menu = Some(self.build_pref_context_menu(kind));
+                unfocus_all_text_inputs()
+            }
+            UiMessage::HoverContextMenuItem(idx) => {
+                if let Some(ref mut modal) = self.pref_context_menu {
+                    if !modal.items.is_empty() {
+                        modal.focused_idx = idx.min(modal.items.len() - 1);
+                    }
+                }
+                Task::none()
+            }
+            UiMessage::ActivateContextMenuItem(idx) => {
+                let act_opt = self
+                    .pref_context_menu
+                    .as_ref()
+                    .and_then(|m| m.items.get(idx))
+                    .map(|it| it.action.clone());
+                if let Some(action) = act_opt {
+                    return self.execute_context_menu_action(action);
+                }
+                Task::none()
+            }
+            UiMessage::ClosePrefOverlay => {
+                self.pref_context_menu = None;
+                self.reinstall_modal = None;
+                self.custom_path_modal = None;
+                unfocus_all_text_inputs()
+            }
+            UiMessage::SpeedLimitInputChanged(raw) => {
+                let digits_only: String =
+                    raw.chars().filter(|c| c.is_ascii_digit()).take(8).collect();
+                let parsed = digits_only.parse::<u64>().unwrap_or(0);
+                self.speed_limit_input = if parsed == 0 {
+                    String::new()
+                } else {
+                    parsed.to_string()
+                };
+                self.launcher_cfg.download_speed_limit_kbps = parsed;
+                self.consecutive_input_lefts = 0;
+                self.save_config();
+                Task::none()
+            }
+            UiMessage::FocusSpeedLimitInput => {
+                self.focus = FocusId::PrefItem(0);
+                self.speed_limit_editing = true;
+                self.consecutive_input_lefts = 0;
+                open_steam_onscreen_keyboard();
+                focus_speed_limit_text_input()
+            }
+            UiMessage::ToggleSdcardDirectWrite => {
+                if self.is_sdcard_target {
+                    self.launcher_cfg.sdcard_direct_write = !self.launcher_cfg.sdcard_direct_write;
+                    self.save_config();
+                }
+                Task::none()
+            }
+            UiMessage::SelectWallpaperSlot(slot) => {
+                let clamped = slot.min(7);
+                self.focus = FocusId::PrefWallpaper(clamped);
+                if clamped == 0 {
+                    self.selected_wallpaper_slot = 0;
+                    self.launcher_cfg.wallpaper_key = None;
+                    self.save_config();
+                    return spawn_m_def_bg_task(
+                        self.client_root.clone(),
+                        self.launcher_cfg.compat_data_path.clone(),
+                        None,
+                    );
+                }
+                if let Some(item) = self.wallpaper_items.get(clamped - 1).cloned() {
+                    let key = wallpaper_key_for_item(&item);
+                    self.selected_wallpaper_slot = clamped;
+                    self.launcher_cfg.wallpaper_key = Some(key);
+                    self.save_config();
+                    return perform_blocking(
+                        move || {
+                            let bytes = load_or_fetch_wallpaper_item_bytes(&item).ok()?;
+                            Some(Box::new(LoadedWallpaperMicaBundle::build(bytes)))
+                        },
+                        UiMessage::MDefBackgroundLoaded,
+                    );
+                }
+                Task::none()
+            }
+            UiMessage::RepairProtonPrefixPressed => self.start_proton_prefix_repair_task(),
             UiMessage::StartVerify { deep_and_repair } => self.start_verify_task(deep_and_repair),
+            UiMessage::OpenReinstallConfirmModal => {
+                let mut rng = rand::thread_rng();
+                let seq = std::array::from_fn(|_| {
+                    let idx = rng.gen_range(0..ReinstallChallengeKey::ALL.len());
+                    ReinstallChallengeKey::ALL[idx]
+                });
+                self.pref_context_menu = None;
+                self.reinstall_modal = Some((seq, 0));
+                Task::none()
+            }
+            UiMessage::ReinstallKeyPressed(key) => {
+                if let Some((seq, ref mut matched_len)) = self.reinstall_modal {
+                    if seq.get(*matched_len) == Some(&key) {
+                        *matched_len += 1;
+                        if *matched_len >= 5 {
+                            self.reinstall_modal = None;
+                            return self.execute_reinstall_reset();
+                        }
+                    } else {
+                        *matched_len = 0;
+                    }
+                }
+                Task::none()
+            }
+            UiMessage::CustomStoragePathInputChanged(val) => {
+                if self.custom_path_modal.is_some() {
+                    self.custom_path_modal = Some(val);
+                }
+                Task::none()
+            }
+            UiMessage::SubmitCustomStoragePathModal => {
+                let Some(raw) = self.custom_path_modal.take() else {
+                    return Task::none();
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return unfocus_all_text_inputs();
+                }
+                let expanded = expand_tilde_path(trimmed);
+                let label = shorten_path_for_pref(&expanded);
+                let switch_task = self.handle_storage_target_choice(expanded, label);
+                Task::batch([unfocus_all_text_inputs(), switch_task])
+            }
 
             // --- Async Completions ---
             UiMessage::MDefBackgroundLoaded(opt_bundle) => {
                 if let Some(bundle) = opt_bundle {
                     let bundle = *bundle;
+                    let is_default_wp = self
+                        .launcher_cfg
+                        .wallpaper_key
+                        .as_deref()
+                        .map(|k| k.trim().is_empty() || k.eq_ignore_ascii_case("default"))
+                        .unwrap_or(true);
+                    if is_default_wp && self.wallpaper_thumbs[0].is_none() {
+                        self.wallpaper_thumbs[0] = render_wallpaper_thumb_handle(&bundle.raw_bytes);
+                    }
                     self.m_def_bg_image = Some(image::Handle::from_bytes(bundle.raw_bytes));
                     let lw = self.logical_viewport.width;
                     let lh = self.logical_viewport.height;
-                    let rebaked = if (lw - LOGICAL_WIDTH).abs() > 2.0
-                        || (lh - LOGICAL_HEIGHT).abs() > 2.0
-                    {
-                        bundle.source.as_ref().map(|s| s.bake_dashboard_set(lw, lh))
-                    } else {
-                        bundle.initial_set
-                    };
+                    let rebaked =
+                        if (lw - LOGICAL_WIDTH).abs() > 2.0 || (lh - LOGICAL_HEIGHT).abs() > 2.0 {
+                            bundle.source.as_ref().map(|s| s.bake_dashboard_set(lw, lh))
+                        } else {
+                            bundle.initial_set
+                        };
                     self.mica_wallpaper_src = bundle.source;
                     self.mica_dashboard_set = rebaked;
                 }
                 Task::none()
+            }
+            UiMessage::WallpaperThumbLoaded { slot_idx, bytes } => {
+                if slot_idx < 8 {
+                    if let Ok(raw) = bytes {
+                        self.wallpaper_thumbs[slot_idx] = render_wallpaper_thumb_handle(&raw)
+                            .or_else(|| Some(image::Handle::from_bytes(raw)));
+                    }
+                }
+                Task::none()
+            }
+            UiMessage::NativeDirectoryPicked(opt_dir) => {
+                if let Some(picked) = opt_dir {
+                    let label = shorten_path_for_pref(&picked);
+                    return self.handle_storage_target_choice(picked, label);
+                }
+                // Inside `gamescope` (or when desktop has neither `kdialog` nor `zenity`), open handheld modal!
+                if sharlayan_core::browser::is_gamescope_compositor()
+                    || (CommandProbe::no_desktop_dialog())
+                {
+                    let initial = self.effective_storage_path().to_string_lossy().to_string();
+                    self.custom_path_modal = Some(initial);
+                    open_steam_onscreen_keyboard();
+                    return focus_custom_path_text_input();
+                }
+                Task::none()
+            }
+            UiMessage::ProtonRepairFinished(res) => {
+                self.proton_repairing = false;
+                self.verify_banner = match res {
+                    Ok(msg) => msg,
+                    Err(err) => format!("兼容层修复失败: {err}"),
+                };
+                if matches!(self.action_state, BottomActionState::Verifying) {
+                    self.action_state = if self
+                        .client_root
+                        .as_deref()
+                        .is_some_and(is_valid_cn_client_root)
+                    {
+                        BottomActionState::Ready
+                    } else {
+                        BottomActionState::AwaitInstall
+                    };
+                }
+                self.sanitize_dashboard_focus();
+                Task::none()
+            }
+            UiMessage::StorageMigrationFinished(res) => {
+                self.storage_migrating = false;
+                self.migration_rx = None;
+                self.migration_progress = None;
+                match res {
+                    Ok((new_root, msg)) => {
+                        self.verify_banner = msg;
+                        self.commit_storage_target_switch(new_root)
+                    }
+                    Err(err) => {
+                        self.verify_banner = format!("迁移文件失败: {err}");
+                        self.action_state = BottomActionState::Ready;
+                        self.sanitize_dashboard_focus();
+                        Task::none()
+                    }
+                }
             }
             UiMessage::BootstrapLoaded {
                 routes,
                 feed,
                 update_plan,
             } => {
+                let mut extra_tasks = Vec::new();
                 if let Ok(r_list) = routes {
                     if !r_list.is_empty() {
                         self.routes = r_list;
@@ -1304,46 +2301,94 @@ impl SharlayanGuiApp {
                     self.topic_items = f.topics;
                     if !f.world_groups.is_empty() {
                         self.world_groups = f.world_groups;
-                        self.sync_world_tab_to_selected_area();
+                    }
+                    if !f.wallpapers.is_empty() {
+                        self.wallpaper_items = f.wallpapers.into_iter().take(7).collect();
+                        self.sync_selected_wallpaper_slot();
+                        for (i, wp) in self.wallpaper_items.iter().enumerate() {
+                            let slot = i + 1;
+                            if self.wallpaper_thumbs[slot].is_none() {
+                                let item_clone = wp.clone();
+                                extra_tasks.push(perform_blocking(
+                                    move || {
+                                        let bytes = load_or_fetch_wallpaper_item_bytes(&item_clone);
+                                        (slot, bytes)
+                                    },
+                                    |(slot_idx, bytes)| UiMessage::WallpaperThumbLoaded {
+                                        slot_idx,
+                                        bytes,
+                                    },
+                                ));
+                            }
+                        }
                     }
                 }
                 self.reconcile_routes_with_world_status();
-                match update_plan {
-                    Ok(plan) => {
-                        if !plan.local_display_version.trim().is_empty() {
-                            self.binary_version_label = plan.local_display_version.clone();
-                        }
-                        self.version_label = format!(
-                            "{} ({})",
-                            plan.local_display_version, plan.local_v3_version
-                        );
-                        if plan.is_up_to_date() {
-                            if !matches!(self.action_state, BottomActionState::Verifying) {
-                                let was_checking =
-                                    matches!(self.action_state, BottomActionState::CheckingVersion);
-                                self.action_state = BottomActionState::Ready;
-                                if was_checking
-                                    && self.screen == ScreenMode::Dashboard
-                                    && self.can_launch_or_login()
-                                    && self.focus == FocusId::BottomTab(DashboardTab::News)
-                                {
-                                    self.focus = FocusId::BottomStartGame;
-                                }
+
+                let has_client = self
+                    .client_root
+                    .as_deref()
+                    .is_some_and(is_valid_cn_client_root);
+                if has_client {
+                    match update_plan {
+                        Ok(plan) => {
+                            if !plan.local_display_version.trim().is_empty() {
+                                self.binary_version_label = plan.local_display_version.clone();
                             }
-                        } else {
-                            self.start_auto_patch_worker(plan);
+                            self.version_label = format!(
+                                "{} ({})",
+                                plan.local_display_version, plan.local_v3_version
+                            );
+                            if plan.is_up_to_date() {
+                                self.pending_update_plan = None;
+                                if !matches!(self.action_state, BottomActionState::Verifying) {
+                                    let was_checking = matches!(
+                                        self.action_state,
+                                        BottomActionState::CheckingVersion
+                                    );
+                                    self.action_state = BottomActionState::Ready;
+                                    self.progress_bento = ProgressBentoState::Hidden;
+                                    if was_checking
+                                        && self.screen == ScreenMode::Dashboard
+                                        && self.can_launch_or_login()
+                                        && self.focus == FocusId::BottomTab(DashboardTab::News)
+                                    {
+                                        self.focus = FocusId::BottomStartGame;
+                                    }
+                                }
+                            } else {
+                                let target_ver = plan
+                                    .steps
+                                    .last()
+                                    .map(|s| s.version_view.clone())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| plan.target_v3_version.clone());
+                                self.pending_update_plan = Some(plan);
+                                self.action_state = BottomActionState::AwaitPatch;
+                                self.progress_bento = ProgressBentoState::AwaitPatch {
+                                    target_version: target_ver,
+                                };
+                            }
+                        }
+                        Err(err) => {
+                            if matches!(self.action_state, BottomActionState::CheckingVersion) {
+                                self.action_state =
+                                    BottomActionState::DownloadError { is_install: false };
+                                self.progress_bento = ProgressBentoState::DownloadError {
+                                    ratio_0_to_1: 0.0,
+                                    reason: err,
+                                };
+                            }
                         }
                     }
-                    Err(err) => {
-                        if self.client_root.is_some()
-                            && matches!(self.action_state, BottomActionState::CheckingVersion)
-                        {
-                            self.action_state = BottomActionState::Error(err);
-                        }
-                    }
+                } else {
+                    self.action_state = BottomActionState::AwaitInstall;
+                    self.progress_bento = ProgressBentoState::AwaitDownload;
                 }
+
                 self.sanitize_dashboard_focus();
-                self.ensure_active_banner_image_task()
+                extra_tasks.push(self.ensure_active_banner_image_task());
+                Task::batch(extra_tasks)
             }
             UiMessage::BannerImageLoaded { banner_id, bytes } => {
                 if let Ok(raw) = bytes {
@@ -1368,7 +2413,8 @@ impl SharlayanGuiApp {
                     Err(err) => {
                         self.daoyu_scanned_pending_confirm = false;
                         self.daoyu_expired = true;
-                        self.daoyu_status_text = format!("二维码获取失败: {}", clean_cas_user_error(&err));
+                        self.daoyu_status_text =
+                            format!("二维码获取失败: {}", clean_cas_user_error(&err));
                     }
                 }
                 Task::none()
@@ -1385,7 +2431,8 @@ impl SharlayanGuiApp {
                         self.daoyu_scanned_pending_confirm = false;
                         self.daoyu_expired = true;
                         self.daoyu_challenge = None;
-                        self.daoyu_status_text = format!("二维码已失效 ({})", clean_cas_user_error(&msg));
+                        self.daoyu_status_text =
+                            format!("二维码已失效 ({})", clean_cas_user_error(&msg));
                         Task::none()
                     }
                     Ok(LoginPollOutcome::Authenticated { session, .. }) => {
@@ -1476,8 +2523,17 @@ impl SharlayanGuiApp {
                 }
             }
             UiMessage::AutoPatchStage(stage) => {
-                self.action_state = match stage {
-                    PatchStageProgress::Preparing { .. } => BottomActionState::CheckingVersion,
+                if self.patch_paused_flag.load(Ordering::Relaxed)
+                    && matches!(stage, PatchStageProgress::Downloading { .. })
+                {
+                    return Task::none();
+                }
+                match stage {
+                    PatchStageProgress::Preparing { .. } => {
+                        self.last_stage_was_applying = false;
+                        self.action_state = BottomActionState::CountingResources;
+                        self.progress_bento = ProgressBentoState::ResourcesCounting;
+                    }
                     PatchStageProgress::Downloading {
                         downloaded_bytes,
                         total_bytes,
@@ -1488,14 +2544,32 @@ impl SharlayanGuiApp {
                         } else {
                             0.0
                         };
-                        BottomActionState::Downloading {
+                        self.last_patch_ratio = ratio;
+                        self.last_patch_bytes = (downloaded_bytes, total_bytes);
+                        self.last_stage_was_applying = false;
+                        self.action_state = BottomActionState::Downloading {
                             ratio_0_to_1: ratio,
-                            status_text: format_patch_download_status(
+                            dock_text: format_narrow_dock_progress(
+                                "正在下载",
                                 downloaded_bytes,
                                 total_bytes,
                                 bytes_per_sec,
                             ),
-                        }
+                        };
+                        self.progress_bento = ProgressBentoState::Downloading {
+                            percent_text: format!("{:.0}%", (ratio * 100.0).floor()),
+                            ratio_0_to_1: ratio,
+                            bytes_and_speed: format_bento_bytes_and_speed(
+                                downloaded_bytes,
+                                total_bytes,
+                                bytes_per_sec,
+                            ),
+                            eta_text: format_bento_eta(
+                                downloaded_bytes,
+                                total_bytes,
+                                bytes_per_sec,
+                            ),
+                        };
                     }
                     PatchStageProgress::Applying {
                         processed_bytes,
@@ -1511,48 +2585,83 @@ impl SharlayanGuiApp {
                         } else {
                             0.0
                         };
-                        BottomActionState::ApplyingPatch {
+                        self.last_patch_ratio = ratio;
+                        self.last_patch_bytes = (processed_bytes, total_bytes);
+                        self.last_stage_was_applying = true;
+                        self.action_state = BottomActionState::ApplyingPatch {
                             ratio_0_to_1: ratio,
-                            status_text: format_patch_apply_status(
+                            dock_text: format_narrow_dock_progress(
+                                "资源整理",
                                 processed_bytes,
                                 total_bytes,
-                                files_done,
-                                files_total,
                                 bytes_per_sec,
                             ),
-                        }
+                        };
+                        let bytes_and_speed = if total_bytes > 0 {
+                            format_bento_bytes_and_speed(
+                                processed_bytes,
+                                total_bytes,
+                                bytes_per_sec,
+                            )
+                        } else {
+                            format!("已整理 {files_done} / {files_total} 个文件")
+                        };
+                        self.progress_bento = ProgressBentoState::AssetMerging {
+                            percent_text: format!("{:.0}%", (ratio * 100.0).floor()),
+                            ratio_0_to_1: ratio,
+                            bytes_and_speed,
+                            eta_text: format_bento_eta(processed_bytes, total_bytes, bytes_per_sec),
+                        };
                     }
-                };
+                }
                 self.sanitize_dashboard_focus();
                 Task::none()
             }
             UiMessage::AutoPatchFinished(res) => {
                 self.patch_rx = None;
+                self.patch_paused_flag.store(false, Ordering::Relaxed);
                 match res {
                     Ok((disp, v3)) => {
+                        self.pending_update_plan = None;
                         self.binary_version_label = disp.clone();
                         self.version_label = format!("{disp} ({v3})");
                         self.action_state = BottomActionState::Ready;
+                        self.progress_bento = ProgressBentoState::Hidden;
                         if self.screen == ScreenMode::Dashboard && self.can_launch_or_login() {
                             self.focus = FocusId::BottomStartGame;
                         }
                     }
                     Err(err) => {
-                        self.action_state = BottomActionState::Error(format!("更新中断: {err}"));
+                        if self.last_stage_was_applying {
+                            self.action_state = BottomActionState::AssetMergeError;
+                            self.progress_bento = ProgressBentoState::AssetMergedError {
+                                ratio_0_to_1: self.last_patch_ratio,
+                                reason: err,
+                            };
+                        } else {
+                            self.action_state =
+                                BottomActionState::DownloadError { is_install: false };
+                            self.progress_bento = ProgressBentoState::DownloadError {
+                                ratio_0_to_1: self.last_patch_ratio,
+                                reason: err,
+                            };
+                        }
                     }
                 }
                 self.sanitize_dashboard_focus();
                 Task::none()
             }
             UiMessage::VerifyFinished(res) => {
+                self.verify_running = false;
                 match res {
                     Ok(summary) => {
                         self.verify_banner = summary;
                         self.action_state = BottomActionState::Ready;
+                        self.progress_bento = ProgressBentoState::Hidden;
                     }
                     Err(err) => {
-                        self.verify_banner = format!("校验发现异常: {err}");
-                        self.action_state = BottomActionState::Error(err);
+                        self.verify_banner = format!("校验提示: {err}");
+                        self.action_state = BottomActionState::Ready;
                     }
                 }
                 self.sanitize_dashboard_focus();
@@ -1576,6 +2685,7 @@ impl SharlayanGuiApp {
                         let _ = SavedAuthSession::clear_private(sp);
                     }
                     self.saved_session = None;
+                    self.action_state = BottomActionState::Ready;
                     self.daoyu_expired = false;
                     self.daoyu_status_text =
                         format!("登录态已过期 ({})", clean_cas_user_error(&err));
@@ -1585,9 +2695,78 @@ impl SharlayanGuiApp {
         }
     }
 
+    fn sync_selected_wallpaper_slot(&mut self) {
+        let Some(configured_key) = self
+            .launcher_cfg
+            .wallpaper_key
+            .as_ref()
+            .filter(|k| !k.trim().is_empty() && !k.eq_ignore_ascii_case("default"))
+        else {
+            self.selected_wallpaper_slot = 0;
+            return;
+        };
+        if let Some(pos) = self
+            .wallpaper_items
+            .iter()
+            .position(|it| wallpaper_key_for_item(it).eq_ignore_ascii_case(configured_key))
+        {
+            self.selected_wallpaper_slot = pos + 1;
+        }
+    }
+
     fn on_tick_250ms(&mut self) -> Task<UiMessage> {
         let mut tasks = Vec::new();
         let now = Instant::now();
+
+        // 0. Check press-and-hold Quit Launcher timer (`900ms`), strictly locked during critical tasks
+        if self.has_critical_background_task() {
+            self.quit_hold_started_at = None;
+        } else if let Some(hold_t0) = self.quit_hold_started_at {
+            if now.duration_since(hold_t0) >= QUIT_HOLD_DURATION {
+                self.quit_hold_started_at = None;
+                self.stop_lan_session();
+                self.cancel_local_push_if_any();
+                if let Ok(mut guard) = self.decision_sink.lock() {
+                    *guard = GuiExitDecision::QuitLauncher;
+                }
+                return iced::exit();
+            }
+        }
+
+        if self.has_blocking_task_modal() {
+            self.modal_pulse_tick = self.modal_pulse_tick.wrapping_add(1);
+        }
+
+        // 0b. Poll background storage migration progress/completion channel
+        let mut mig_done: Option<Result<(PathBuf, String), String>> = None;
+        let mut latest_mig_prog: Option<(u64, u64, f64)> = None;
+        if let Some(ref rx) = self.migration_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    MigrationWorkerMsg::Progress {
+                        copied_bytes,
+                        total_bytes,
+                        bytes_per_sec,
+                    } => latest_mig_prog = Some((copied_bytes, total_bytes, bytes_per_sec)),
+                    MigrationWorkerMsg::Finished(res) => mig_done = Some(res),
+                }
+            }
+        }
+        if let Some((copied, total, bps)) = latest_mig_prog {
+            let ratio = if total > 0 {
+                (copied as f64 / total as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            self.migration_progress = Some((
+                ratio,
+                format_bento_bytes_and_speed(copied, total, bps),
+                format_bento_eta(copied, total, bps),
+            ));
+        }
+        if let Some(res) = mig_done {
+            tasks.push(self.update(UiMessage::StorageMigrationFinished(res)));
+        }
 
         if self.scale_sync_ticks_remaining > 0 {
             self.scale_sync_ticks_remaining -= 1;
@@ -1614,7 +2793,6 @@ impl SharlayanGuiApp {
 
         // 2. Login screen periodic logic (Daoyu QR poll, LAN v2 events, Local Push poll)
         if self.screen == ScreenMode::Login {
-            // 2a. Daoyu QR poll
             if self.active_rail == LoginRailItem::DaoyuQr
                 && !self.daoyu_expired
                 && !self.daoyu_poll_inflight
@@ -1644,7 +2822,6 @@ impl SharlayanGuiApp {
                 }
             }
 
-            // 2b. Handheld Wizard Daoyu 1-tap Push poll
             if self.active_rail == LoginRailItem::LocalHandheld
                 && self.wizard_step == LocalWizardStep::DaoyuPushConfirm
                 && !self.local_push_poll_inflight
@@ -1673,7 +2850,6 @@ impl SharlayanGuiApp {
                 }
             }
 
-            // 2c. Drain LAN Companion v2 events
             let mut lan_events = Vec::new();
             if let Some(ref handle) = self.lan_handle {
                 while let Ok(ev) = handle.rx.try_recv() {
@@ -1726,6 +2902,10 @@ impl SharlayanGuiApp {
     }
 
     fn on_gamepad_action(&mut self, act: GamepadAction) -> Task<UiMessage> {
+        if act == GamepadAction::ConfirmReleased {
+            self.quit_hold_started_at = None;
+            return Task::none();
+        }
         match self.screen {
             ScreenMode::GoodToKnow => match act {
                 GamepadAction::Confirm => self.update(UiMessage::AcceptDisclaimer),
@@ -1830,19 +3010,75 @@ impl SharlayanGuiApp {
     }
 
     fn on_dashboard_gamepad(&mut self, act: GamepadAction) -> Task<UiMessage> {
+        // 0. Non-dismissible blocking task modal locks all gamepad actions (including Quit/Tabs)
+        if self.has_blocking_task_modal() {
+            return Task::none();
+        }
+
+        // 1. 5-Key Reinstall Confirmation Modal intercepts all gamepad inputs
+        if self.reinstall_modal.is_some() {
+            if act == GamepadAction::Menu {
+                return self.update(UiMessage::ClosePrefOverlay);
+            }
+            for candidate in ReinstallChallengeKey::ALL {
+                if candidate.matches_gamepad(act) {
+                    return self.update(UiMessage::ReinstallKeyPressed(candidate));
+                }
+            }
+            return Task::none();
+        }
+
+        // 2. Custom Storage Path modal intercepts Back / Confirm
+        if self.custom_path_modal.is_some() {
+            return match act {
+                GamepadAction::Back | GamepadAction::Menu => {
+                    self.update(UiMessage::ClosePrefOverlay)
+                }
+                GamepadAction::Confirm => self.update(UiMessage::SubmitCustomStoragePathModal),
+                _ => Task::none(),
+            };
+        }
+
+        // 3. Preferences Context Menu intercepts D-Pad Up/Down, Confirm, Back
+        if let Some(ref mut modal) = self.pref_context_menu {
+            return match act {
+                GamepadAction::Move(FocusDir::Up) => {
+                    modal.focused_idx = modal.focused_idx.saturating_sub(1);
+                    Task::none()
+                }
+                GamepadAction::Move(FocusDir::Down) => {
+                    if !modal.items.is_empty() {
+                        modal.focused_idx = (modal.focused_idx + 1).min(modal.items.len() - 1);
+                    }
+                    Task::none()
+                }
+                GamepadAction::Confirm => {
+                    let idx = modal.focused_idx;
+                    self.update(UiMessage::ActivateContextMenuItem(idx))
+                }
+                GamepadAction::Back | GamepadAction::Menu => {
+                    self.update(UiMessage::ClosePrefOverlay)
+                }
+                _ => Task::none(),
+            };
+        }
+
+        // 4. Normal 3-Tab Dashboard navigation
         match act {
             GamepadAction::Move(dir) => {
-                let next = next_dashboard_focus(self.focus, dir, self.dashboard_focus_ctx());
+                let prev = self.focus;
+                let next = next_dashboard_focus(prev, dir, self.dashboard_focus_ctx());
+                if next != prev {
+                    self.quit_hold_started_at = None;
+                }
                 self.focus = next;
-                if let FocusId::WorldAreaTab(idx) = next {
-                    if let Some(route) = self.routes.get(idx) {
-                        let area_id = route.effective_area_id().to_string();
-                        if area_id != self.selected_area_id {
-                            return self.update(UiMessage::SelectDataCenter(area_id));
-                        }
-                    } else if idx < self.world_groups.len() {
-                        self.active_world_area_idx = idx;
+                if let FocusId::PrefSidebar(cat) = next {
+                    if cat != self.active_pref_cat {
+                        return self.update(UiMessage::SelectPrefCategory(cat));
                     }
+                }
+                if matches!(next, FocusId::PrefItem(_) | FocusId::PrefWallpaper(_)) {
+                    return self.snap_pref_body_for_focus();
                 }
                 Task::none()
             }
@@ -1867,16 +3103,20 @@ impl SharlayanGuiApp {
                 Task::none()
             }
             GamepadAction::Confirm => self.activate_focused_dashboard_element(),
+            GamepadAction::ConfirmReleased => {
+                self.quit_hold_started_at = None;
+                Task::none()
+            }
             GamepadAction::BumperLeft => self.update(UiMessage::PrevDashboardTab),
             GamepadAction::BumperRight => self.update(UiMessage::NextDashboardTab),
             GamepadAction::TriggerLeft => {
-                self.focus =
-                    bottom_bar_trigger_jump(self.focus, true, self.can_launch_or_login());
+                self.quit_hold_started_at = None;
+                self.focus = bottom_bar_trigger_jump(self.focus, true, self.can_launch_or_login());
                 Task::none()
             }
             GamepadAction::TriggerRight => {
-                self.focus =
-                    bottom_bar_trigger_jump(self.focus, false, self.can_launch_or_login());
+                self.quit_hold_started_at = None;
+                self.focus = bottom_bar_trigger_jump(self.focus, false, self.can_launch_or_login());
                 Task::none()
             }
             GamepadAction::ShortcutX => {
@@ -1888,7 +3128,12 @@ impl SharlayanGuiApp {
             }
             GamepadAction::ShortcutY => self.update(UiMessage::RefreshDashboardData),
             GamepadAction::Menu => self.update(UiMessage::SelectDashboardTab(DashboardTab::Pref)),
-            GamepadAction::Back => Task::none(),
+            GamepadAction::Back => {
+                if matches!(self.focus, FocusId::PrefItem(_) | FocusId::PrefWallpaper(_)) {
+                    self.focus = FocusId::PrefSidebar(self.active_pref_cat);
+                }
+                Task::none()
+            }
         }
     }
 
@@ -1910,32 +3155,156 @@ impl SharlayanGuiApp {
                 }
                 Task::none()
             }
-            FocusId::WorldAreaTab(idx) => {
-                if let Some(r) = self.routes.get(idx) {
-                    return self
-                        .update(UiMessage::SelectDataCenter(r.effective_area_id().to_string()));
-                }
-                self.update(UiMessage::SelectWorldAreaTab(idx))
-            }
-            FocusId::SettingsFastVerify => self.update(UiMessage::StartVerify {
-                deep_and_repair: false,
-            }),
-            FocusId::SettingsDeepRepair => self.update(UiMessage::StartVerify {
-                deep_and_repair: true,
-            }),
-            FocusId::SettingsToggleTheme => self.update(UiMessage::ToggleDarkMode),
-            FocusId::SettingsSecondaryLink(idx) => {
-                if let Some(&(_, url)) = SECONDARY_PORTAL_LINKS.get(idx) {
-                    return self.update(UiMessage::OpenExternalUrl(url.to_string()));
-                }
-                Task::none()
-            }
-            FocusId::SettingsLogout => self.update(UiMessage::ConfirmLogout),
-            FocusId::BottomQuit => self.update(UiMessage::QuitLauncherPressed),
+            FocusId::NewsProgressBento => self.update(UiMessage::ProgressBentoActionPressed),
+            FocusId::PrefSidebar(cat) => self.update(UiMessage::SelectPrefCategory(cat)),
+            FocusId::PrefWallpaper(slot) => self.update(UiMessage::SelectWallpaperSlot(slot)),
+            FocusId::PrefItem(idx) => self.activate_focused_pref_item(idx),
+            FocusId::BottomQuit => self.update(UiMessage::QuitHoldStarted),
             FocusId::BottomTab(tab) => self.update(UiMessage::SelectDashboardTab(tab)),
             FocusId::BottomStartGame => self.update(UiMessage::StartGamePressed),
             _ => Task::none(),
         }
+    }
+
+    fn activate_focused_pref_item(&mut self, idx: usize) -> Task<UiMessage> {
+        match self.active_pref_cat {
+            PrefCategory::GameAndEnv => match idx {
+                0 => self.update(UiMessage::OpenExternalUrl("https://i.sdo.com/".to_string())),
+                1 => {
+                    if self.saved_session.is_some() {
+                        self.update(UiMessage::ConfirmLogout)
+                    } else {
+                        self.enter_login_screen()
+                    }
+                }
+                2 => {
+                    if self.storage_migrating {
+                        Task::none()
+                    } else {
+                        self.update(UiMessage::OpenPrefContextMenu(
+                            PrefContextMenuKind::StorageLocation,
+                        ))
+                    }
+                }
+                3 => self.update(UiMessage::OpenPrefContextMenu(
+                    PrefContextMenuKind::ProtonVersion,
+                )),
+                4 => {
+                    if self.proton_repairing {
+                        Task::none()
+                    } else {
+                        self.update(UiMessage::RepairProtonPrefixPressed)
+                    }
+                }
+                5 => self.update(UiMessage::OpenPrefContextMenu(
+                    PrefContextMenuKind::EntryDataCenter,
+                )),
+                6 => self.update(UiMessage::OpenPrefContextMenu(
+                    PrefContextMenuKind::GameRepair,
+                )),
+                _ => Task::none(),
+            },
+            PrefCategory::NetworkAndUpdate => match idx {
+                0 => self.update(UiMessage::FocusSpeedLimitInput),
+                1 if self.is_sdcard_target => self.update(UiMessage::ToggleSdcardDirectWrite),
+                _ => Task::none(),
+            },
+            PrefCategory::Personalization => match idx {
+                0 => self.update(UiMessage::OpenPrefContextMenu(
+                    PrefContextMenuKind::ControllerStyle,
+                )),
+                _ => Task::none(),
+            },
+            PrefCategory::Information => {
+                let url = match idx {
+                    0 => "https://github.com/Astrian/sharlayan",
+                    1 => "https://github.com/Astrian/sharlayan/blob/main/README.md",
+                    2 => "https://github.com/Astrian/sharlayan/blob/main/LICENSE",
+                    3 => "https://ff.web.sdo.com/",
+                    4 => "https://ff14risingstones.web.sdo.com/pc/index.html#/post",
+                    5 => "https://ff.web.sdo.com/web8/index.html#/newstab/newscont/217463",
+                    6 => "https://space.bilibili.com/6655514",
+                    _ => return Task::none(),
+                };
+                self.update(UiMessage::OpenExternalUrl(url.to_string()))
+            }
+        }
+    }
+
+    fn on_progress_bento_action_pressed(&mut self) -> Task<UiMessage> {
+        match self.action_state {
+            BottomActionState::AwaitInstall => self.prompt_or_begin_install(),
+            BottomActionState::AwaitPatch => {
+                if let Some(plan) = self.pending_update_plan.clone() {
+                    self.start_auto_patch_worker(plan);
+                }
+                Task::none()
+            }
+            BottomActionState::Downloading { ratio_0_to_1, .. } => {
+                self.patch_paused_flag.store(true, Ordering::Relaxed);
+                let (dl, tot) = self.last_patch_bytes;
+                self.action_state = BottomActionState::DownloadPaused { is_install: false };
+                self.progress_bento = ProgressBentoState::DownloadPaused {
+                    percent_text: format!("{:.0}%", (ratio_0_to_1 * 100.0).floor()),
+                    ratio_0_to_1,
+                    bytes_text: format_bento_bytes_only(dl, tot),
+                };
+                self.sanitize_dashboard_focus();
+                Task::none()
+            }
+            BottomActionState::DownloadPaused { is_install: false } => {
+                self.patch_paused_flag.store(false, Ordering::Relaxed);
+                let (dl, tot) = self.last_patch_bytes;
+                let ratio = self.last_patch_ratio;
+                self.action_state = BottomActionState::Downloading {
+                    ratio_0_to_1: ratio,
+                    dock_text: "正在下载 - 恢复中".to_string(),
+                };
+                self.progress_bento = ProgressBentoState::Downloading {
+                    percent_text: format!("{:.0}%", (ratio * 100.0).floor()),
+                    ratio_0_to_1: ratio,
+                    bytes_and_speed: format_bento_bytes_only(dl, tot),
+                    eta_text: "正在恢复...".to_string(),
+                };
+                self.sanitize_dashboard_focus();
+                Task::none()
+            }
+            BottomActionState::DownloadPaused { is_install: true }
+            | BottomActionState::DownloadError { is_install: true } => {
+                self.prompt_or_begin_install()
+            }
+            BottomActionState::DownloadError { is_install: false }
+            | BottomActionState::AssetMergeError => {
+                if let Some(plan) = self.pending_update_plan.clone() {
+                    self.start_auto_patch_worker(plan);
+                    Task::none()
+                } else {
+                    self.action_state = BottomActionState::CheckingVersion;
+                    self.progress_bento = ProgressBentoState::ResourcesCounting;
+                    spawn_bootstrap_task(self.client_root.clone())
+                }
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn prompt_or_begin_install(&mut self) -> Task<UiMessage> {
+        if self
+            .client_root
+            .as_deref()
+            .is_some_and(is_valid_cn_client_root)
+        {
+            self.action_state = BottomActionState::CheckingVersion;
+            self.progress_bento = ProgressBentoState::Hidden;
+            return spawn_bootstrap_task(self.client_root.clone());
+        }
+        self.switch_dashboard_tab(DashboardTab::Pref);
+        self.active_pref_cat = PrefCategory::GameAndEnv;
+        self.focus = FocusId::PrefItem(2);
+        self.verify_banner = "请确认存储位置（或直接关联已安装的客户端目录）。".to_string();
+        self.pref_context_menu =
+            Some(self.build_pref_context_menu(PrefContextMenuKind::StorageLocation));
+        Task::none()
     }
 
     fn submit_local_wizard_step(&mut self) -> Task<UiMessage> {
@@ -2009,7 +3378,6 @@ impl SharlayanGuiApp {
                                         Ok(LocalPasswordStepOutcome::Authenticated(session))
                                     }
                                     Err(first_err) => {
-                                        // Retry exact-case static password if user has a 6-char lowercase static password
                                         if secret.chars().any(|c| c.is_ascii_lowercase()) {
                                             classify_primary_password_attempt(
                                                 &cas, &account, &secret, &area_id,
@@ -2022,9 +3390,9 @@ impl SharlayanGuiApp {
                                     }
                                 }
                             }
-                            _ => classify_primary_password_attempt(
-                                &cas, &account, &secret, &area_id,
-                            ),
+                            _ => {
+                                classify_primary_password_attempt(&cas, &account, &secret, &area_id)
+                            }
                         };
                         account.zeroize();
                         secret.zeroize();
@@ -2038,9 +3406,68 @@ impl SharlayanGuiApp {
         }
     }
 
+    fn start_proton_prefix_repair_task(&mut self) -> Task<UiMessage> {
+        if self.proton_repairing
+            || matches!(
+                self.action_state,
+                BottomActionState::Downloading { .. }
+                    | BottomActionState::ApplyingPatch { .. }
+                    | BottomActionState::Verifying
+                    | BottomActionState::Launching
+            )
+        {
+            return Task::none();
+        }
+        self.proton_repairing = true;
+
+        let compat_dir = self
+            .launcher_cfg
+            .compat_data_path
+            .clone()
+            .unwrap_or_else(|| {
+                env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".sharlayan/prefix")
+            });
+        let preferred_proton = self.launcher_cfg.preferred_proton_name.clone();
+        self.verify_banner = "正在初始化并修复 Proton 兼容层环境...".to_string();
+        self.action_state = BottomActionState::Verifying;
+        self.sanitize_dashboard_focus();
+
+        perform_blocking(
+            move || {
+                let Some(proton) = discover_proton_with_preference(preferred_proton.as_deref())
+                else {
+                    return Err("未在系统中找到可用的 Steam Proton 运行时".to_string());
+                };
+                fs::create_dir_all(&compat_dir)
+                    .map_err(|e| format!("无法创建兼容层目录 {}: {e}", compat_dir.display()))?;
+                // Run `wineboot -u` inside the prefix to repair registry/DLL symlinks while keeping user saves intact!
+                let status = proton
+                    .command_in_prefix(&compat_dir, "wineboot", &["-u"])
+                    .status()
+                    .map_err(|e| format!("调用 Proton ({}) 失败: {e}", proton.proton_name))?;
+                if status.success() {
+                    Ok(format!(
+                        "✓ 已使用 {} 完成兼容层修复（角色宏与界面存档已保留）",
+                        proton.proton_name
+                    ))
+                } else {
+                    Err(format!("wineboot 退出码异常: {status}"))
+                }
+            },
+            UiMessage::ProtonRepairFinished,
+        )
+    }
+
     fn start_verify_task(&mut self, deep_and_repair: bool) -> Task<UiMessage> {
-        let Some(ref client_root) = self.client_root else {
-            self.verify_banner = "未配置客户端目录，无法执行校验".to_string();
+        let Some(ref client_root) = self
+            .client_root
+            .clone()
+            .filter(|p| is_valid_cn_client_root(p))
+        else {
+            self.verify_banner = "当前存储位置尚未安装客户端，无法执行校验。".to_string();
             return Task::none();
         };
         if matches!(
@@ -2059,6 +3486,9 @@ impl SharlayanGuiApp {
         } else {
             "正在执行 2 秒快速元数据完整性校验..."
         };
+        self.verify_running = true;
+        self.verify_deep_mode = deep_and_repair;
+        self.quit_hold_started_at = None;
         self.verify_banner = label.to_string();
         self.action_state = BottomActionState::Verifying;
         self.sanitize_dashboard_focus();
@@ -2108,7 +3538,7 @@ impl SharlayanGuiApp {
                     ))
                 } else {
                     Err(format!(
-                        "发现 {} 个异常文件，请点击右侧「深度全量校验与单文件修复」",
+                        "发现 {} 个异常文件，可在「游戏资源修复」中选择「完整资源修复」",
                         report.issues.len()
                     ))
                 }
@@ -2118,16 +3548,22 @@ impl SharlayanGuiApp {
     }
 
     fn on_start_game_pressed(&mut self) -> Task<UiMessage> {
+        match self.action_state {
+            BottomActionState::AwaitInstall
+            | BottomActionState::AwaitPatch
+            | BottomActionState::DownloadPaused { .. }
+            | BottomActionState::DownloadError { .. }
+            | BottomActionState::AssetMergeError => {
+                return self.on_progress_bento_action_pressed();
+            }
+            BottomActionState::Ready => {}
+            _ => return Task::none(),
+        }
+
         let Some(saved) = self.saved_session.clone() else {
             return self.enter_login_screen();
         };
         if !self.selected_area_open() {
-            return Task::none();
-        }
-        if !matches!(
-            self.action_state,
-            BottomActionState::Ready | BottomActionState::Error(_)
-        ) {
             return Task::none();
         }
 
@@ -2163,6 +3599,7 @@ impl SharlayanGuiApp {
 
     fn view(&self) -> Element<'_, UiMessage> {
         let p = self.palette();
+        let controller_style = self.controller_style();
 
         let content: Element<'_, UiMessage> = match self.screen {
             ScreenMode::GoodToKnow => view_good_to_know(GoodToKnowProps {
@@ -2174,6 +3611,7 @@ impl SharlayanGuiApp {
 
             ScreenMode::Login => view_login(LoginViewProps {
                 palette: p,
+                controller_style,
                 base_sans_font: self.base_sans_font,
                 focus: self.focus,
                 active_rail: self.active_rail,
@@ -2207,25 +3645,30 @@ impl SharlayanGuiApp {
                     .map(|s| s.account_masked.as_str())
                     .unwrap_or("未登录");
 
-                let busy = matches!(
-                    self.action_state,
-                    BottomActionState::CheckingVersion
-                        | BottomActionState::Downloading { .. }
-                        | BottomActionState::ApplyingPatch { .. }
-                        | BottomActionState::Verifying
-                        | BottomActionState::Launching
-                );
-                let error_banner = match self.action_state {
-                    BottomActionState::Error(ref e) => Some(e.as_str()),
-                    _ => None,
+                let proton_label = self.proton_display_label();
+                let status_banner = if self.verify_banner.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.verify_banner.as_str())
                 };
 
+                // Hidden sentinel `text_input` so `unfocus_all_text_inputs()` always clears active OSK focus
+                let hidden_sentinel = container(
+                    text_input("", "")
+                        .id(text_input::Id::new(UNFOCUS_SENTINEL_ID))
+                        .width(Length::Fixed(0.0))
+                        .padding(0.0),
+                )
+                .width(Length::Fixed(0.0))
+                .height(Length::Fixed(0.0));
+
                 let foreground = column![
+                    hidden_sentinel,
                     view_upper_content(DashboardUpperProps {
                         palette: p,
+                        controller_style,
                         focus: self.focus,
                         active_tab: self.active_dashboard_tab,
-                        version_label: &self.version_label,
                         binary_version_label: &self.binary_version_label,
                         mica_set: self.mica_dashboard_set.as_ref(),
                         banners: &self.banners,
@@ -2234,25 +3677,42 @@ impl SharlayanGuiApp {
                         news_items: &self.news_items,
                         topic_items: &self.topic_items,
                         selected_news_idx: self.selected_news_idx,
+                        progress_bento: &self.progress_bento,
                         routes: &self.routes,
-                        selected_area_id: &self.selected_area_id,
                         world_groups: &self.world_groups,
-                        active_world_area_idx: self.active_world_area_idx,
-                        is_logged_in,
-                        account_masked,
-                        storage_summary: &self.storage_summary,
-                        verify_banner: &self.verify_banner,
-                        verify_or_patch_busy: busy,
-                        error_banner,
+                        pref: PreferencesTabProps {
+                            base_sans_font: self.base_sans_font,
+                            active_category: self.active_pref_cat,
+                            focus: self.focus,
+                            mica_set: self.mica_dashboard_set.as_ref(),
+                            is_logged_in,
+                            account_masked,
+                            storage_display_label: &self.storage_display_label,
+                            storage_free_space_footer: &self.storage_free_space_footer,
+                            storage_migrating: self.storage_migrating,
+                            is_sdcard_target: self.is_sdcard_target,
+                            sdcard_direct_write: self.launcher_cfg.sdcard_direct_write,
+                            speed_limit_input: &self.speed_limit_input,
+                            speed_limit_editing: self.speed_limit_editing,
+                            proton_display_label: proton_label,
+                            proton_repairing: self.proton_repairing,
+                            selected_dc_name: self.selected_area_name(),
+                            controller_style,
+                            wallpaper_thumbs: &self.wallpaper_thumbs,
+                            selected_wallpaper_slot: self.selected_wallpaper_slot,
+                            status_banner,
+                        },
                     }),
                     view_bottom_bar(BottomBarProps {
                         palette: p,
+                        controller_style,
                         focus: self.focus,
                         active_tab: self.active_dashboard_tab,
                         dc_indicator: self.dc_overall_indicator(),
                         is_logged_in,
                         account_masked,
                         selected_area_open: self.selected_area_open(),
+                        quit_locked: self.has_critical_background_task(),
                         action_state: &self.action_state,
                         bottom_bar_mica: self.mica_dashboard_set.as_ref().map(|m| &m.bottom_bar),
                     }),
@@ -2261,20 +3721,104 @@ impl SharlayanGuiApp {
                 .width(Length::Fill)
                 .height(Length::Fill);
 
+                let mut root_stack = stack![].width(Length::Fill).height(Length::Fill);
+
                 if let Some(bg_handle) = self.m_def_bg_image.as_ref().filter(|_| !p.is_dark) {
-                    stack![
+                    root_stack = root_stack.push(
                         image(bg_handle.clone())
                             .width(Length::Fill)
                             .height(Length::Fill)
                             .content_fit(ContentFit::Cover),
-                        foreground,
-                    ]
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-                } else {
-                    foreground.into()
+                    );
                 }
+                root_stack = root_stack.push(foreground);
+
+                // Floating Hold-to-Quit tooltip (`147:2887`) when Quit button is focused/hovered/held
+                let show_quit_tooltip = !self.has_active_pref_overlay()
+                    && !self.has_critical_background_task()
+                    && (self.focus == FocusId::BottomQuit
+                        || self.quit_hovered
+                        || self.quit_hold_started_at.is_some());
+                if show_quit_tooltip {
+                    let hold_ratio = self.quit_hold_started_at.map(|t0| {
+                        (t0.elapsed().as_secs_f32() / QUIT_HOLD_DURATION.as_secs_f32())
+                            .clamp(0.0, 1.0)
+                    });
+                    root_stack =
+                        root_stack.push(view_quit_hold_tooltip(controller_style, hold_ratio));
+                }
+
+                // Floating Preferences Modal Overlays
+                if let Some(ref menu_modal) = self.pref_context_menu {
+                    root_stack = root_stack.push(view_pref_context_menu_overlay(menu_modal, p));
+                }
+                if let Some((ref seq, matched_len)) = self.reinstall_modal {
+                    root_stack = root_stack.push(view_reinstall_confirm_modal(
+                        seq,
+                        matched_len,
+                        controller_style,
+                        p,
+                    ));
+                }
+                if let Some(ref custom_val) = self.custom_path_modal {
+                    root_stack =
+                        root_stack.push(view_custom_storage_path_modal(custom_val.as_str(), p));
+                }
+                if self.has_blocking_task_modal() {
+                    let pulse_phase = (self.modal_pulse_tick as f32) * 0.08;
+                    let (title, detail, ratio, left_txt, right_txt) = if self.storage_migrating {
+                        let detail = format!("目标位置：{}", self.migration_target_display);
+                        match self.migration_progress {
+                            Some((r, ref l, ref rt)) => {
+                                ("正在迁移游戏文件", detail, Some(r), l.clone(), rt.clone())
+                            }
+                            None => (
+                                "正在迁移游戏文件",
+                                detail,
+                                None,
+                                "正在统计待迁移文件...".to_string(),
+                                String::new(),
+                            ),
+                        }
+                    } else if self.proton_repairing {
+                        (
+                            "正在修复 Proton 兼容层",
+                            "正在重新初始化兼容层环境，角色宏与界面存档将被完整保留。".to_string(),
+                            None,
+                            "请稍候...".to_string(),
+                            String::new(),
+                        )
+                    } else if self.verify_deep_mode {
+                        (
+                            "正在修复游戏资源",
+                            "正在执行全盘 MD5 深度校验并自动修复受损或缺失文件。".to_string(),
+                            None,
+                            "请稍候...".to_string(),
+                            String::new(),
+                        )
+                    } else {
+                        (
+                            "正在校验游戏完整性",
+                            "正在执行快速元数据完整性校验...".to_string(),
+                            None,
+                            "请稍候...".to_string(),
+                            String::new(),
+                        )
+                    };
+                    root_stack = root_stack.push(view_blocking_task_modal(
+                        BlockingTaskModalProps {
+                            title,
+                            detail,
+                            ratio_0_to_1: ratio,
+                            progress_left: left_txt,
+                            progress_right: right_txt,
+                            pulse_phase,
+                        },
+                        p,
+                    ));
+                }
+
+                root_stack.into()
             }
         };
 
@@ -2287,8 +3831,275 @@ impl SharlayanGuiApp {
 }
 
 // ============================================================================
-// Helper Classifiers, Background Streams & Async Task Builders
+// Formatting, Storage Helpers, Background Streams & Async Task Builders
 // ============================================================================
+
+struct CommandProbe;
+impl CommandProbe {
+    fn no_desktop_dialog() -> bool {
+        !Path::new("/usr/bin/kdialog").is_file() && !Path::new("/usr/bin/zenity").is_file()
+    }
+}
+
+fn normalize_client_root_candidate(path: &Path) -> PathBuf {
+    if (path.join("ffxiv_dx11.exe").is_file() || path.join("ffxivgame.ver").is_file())
+        && path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("game"))
+    {
+        if let Some(parent) = path.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    path.to_path_buf()
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn shorten_path_for_pref(path: &Path) -> String {
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    let s = path.display().to_string();
+    if s.chars().count() <= 28 {
+        s
+    } else {
+        let tail: String = s
+            .chars()
+            .rev()
+            .take(25)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{tail}")
+    }
+}
+
+fn migrate_client_directory_with_progress<F>(
+    src_root: &Path,
+    dst_root: &Path,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u64, f64),
+{
+    fs::create_dir_all(dst_root)
+        .map_err(|e| format!("创建目标目录 {} 失败: {e}", dst_root.display()))?;
+
+    let mut total_bytes = 0u64;
+    for sub in ["game", "boot", "sdo"] {
+        let s = src_root.join(sub);
+        if s.exists() {
+            total_bytes = total_bytes.saturating_add(dir_total_bytes(&s));
+        }
+    }
+
+    let mut copied_bytes = 0u64;
+    let started = Instant::now();
+    let mut last_emit = Instant::now();
+    on_progress(0, total_bytes, 0.0);
+
+    for sub in ["game", "boot", "sdo"] {
+        let s = src_root.join(sub);
+        if !s.exists() {
+            continue;
+        }
+        let d = dst_root.join(sub);
+        if fs::rename(&s, &d).is_ok() {
+            copied_bytes = copied_bytes.saturating_add(dir_total_bytes(&d));
+            let bps = copied_bytes as f64 / started.elapsed().as_secs_f64().max(0.001);
+            on_progress(copied_bytes, total_bytes, bps);
+            continue;
+        }
+        copy_dir_recursive_with_progress(
+            &s,
+            &d,
+            total_bytes,
+            &mut copied_bytes,
+            started,
+            &mut last_emit,
+            &mut on_progress,
+        )?;
+        let _ = fs::remove_dir_all(&s);
+    }
+    let bps = copied_bytes as f64 / started.elapsed().as_secs_f64().max(0.001);
+    on_progress(
+        total_bytes.max(copied_bytes),
+        total_bytes.max(copied_bytes),
+        bps,
+    );
+    Ok(())
+}
+
+fn dir_total_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in rd.flatten() {
+        sum = sum.saturating_add(dir_total_bytes(&entry.path()));
+    }
+    sum
+}
+
+fn copy_dir_recursive_with_progress<F>(
+    src: &Path,
+    dst: &Path,
+    total_bytes: u64,
+    copied_bytes: &mut u64,
+    started: Instant,
+    last_emit: &mut Instant,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u64, f64),
+{
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("direntry: {e}"))?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let ft = entry.file_type().map_err(|e| format!("filetype: {e}"))?;
+        if ft.is_dir() {
+            copy_dir_recursive_with_progress(
+                &sp,
+                &dp,
+                total_bytes,
+                copied_bytes,
+                started,
+                last_emit,
+                on_progress,
+            )?;
+        } else if ft.is_file() {
+            let mut reader = File::open(&sp).map_err(|e| format!("open {}: {e}", sp.display()))?;
+            let mut writer =
+                File::create(&dp).map_err(|e| format!("create {}: {e}", dp.display()))?;
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("read {}: {e}", sp.display()))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("write {}: {e}", dp.display()))?;
+                *copied_bytes = copied_bytes.saturating_add(n as u64);
+                if last_emit.elapsed() >= Duration::from_millis(150) {
+                    *last_emit = Instant::now();
+                    let bps = *copied_bytes as f64 / started.elapsed().as_secs_f64().max(0.001);
+                    on_progress(*copied_bytes, total_bytes, bps);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Formats narrow `174 × 60` Dock progress text (`72:400` `"正在下载 - 约 12m"` / `145:2637` `"资源整理 - 约 2m"`).
+fn format_narrow_dock_progress(
+    stage_prefix: &str,
+    done_bytes: u64,
+    total_bytes: u64,
+    bytes_per_sec: f64,
+) -> String {
+    let clamped = done_bytes.min(total_bytes);
+    if total_bytes > clamped && bytes_per_sec > 1024.0 {
+        let rem_secs = (((total_bytes - clamped) as f64) / bytes_per_sec).ceil() as u64;
+        let short_eta = if rem_secs >= 3600 {
+            let h = (rem_secs + 1800) / 3600;
+            format!("{h}h")
+        } else if rem_secs >= 60 {
+            let m = (rem_secs + 30) / 60;
+            format!("{m}m")
+        } else {
+            format!("{}s", rem_secs.max(1))
+        };
+        format!("{stage_prefix} - 约 {short_eta}")
+    } else if total_bytes > 0 {
+        let pct = ((clamped as f64 / total_bytes as f64) * 100.0).floor() as u64;
+        format!("{stage_prefix} - {pct}%")
+    } else {
+        stage_prefix.to_string()
+    }
+}
+
+fn format_bento_bytes_only(done_bytes: u64, total_bytes: u64) -> String {
+    const MIB: f64 = (1024 * 1024) as f64;
+    const GIB: f64 = (1024 * 1024 * 1024) as f64;
+    let clamped = if total_bytes > 0 {
+        done_bytes.min(total_bytes)
+    } else {
+        done_bytes
+    };
+    if total_bytes >= 1024 * 1024 * 1024 {
+        format!(
+            "{:.1} GB / {:.1} GB",
+            clamped as f64 / GIB,
+            total_bytes as f64 / GIB
+        )
+    } else if total_bytes > 0 {
+        format!(
+            "{:.0} MB / {:.0} MB",
+            clamped as f64 / MIB,
+            total_bytes as f64 / MIB
+        )
+    } else {
+        format!("{:.1} MB", clamped as f64 / MIB)
+    }
+}
+
+fn format_bento_bytes_and_speed(done_bytes: u64, total_bytes: u64, bytes_per_sec: f64) -> String {
+    let size_str = format_bento_bytes_only(done_bytes, total_bytes);
+    if bytes_per_sec >= 1024.0 * 1024.0 {
+        format!("{size_str} ({:.1} MB/s)", bytes_per_sec / (1024.0 * 1024.0))
+    } else if bytes_per_sec > 1024.0 {
+        format!("{size_str} ({:.0} KB/s)", bytes_per_sec / 1024.0)
+    } else {
+        size_str
+    }
+}
+
+fn format_bento_eta(done_bytes: u64, total_bytes: u64, bytes_per_sec: f64) -> String {
+    let clamped = done_bytes.min(total_bytes);
+    if total_bytes > clamped && bytes_per_sec > 1024.0 {
+        let rem_secs = (((total_bytes - clamped) as f64) / bytes_per_sec).ceil() as u64;
+        let h = rem_secs / 3600;
+        let m = (rem_secs % 3600) / 60;
+        let s = rem_secs % 60;
+        if h > 0 {
+            format!("预计剩余 {h}h{m:02}m")
+        } else if m > 0 {
+            format!("预计剩余 {m}m{s:02}s")
+        } else {
+            format!("预计剩余 {s}s")
+        }
+    } else {
+        String::new()
+    }
+}
 
 fn classify_primary_password_attempt(
     cas: &SdoCasClient,
@@ -2381,6 +4192,46 @@ fn map_runtime_event_editing(
     }
 }
 
+fn map_runtime_event_reinstall_modal(
+    event: Event,
+    status: event::Status,
+    _window: window::Id,
+) -> Option<UiMessage> {
+    if status != event::Status::Ignored {
+        return None;
+    }
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event else {
+        return None;
+    };
+    match key {
+        Key::Named(Named::Escape | Named::F1) => Some(UiMessage::ClosePrefOverlay),
+        Key::Named(Named::ArrowUp) => Some(UiMessage::ReinstallKeyPressed(
+            ReinstallChallengeKey::DpadUp,
+        )),
+        Key::Named(Named::ArrowDown) => Some(UiMessage::ReinstallKeyPressed(
+            ReinstallChallengeKey::DpadDown,
+        )),
+        Key::Named(Named::ArrowLeft) => Some(UiMessage::ReinstallKeyPressed(
+            ReinstallChallengeKey::DpadLeft,
+        )),
+        Key::Named(Named::ArrowRight) => Some(UiMessage::ReinstallKeyPressed(
+            ReinstallChallengeKey::DpadRight,
+        )),
+        Key::Named(Named::Enter | Named::Space) => {
+            Some(UiMessage::ReinstallKeyPressed(ReinstallChallengeKey::A))
+        }
+        Key::Character(ref c) => match c.as_str() {
+            "a" | "A" => Some(UiMessage::ReinstallKeyPressed(ReinstallChallengeKey::A)),
+            "b" | "B" => Some(UiMessage::ReinstallKeyPressed(ReinstallChallengeKey::B)),
+            "x" | "X" => Some(UiMessage::ReinstallKeyPressed(ReinstallChallengeKey::X)),
+            "y" | "Y" => Some(UiMessage::ReinstallKeyPressed(ReinstallChallengeKey::Y)),
+            "m" | "M" => Some(UiMessage::ClosePrefOverlay),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn map_runtime_event_login_nav(
     event: Event,
     status: event::Status,
@@ -2443,6 +4294,13 @@ fn map_runtime_event_dashboard_nav(
     status: event::Status,
     _window: window::Id,
 ) -> Option<UiMessage> {
+    if let Event::Keyboard(keyboard::Event::KeyReleased {
+        key: Key::Named(Named::Enter | Named::Space),
+        ..
+    }) = event
+    {
+        return Some(UiMessage::Gamepad(GamepadAction::ConfirmReleased));
+    }
     if status != event::Status::Ignored {
         return None;
     }
@@ -2477,9 +4335,7 @@ fn map_runtime_event_dashboard_nav(
                 FocusDir::Right
             },
         ))),
-        Key::Named(Named::Enter | Named::Space) => {
-            Some(UiMessage::Gamepad(GamepadAction::Confirm))
-        }
+        Key::Named(Named::Enter | Named::Space) => Some(UiMessage::Gamepad(GamepadAction::Confirm)),
         Key::Named(Named::Escape) => Some(UiMessage::Gamepad(GamepadAction::Back)),
         Key::Named(Named::PageUp) => Some(UiMessage::Gamepad(GamepadAction::BumperLeft)),
         Key::Named(Named::PageDown) => Some(UiMessage::Gamepad(GamepadAction::BumperRight)),
@@ -2515,7 +4371,7 @@ fn gamepad_and_tick_stream() -> impl iced::futures::Stream<Item = UiMessage> {
                     let _ = output.try_send(UiMessage::Gamepad(act));
                 }
                 let now = Instant::now();
-                if now.duration_since(last_tick) >= Duration::from_millis(250) {
+                if now.duration_since(last_tick) >= Duration::from_millis(80) {
                     last_tick = now;
                     if let Err(e) = output.try_send(UiMessage::Tick250ms) {
                         if e.is_disconnected() {
@@ -2566,6 +4422,19 @@ fn spawn_m_def_bg_task(
             Some(Box::new(LoadedWallpaperMicaBundle::build(bytes)))
         },
         UiMessage::MDefBackgroundLoaded,
+    )
+}
+
+fn spawn_default_m_def_thumb_task(
+    client_root: Option<PathBuf>,
+    compat_data: Option<PathBuf>,
+) -> Task<UiMessage> {
+    perform_blocking(
+        move || {
+            load_or_fetch_m_def_background(client_root.as_deref(), compat_data.as_deref())
+                .ok_or_else(|| "m_def.jpg unavailable".to_string())
+        },
+        |bytes| UiMessage::WallpaperThumbLoaded { slot_idx: 0, bytes },
     )
 }
 
@@ -2650,11 +4519,15 @@ fn default_fallback_routes() -> Vec<DataCenterRoute> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sharlayan_cn::news::SECONDARY_PORTAL_LINKS;
 
     #[test]
     fn computes_dc_overall_indicator_green_yellow_red() {
         let mut routes = default_fallback_routes();
-        assert_eq!(compute_dc_overall_indicator(&routes), DcOverallIndicator::Green);
+        assert_eq!(
+            compute_dc_overall_indicator(&routes),
+            DcOverallIndicator::Green
+        );
 
         routes[1].is_open = false;
         assert_eq!(
@@ -2665,14 +4538,23 @@ mod tests {
         for r in &mut routes {
             r.is_open = false;
         }
-        assert_eq!(compute_dc_overall_indicator(&routes), DcOverallIndicator::Red);
+        assert_eq!(
+            compute_dc_overall_indicator(&routes),
+            DcOverallIndicator::Red
+        );
     }
 
     #[test]
     fn classifies_risk_control_vs_regular_password_errors() {
-        assert!(is_cas_risk_control_error("异地登录触发风控 (code=-105, type=1)"));
-        assert!(is_cas_risk_control_error("需要图形验证码 (code=-101, type=1)"));
-        assert!(!is_cas_risk_control_error("密码错误，请重新输入 (code=-10515003, type=1)"));
+        assert!(is_cas_risk_control_error(
+            "异地登录触发风控 (code=-105, type=1)"
+        ));
+        assert!(is_cas_risk_control_error(
+            "需要图形验证码 (code=-101, type=1)"
+        ));
+        assert!(!is_cas_risk_control_error(
+            "密码错误，请重新输入 (code=-10515003, type=1)"
+        ));
         assert_eq!(
             clean_cas_user_error("密码错误，请重新输入 (code=-10515003, type=1)"),
             "密码错误，请重新输入"
@@ -2711,7 +4593,6 @@ mod tests {
     fn login_runtime_event_mappers_preserve_left_escape_and_touch_focus() {
         let win = window::Id::unique();
 
-        // 1. Touch inside input box on Login immediately focuses input (`outline-2`)
         let touch_ev = Event::Touch(touch::Event::FingerPressed {
             id: touch::Finger(1),
             position: iced::Point::new(520.0, 136.0),
@@ -2721,7 +4602,6 @@ mod tests {
             Some(UiMessage::PointerFocusedInput)
         ));
 
-        // 2. ArrowLeft while editing (`Status::Captured` by text_input) emits CapturedArrowLeftInInput
         let left_ev = Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(Named::ArrowLeft),
             modified_key: Key::Named(Named::ArrowLeft),
@@ -2739,7 +4619,6 @@ mod tests {
             Some(UiMessage::Gamepad(GamepadAction::Move(FocusDir::Left)))
         ));
 
-        // 3. Escape while editing (`Status::Captured`) still exits input editing cleanly
         let esc_ev = Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(Named::Escape),
             modified_key: Key::Named(Named::Escape),
@@ -2755,38 +4634,48 @@ mod tests {
     }
 
     #[test]
+    fn narrow_dock_and_reinstall_challenge_match_figma_specs() {
+        assert_eq!(
+            format_narrow_dock_progress(
+                "正在下载",
+                100 * 1024 * 1024,
+                460 * 1024 * 1024,
+                1024.0 * 1024.0
+            ),
+            "正在下载 - 约 6m"
+        );
+        assert_eq!(
+            format_narrow_dock_progress("资源整理", 0, 7200 * 1024 * 1024, 2.0 * 1024.0 * 1024.0),
+            "资源整理 - 约 1h"
+        );
+        assert!(ReinstallChallengeKey::DpadUp.matches_gamepad(GamepadAction::Move(FocusDir::Up)));
+        assert!(ReinstallChallengeKey::Y.matches_gamepad(GamepadAction::ShortcutY));
+        assert!(!ReinstallChallengeKey::A.matches_gamepad(GamepadAction::Back));
+    }
+
+    #[test]
     fn adaptive_canvas_scale_cancels_gamescope_edid_and_fits_steam_containers() {
-        // 1. ROG Ally X in `gamescope` Xwayland (`1920x1080` over `160x100mm` -> `os_scale = 3.0`):
-        //    `os_logical_size` = `640x360`, so `app_scale` must be `2/3` (`0.6667`) -> `2.0x` net!
         let (app_scale, eff) =
             compute_canvas_window_scale(Size::new(640.0, 360.0), 3.0).expect("valid metrics");
         assert!((app_scale - (2.0 / 3.0)).abs() < 1e-5);
         assert!((eff - 2.0).abs() < 1e-5);
 
-        // 2. ROG Ally X in `gamescope` with `WINIT_X11_SCALE_FACTOR=1` (`1920x1080 @ 1.0x`):
         let (app_scale, eff) =
             compute_canvas_window_scale(Size::new(1920.0, 1080.0), 1.0).expect("valid metrics");
         assert!((app_scale - 2.0).abs() < 1e-5);
         assert!((eff - 2.0).abs() < 1e-5);
 
-        // 3. Steam Deck / Steam Non-Steam Default `1280x800` container (`os_scale = 2.0` -> `640x400`):
-        //    `app_scale = 640 / 960 = 2/3`, `eff = 4/3 (1.3333)` -> `960x600` logical canvas (zero clip!)
         let (app_scale, eff) =
             compute_canvas_window_scale(Size::new(640.0, 400.0), 2.0).expect("valid metrics");
         assert!((app_scale - (2.0 / 3.0)).abs() < 1e-5);
         assert!((eff - (4.0 / 3.0)).abs() < 1e-5);
 
-        // 4. KDE Wayland Desktop fractional scale `175%` (`1920x1080 / 1.75 = 1097.1428 x 617.1428`):
-        //    Still locks cleanly to `eff = 2.0` (`960x540` exact Figma canvas!)
-        let (app_scale, eff) = compute_canvas_window_scale(
-            Size::new(1920.0 / 1.75, 1080.0 / 1.75),
-            1.75,
-        )
-        .expect("valid metrics");
+        let (app_scale, eff) =
+            compute_canvas_window_scale(Size::new(1920.0 / 1.75, 1080.0 / 1.75), 1.75)
+                .expect("valid metrics");
         assert!((app_scale - (2.0 / 1.75)).abs() < 1e-5);
         assert!((eff - 2.0).abs() < 1e-5);
 
-        // 5. Reject degenerate `0x0` transient unmapped surfaces
         assert!(compute_canvas_window_scale(Size::new(0.0, 0.0), 1.0).is_none());
     }
 }

@@ -72,9 +72,13 @@
 
 | 介质类型 | 识别特征 | 下载暂存目录 | 文件并发度 | I/O 策略 |
 | :--- | :--- | :--- | :--- | :--- |
-| **MicroSD / USB 闪存** | `mmcblk*` 或外置 USB 存储 | 内存 `/tmp/sharlayan-dl`（避免卡上读写打架） | **严格单文件串行 (`concurrency = 1`)** | 8MB 顺序流式读写，网络预拉取下一分包驻留内存（上限受控于可用 RAM） |
-| **NVMe / 内置 SSD** | `nvme*` 且 `rotational == 0` | 游戏目录同分区暂存（支持原子移动） | **多核并发 (`concurrency = min(CPU核数, 8)`)** | 多文件并行计算 MD5 与并行应用补丁，充分跑满 PCIe 带宽与多核 SIMD |
+| **MicroSD / USB 闪存（默认 SSD 暂存）** | `mmcblk*` 或外置 USB 存储，且 `sdcard_direct_write == false` | 内置 SSD 持久化缓存目录（或内存 `/tmp/sharlayan-staging`） | **严格单文件串行 (`concurrency = 1`)** | 8MB 顺序流式读写，规避半双工闪存并发读写掉速，暂存包合并落盘后即刻清理 |
+| **MicroSD / USB 闪存（SD 卡直接写入）** | `mmcblk*` 且偏好设置开启 `sdcard_direct_write == true` | 目标 SD 卡同分区 `.sharlayan-staging` | **严格单文件串行 (`concurrency = 1`)** | 跳过内置 SSD 暂存以降低内置盘空间占用与写入磨损（内置 SSD 剩余空间不足时的兜底回退模式） |
+| **NVMe / 内置 SSD** | `nvme*` 且 `rotational == 0` | 游戏目录同分区 `.sharlayan-staging`（支持同盘原子 `rename`） | **多核并发 (`concurrency = min(CPU核数, 8)`)** | 多文件并行计算 MD5 与并行应用补丁，充分跑满 PCIe 带宽与多核性能 |
 | **Btrfs 分区（可选增强）** | `statfs` 识别 `BTRFS_SUPER_MAGIC` | 同子卷暂存 | 同底座介质 | 支持 `FICLONE` reflink 快照备份与秒级无损回滚 |
+
+- **全局下载速率限制（`download_speed_limit_kbps`）**：
+  - `LauncherConfig::download_speed_limit_kbps` 以 `kB/s` 为单位持久化（`0` 表示不限速）；流式下载器在读取网络分块时通过共享令牌桶（Token Bucket）平滑节流，在掌机边玩其他联机游戏或使用手机热点下载补丁时避免占满上/下行带宽。
 
 ---
 
@@ -136,13 +140,13 @@
 为适应 Bazzite 不可变系统（宿主机默认无 `systemd-devel`/`libudev.h` 及 GTK `.pc` 开发头文件）并保持极低耦合的可手改体验，GUI 选用纯 Rust 可离线编译的 `iced 0.13`：
 
 - **职责切分（`crates/sharlayan-app/src/ui/`，交互与设计约定详见 [UI_CONVENTIONS.md](UI_CONVENTIONS.md)）**：
-  - `theme.rs`：集中管理语义化 `PaletteTokens`（浅色/深色）、`960 × 540` 逻辑画布常量、字号阶梯、悬浮底栏阴影层，以及零布局位移 `outline-2 outline-offset-2 outline-accent` 包装器（`with_focus_outline`，恒定预留 `4px` 外扩边距防止焦点切换抖动）；
-  - `mica.rs`：独立的 Windows 11 Mica / 磨砂亚克力材质与容器封装模块。后台加载壁纸时按逻辑视口执行 `O(W × H)` 三趟分离滑动窗口高斯模糊、Rec.709 鲜艳度提亮、主题明度合成与防色带微噪点抖动，烘焙为内部 `alpha = 255`（零锐利线条透底）且带 `@2x` SDF 抗锯齿圆角与 `1px` 高光内描边的纹理，封装 `mica_bento_card`、`mica_carousel_card`、`mica_bento_card_with_overhang` 与 `mica_dock_backdrop`（默认透光 -> Hover/选中转 `100%` 纯色浮起加深阴影）；
-  - `focus.rs`：纯函数实现的 2D 十字键/左摇杆焦点状态转移图（首次运行须知页、三模登录左栏与向导表单、主界面 Bento 模块间漫游与 `3×2` 快捷链接九宫格例外、底栏退出按钮及 `LT / RT` 扳机快捷跳转）；
-  - `qr_render.rs`：高清无白边整数倍 RGBA 二维码渲染，以及活动轮播图 `680 × 266`（`@2x`）`object-cover` 居中裁切与顶角 SDF 抗锯齿圆角遮罩；
-  - `views/mod.rs`：共享消息定义与 **`4x`（16 倍子像素）`resvg` 超采样图标光栅化缓存管线**（绕开 `iced_wgpu` 内置 `svg` 硬编码 `FilterMode::Nearest` 导致的分数缩放锯齿断层，改走物理分辨率对齐 + `FilterMethod::Linear` 双线性采样与深色细笔画 Gamma 补偿）；
-  - `views/{login,dashboard,bottom_bar}.rs`：零网络/磁盘副作用的纯视图渲染函数，覆盖首次运行《使用前须知》、10 状态登录流程、主界面 Bento 化 `news` 页（轮播图 + 九宫格快捷链接与二进制版本号 + 7 种单/双标签公告流）/`systemstat` / `pref`（含账号登出）三栏视图，以及带左侧退出启动器按钮与右侧双阶段实时进度条（下载字节 + `xdelta3` 合并字节及 ETA）的悬浮底栏；
-  - `app.rs`：默认无边框全屏（`F11` 可切换窗口模式）、自适应视口缩放（`compute_canvas_window_scale` 精确抵消 `gamescope` `160×100mm` RandR EDID 高倍率）、客户端路径防污染自愈、状态机编排、实时流式更新进度管道（`execute_cn_update_plan_with_stats`）与进程交接。
+  - `theme.rs`：集中管理语义化 `PaletteTokens`（浅色默认态及底层保留的深色色板）、`960 × 540` 逻辑画布常量、统一 `174 × 60` 底栏右侧宽度（`START_BTN_WIDTH`）、字号阶梯、悬浮底栏阴影层，以及零布局位移 `outline-2 outline-offset-2 outline-accent` 包装器（`with_focus_outline`，恒定预留 `4px` 外扩边距防止焦点切换抖动）；
+  - `mica.rs`：独立的 Windows 11 Mica / 磨砂亚克力材质与容器封装模块。后台加载或实时切换壁纸时按逻辑视口执行 `O(W × H)` 三趟分离滑动窗口高斯模糊、Rec.709 鲜艳度提亮、主题明度合成与防色带微噪点抖动，按画布空间坐标烘焙全部卡片表面（含 `news_list_compact`、`progress_bento`、`status_panel`、`pref_categories`、`pref_body` 与 `bottom_bar`），内部像素 `alpha = 255`（零锐利线条透底）并附带 `@2x` SDF 抗锯齿圆角与 `1px` 高光内描边；
+  - `focus.rs`：纯函数实现的 2D 十字键/左摇杆焦点状态转移图（首次运行须知页、三模登录左栏与向导表单、新闻页 Bento 模块/`3×2` 快捷链接格/`Progress bento`、偏好设置双栏分类/`4×2` 壁纸网格/设置条目，以及底栏长按退出按钮与 `LT / RT` 扳机快捷跳转）；
+  - `qr_render.rs`：高清无白边整数倍 RGBA 二维码渲染、活动轮播图 `680 × 266`（`@2x`）居中裁切与顶角 SDF 圆角遮罩，以及偏好设置 `306 × 172`（`@2x`）壁纸缩略图预降采样裁切（避免在显存内驻留 8 张 1080p 原图纹理）；
+  - `views/mod.rs`：共享消息与状态枚举定义（含 `ControllerGlyphSet` Steam Deck / Xbox 双品牌单色线框及实心填充共 80 枚内嵌 SVG 图标），以及 **`4x`（16 倍子像素）`resvg` 超采样图标光栅化缓存管线**（绕开 `iced_wgpu` 内置 `svg` 硬编码 `FilterMode::Nearest` 导致的分数缩放锯齿断层）；
+  - `views/{login,dashboard,preferences,bottom_bar}.rs`：零网络/磁盘副作用的纯视图渲染函数，分别承载首次运行《使用前须知》与三模登录页、双态新闻页（可滚动 `400×328` 列表 + 八态 `Progress bento`）与 Surge 风格四大区 `110.5×57` `World tile` 全服状态矩阵、四分类双栏偏好设置与浮动模态层（`Context menu`、5 键随机序列防误触重装弹窗、`gamescope` 路径输入弹窗），以及统一 `174×60` 右侧状态与左下角 `0.9s` 长按退出气泡（`Important ops tooltip`）的悬浮底栏；
+  - `app.rs`：默认无边框全屏（`F11` 切换窗口模式）、自适应视口缩放、DMI 掌机品牌按键风格自动识别、客户端路径防污染自愈、壁纸实时重烘焙、长按退出计时器、下载暂停/恢复编排及进程退出交接。
 - **内嵌静态 TrueType（`glyf`）字体子集**：
   - Bazzite / Fedora 系统自带的 `NotoSerifCJK-VF.ttc` 采用 OpenType `CFF2` 可变轮廓，`iced 0.13` 底层 `swash 0.1` 尚不支持光栅化 `CFF2`（会回退成豆腐块）；同时 Linux 中文字体普遍缺失独立斜体字重。
   - 项目内嵌两份轻量静态 `glyf` 字体子集：`NotoSerifSC-Bold-Subset.ttf`（SIL OFL 1.1，用于标题与底栏主按钮衬线粗体）与 `SharlayanSans-Italic-Subset.ttf`（Apache 2.0，由 `DroidSansFallbackFull.ttf` 经 14° 几何斜切生成，用于中文斜体排版）。
@@ -174,7 +178,7 @@
 3. **Steam Gaming Mode 与桌面模式双态外链路由**：自动检测 `SteamDeck=1` / `SteamTenfoot=1` / `GAMESCOPE_WAYLAND_DISPLAY`；在大屏幕游戏模式下通过 `steam steam://openurl/<url>` 唤起内嵌 Steam WebView、通过 `steam steam://open/keyboard` 弹出掌机屏幕键盘；在桌面模式下则自动回退至 `xdg-open`。
 4. **Steam 自定义游戏空 `STEAM_COMPAT_DATA_PATH` 防污染与自愈（`discover_cn_client_root`）**：将 `sharlayan` 添加为非 Steam 自定义游戏启动时，Steam 会注入指向空白 `compatdata/<shortcut_appid>` 的环境变量。启动器在采信环境变量或持久化 `config.json` 前严格校验客户端特征文件（`game/ffxiv_dx11.exe`、`LocalVersion3.xml`、`ffxivgame.ver`），优先识别顶层 `game/` 与 `sdo/` 目录（避免被盛趣根目录壳版本 `LocalVersion3.xml` 误剥离父路径），并自动扫描已配置 `compat_data_path` 下的 `FF14` 与 `Program Files/上海数龙科技有限公司/最终幻想XIV` 自愈历史路径。
 
-### 6.1 无官方客户端独立运行目录与 `game_bin` 软链收敛架构（规划约定）
+### 6.1 无官方客户端独立运行目录、逻辑分区探测与兼容层管理架构
 
 为彻底摆脱对盛趣官方安装器的依赖，同时无侵入兼容 XIVLauncher CN 等外部已有客户端，配置文件与登录会话继续遵循 XDG 规范（`~/.config/sharlayan/config.json`、`~/.local/share/sharlayan/session-cn.json`），而运行时环境与游戏二进制统一收敛至 `~/.sharlayan/`：
 
@@ -190,7 +194,15 @@
 └── game_bin                    # 纯 game 目录粒度（含 ffxiv_dx11.exe、sqpack/、ffxivgame.ver）
 ```
 
-- **两条安装/接入路径统一收敛**：
-  1. **从零全量安装**：默认直接下载至实体目录 `~/.sharlayan/game_bin`；若用户选择安装至外置存储（`<sdcard>/.sharlayan/game_bin`）或自定义目录，则将 `~/.sharlayan/game_bin` 建为指向目标目录的软链接。
-  2. **关联已有客户端（如 XIVLauncher CN）**：在设置页选择已有目录（支持自动识别外层目录或内层 `game/` 目录），将 `~/.sharlayan/game_bin` 软链至实际 `game/` 目录；由于 `sdo/` 由 `~/.sharlayan/sdo` 独立提供并在 Prefix 内拼装为 `C:\FF14\{game,sdo}`，无需向外部客户端目录写入任何盛趣壳文件，且缺失或陈旧的 `LocalVersion3.xml` 可通过 `ffxivgame.ver` 对照 `v2v3Check.json` 自动推导。
-- **跨分区与容器穿透保障**：启动前以固定 Windows 路径 `C:\FF14\game\ffxiv_dx11.exe` 拉起进程（规避 `Z:\` 中文路径 ANSI 编码缺陷），同时对 `~/.sharlayan/game_bin` 执行 `canonicalize`，自动将外置挂载点注入 `STEAM_COMPAT_MOUNTS` 并交由 `IoSchedulePolicy` 识别真实块设备类型（NVMe / MicroSD）。
+1. **两条安装/接入路径与安全边界**：
+   - **从零全量安装**：默认直接下载至实体目录 `~/.sharlayan/game_bin`；若用户选择安装至独立逻辑分区（`<mount>/.sharlayan/game_bin`）或自定义目录，则将 `~/.sharlayan/game_bin` 建为指向目标目录的软链接。
+   - **关联已有客户端（`discover_external_cn_game_dirs`）**：自动扫描 `~/.xlcore_cn/ffxiv`、Flatpak 版 XIVLauncher CN 与本地 Wine 前缀，支持在「偏好设置 -> 存储位置」中一键关联；由于 `sdo/` 由 `~/.sharlayan/sdo` 独立提供并在 Prefix 内拼装为 `C:\FF14\{game,sdo}`，无需向外部客户端目录写入任何盛趣壳文件。
+   - **迁移与重装防误删保护**：当已安装客户端切换至新空目录时，启动器询问「迁移现有游戏文件（同分区 `rename` / 跨分区流式拷贝）」或「仅切换路径并重新下载」；触发 5 键防误触「重新安装游戏」时，仅清理受管 `.sharlayan/game_bin` 目录——若当前关联的是外部启动器目录，仅解除软链切回用户目录，**绝不删除外部客户端原文件**。
+2. **逻辑分区去重与文件系统过滤（`discover_partition_volumes`）**：
+   - 解析 `/proc/mounts` 中位于 `/run/media/*`、`/var/mnt/*`、`/mnt/*`、`/media/*` 的真实块设备挂载点，通过 POSIX `statvfs` 的 `f_fsid` 与底层 `/dev/*` 块设备号双重去重（防止 Bazzite Btrfs 多子卷重复列出同一存储池，且自动排除与 `$HOME` 共池的子卷）；
+   - 强制过滤只读挂载与 `vfat` / `msdos`（FAT32 单文件 `4 GiB - 1` 上限会导致 `sqpack` `.dat` 写入失败），并在目标介质为 `RemovableFlash`（MicroSD）时开放 `SD 卡直接写入` 回退开关。
+3. **轻量级 Proton 版本发现与无损兼容层修复（`sharlayan-core::proton`）**：
+   - `discover_all_installed_protons` 自动扫描各 Steam 根目录下的官方 `steamapps/common/Proton*` 与社区 `compatibilitytools.d/*`（`GE-Proton*`、`Proton-CachyOS` 等），支持「自动」与显式锁定版本；
+   - 「兼容层修复」在目标 Prefix 内调用 `wineboot -u` 修复注册表与系统 DLL 软链，完整保留 `pfx/drive_c/users/steamuser/Documents/My Games/FINAL FANTASY XIV` 下的角色本地宏、热键栏与界面布局配置。
+4. **DMI 掌机品牌识别（`ControllerPromptStyle::detect_default_for_host`）**：
+   - 首次启动只读解析 `/sys/devices/virtual/dmi/id/{product_name,board_name,product_family,sys_vendor}`：ROG Ally / Ally X（`RC71L`/`RC72L`）、Legion Go、MSI Claw、AYANEO、OneXPlayer、GPD 默认启用 `Xbox Controller` 线框按键图标，Steam Deck（`Jupiter`/`Galileo`）及通用桌面默认启用 `Steam Deck / Steam Controller` 图标，玩家可随时在「偏好设置 -> 个性化」中手动覆盖。

@@ -27,6 +27,10 @@ const CANDIDATE_RUNTIMES: &[&str] = &[
 
 /// Probes default Steam roots on Linux / Bazzite (`$STEAM_COMPAT_CLIENT_INSTALL_PATH`, `~/.local/share/Steam`, Flatpak).
 pub fn discover_default_proton() -> Option<ProtonInstallation> {
+    discover_proton_with_preference(None)
+}
+
+fn candidate_steam_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(env_root) = env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
         roots.push(PathBuf::from(env_root));
@@ -36,12 +40,107 @@ pub fn discover_default_proton() -> Option<ProtonInstallation> {
         roots.push(home.join(".steam/root"));
         roots.push(home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"));
     }
-    for root in roots {
-        if let Some(found) = discover_proton(&root) {
-            return Some(found);
+    roots
+}
+
+/// Enumerates all usable Proton & `GE-Proton` (`compatibilitytools.d`) installations on the host.
+pub fn discover_all_installed_protons() -> Vec<ProtonInstallation> {
+    let mut seen_scripts = std::collections::HashSet::new();
+    let mut results = Vec::new();
+
+    for steam_root in candidate_steam_roots() {
+        let common = steam_root.join("steamapps").join("common");
+        let Some(runtime_entry) = CANDIDATE_RUNTIMES
+            .iter()
+            .map(|rel| common.join(rel))
+            .find(|p| p.is_file())
+        else {
+            continue;
+        };
+
+        // 1. Recommended official Valve Proton order first
+        for &name in CANDIDATE_PROTON_DIRS {
+            let script = common.join(name).join("proton");
+            if script.is_file() {
+                let canon = fs::canonicalize(&script).unwrap_or_else(|_| script.clone());
+                if seen_scripts.insert(canon) {
+                    results.push(ProtonInstallation {
+                        steam_root: steam_root.clone(),
+                        runtime_entry: runtime_entry.clone(),
+                        proton_name: name.to_string(),
+                        proton_script: script,
+                    });
+                }
+            }
+        }
+
+        // 2. Any other `Proton*` directories inside `steamapps/common`
+        if let Ok(rd) = fs::read_dir(&common) {
+            let mut extra: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            extra.sort();
+            for dir in extra {
+                let Some(fname) = dir.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !fname.starts_with("Proton") {
+                    continue;
+                }
+                let script = dir.join("proton");
+                if script.is_file() {
+                    let canon = fs::canonicalize(&script).unwrap_or_else(|_| script.clone());
+                    if seen_scripts.insert(canon) {
+                        results.push(ProtonInstallation {
+                            steam_root: steam_root.clone(),
+                            runtime_entry: runtime_entry.clone(),
+                            proton_name: fname.to_string(),
+                            proton_script: script,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Community `compatibilitytools.d` (`GE-Proton*`, `Proton-CachyOS`, etc.)
+        let compat_d = steam_root.join("compatibilitytools.d");
+        if let Ok(rd) = fs::read_dir(&compat_d) {
+            let mut tools: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            tools.sort();
+            tools.reverse(); // newest GE-Proton versions first
+            for dir in tools {
+                let Some(fname) = dir.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let script = dir.join("proton");
+                if script.is_file() {
+                    let canon = fs::canonicalize(&script).unwrap_or_else(|_| script.clone());
+                    if seen_scripts.insert(canon) {
+                        results.push(ProtonInstallation {
+                            steam_root: steam_root.clone(),
+                            runtime_entry: runtime_entry.clone(),
+                            proton_name: fname.to_string(),
+                            proton_script: script,
+                        });
+                    }
+                }
+            }
         }
     }
-    None
+
+    results
+}
+
+/// Resolves the user's preferred Proton installation by `proton_name`, falling back to automatic selection.
+pub fn discover_proton_with_preference(preferred_name: Option<&str>) -> Option<ProtonInstallation> {
+    let all = discover_all_installed_protons();
+    if let Some(pref) = preferred_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && *s != "自动")
+    {
+        if let Some(matched) = all.iter().find(|p| p.proton_name == pref) {
+            return Some(matched.clone());
+        }
+    }
+    all.into_iter().next()
 }
 
 /// Probes a Steam installation root (e.g., `~/.local/share/Steam`) for usable Runtime + Proton.

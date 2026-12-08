@@ -15,15 +15,16 @@ use crate::ui::focus::FocusDir;
 pub enum GamepadAction {
     Move(FocusDir),
     RightStick(FocusDir),
-    Confirm,      // Xbox A (South)
-    Back,         // Xbox B (East)
-    ShortcutX,    // Xbox X (West)
-    ShortcutY,    // Xbox Y (North)
-    BumperLeft,   // LB (L1)
-    BumperRight,  // RB (R1)
-    TriggerLeft,  // LT (L2)
-    TriggerRight, // RT (R2)
-    Menu,         // Start / Menu (≡)
+    Confirm,         // Xbox A (South) pressed
+    ConfirmReleased, // Xbox A (South) released (for press-and-hold safety actions)
+    Back,            // Xbox B (East)
+    ShortcutX,       // Xbox X (West)
+    ShortcutY,       // Xbox Y (North)
+    BumperLeft,      // LB (L1)
+    BumperRight,     // RB (R1)
+    TriggerLeft,     // LT (L2)
+    TriggerRight,    // RT (R2)
+    Menu,            // Start / Menu (≡)
 }
 
 #[cfg(target_os = "linux")]
@@ -403,6 +404,9 @@ mod linux_evdev {
         match ev.type_ {
             EV_KEY => {
                 if ev.value == 0 {
+                    if ev.code == BTN_SOUTH {
+                        return Some(GamepadAction::ConfirmReleased);
+                    }
                     // Release D-Pad button repeat if matching
                     let rel_dir = match ev.code {
                         BTN_DPAD_UP => Some(FocusDir::Up),

@@ -16,6 +16,8 @@ use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Font, Length, Padding, Shadow,
 };
 
+use sharlayan_core::config::ControllerPromptStyle;
+
 use crate::ui::focus::{FocusId, LocalWizardStep, LoginRailItem};
 use crate::ui::gamepad::GamepadAction;
 use crate::ui::theme::{
@@ -24,7 +26,7 @@ use crate::ui::theme::{
     FOCUS_OUTLINE_BLEED, FONT_BODY, FONT_LG, FONT_SANS_ITALIC, FONT_SAS, FONT_SERIF_BOLD, FONT_XL,
     FONT_XS, RADIUS_MD,
 };
-use crate::ui::views::{svg_icon, SvgIcon, UiMessage};
+use crate::ui::views::{svg_icon, ControllerGlyphSet, SvgIcon, UiMessage};
 
 pub const LOGIN_WIZARD_INPUT_ID: &str = "sharlayan-login-wizard-input";
 
@@ -37,6 +39,7 @@ pub struct GoodToKnowProps<'a> {
 
 pub struct LoginViewProps<'a> {
     pub palette: PaletteTokens,
+    pub controller_style: ControllerPromptStyle,
     pub base_sans_font: Font,
     pub focus: FocusId,
     pub active_rail: LoginRailItem,
@@ -852,6 +855,7 @@ fn view_qr_card_256<'a>(
 
 fn view_controller_prompt_bar<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiMessage> {
     let p = props.palette;
+    let g = ControllerGlyphSet::for_style(props.controller_style);
     let mut items = row![horizontal_space()]
         .spacing(16.0)
         .align_y(Alignment::Center);
@@ -861,27 +865,27 @@ fn view_controller_prompt_bar<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiM
             if props.daoyu_scanned_pending_confirm {
                 items = items.push(prompt_item(
                     p,
-                    SvgIcon::ControllerBOutline,
+                    g.b_outline,
                     "重新扫码",
                     Some(UiMessage::RefreshDaoyuQr),
                 ));
             } else if props.daoyu_expired {
                 items = items.push(prompt_item(
                     p,
-                    SvgIcon::ControllerAOutline,
+                    g.a_outline,
                     "重新获取",
                     Some(UiMessage::RefreshDaoyuQr),
                 ));
             }
             items = items.push(prompt_item(
                 p,
-                SvgIcon::ControllerOptionsOutline,
+                g.menu_outline,
                 "暂时跳过",
                 Some(UiMessage::SkipLoginForNow),
             ));
             items = items.push(prompt_item(
                 p,
-                SvgIcon::ControllerDpadVerticalOutline,
+                g.dpad_vertical_outline,
                 "切换登录方式",
                 None,
             ));
@@ -890,27 +894,27 @@ fn view_controller_prompt_bar<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiM
             if props.lan_sas_code.is_some() || props.lan_sas_confirmed {
                 items = items.push(prompt_item(
                     p,
-                    SvgIcon::ControllerBOutline,
+                    g.b_outline,
                     "重新开始",
                     Some(UiMessage::RefreshLanQr),
                 ));
             } else if props.lan_error_or_expired {
                 items = items.push(prompt_item(
                     p,
-                    SvgIcon::ControllerAOutline,
+                    g.a_outline,
                     "重新获取",
                     Some(UiMessage::RefreshLanQr),
                 ));
             }
             items = items.push(prompt_item(
                 p,
-                SvgIcon::ControllerOptionsOutline,
+                g.menu_outline,
                 "暂时跳过",
                 Some(UiMessage::SkipLoginForNow),
             ));
             items = items.push(prompt_item(
                 p,
-                SvgIcon::ControllerDpadVerticalOutline,
+                g.dpad_vertical_outline,
                 "切换登录方式",
                 None,
             ));
@@ -921,7 +925,7 @@ fn view_controller_prompt_bar<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiM
                 if props.wizard_step != LocalWizardStep::BlockedRiskControl {
                     items = items.push(prompt_item(
                         p,
-                        SvgIcon::ControllerAOutline,
+                        g.a_outline,
                         "进入输入",
                         Some(UiMessage::Gamepad(GamepadAction::Confirm)),
                     ));
@@ -934,20 +938,20 @@ fn view_controller_prompt_bar<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiM
                     };
                     items = items.push(prompt_item(
                         p,
-                        SvgIcon::ControllerBOutline,
+                        g.b_outline,
                         b_label,
                         Some(UiMessage::BackLoginStep),
                     ));
                 }
                 items = items.push(prompt_item(
                     p,
-                    SvgIcon::ControllerOptionsOutline,
+                    g.menu_outline,
                     "暂时跳过",
                     Some(UiMessage::SkipLoginForNow),
                 ));
                 items = items.push(prompt_item(
                     p,
-                    SvgIcon::ControllerDpadVerticalOutline,
+                    g.dpad_vertical_outline,
                     "切换登录方式",
                     None,
                 ));
@@ -959,17 +963,12 @@ fn view_controller_prompt_bar<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiM
                         } else {
                             ("下一步", UiMessage::SubmitLocalForm)
                         };
-                        items = items.push(prompt_item(
-                            p,
-                            SvgIcon::ControllerAOutline,
-                            a_label,
-                            Some(a_msg),
-                        ));
+                        items = items.push(prompt_item(p, g.a_outline, a_label, Some(a_msg)));
                     }
                     LocalWizardStep::DaoyuPushConfirm => {
                         items = items.push(prompt_item(
                             p,
-                            SvgIcon::ControllerBOutline,
+                            g.b_outline,
                             "返回",
                             Some(UiMessage::BackLoginStep),
                         ));
@@ -980,15 +979,10 @@ fn view_controller_prompt_bar<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiM
                         } else {
                             ("登录", UiMessage::SubmitLocalForm)
                         };
+                        items = items.push(prompt_item(p, g.a_outline, a_label, Some(a_msg)));
                         items = items.push(prompt_item(
                             p,
-                            SvgIcon::ControllerAOutline,
-                            a_label,
-                            Some(a_msg),
-                        ));
-                        items = items.push(prompt_item(
-                            p,
-                            SvgIcon::ControllerBOutline,
+                            g.b_outline,
                             "返回",
                             Some(UiMessage::BackLoginStep),
                         ));
@@ -996,7 +990,7 @@ fn view_controller_prompt_bar<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiM
                     LocalWizardStep::BlockedRiskControl => {
                         items = items.push(prompt_item(
                             p,
-                            SvgIcon::ControllerBOutline,
+                            g.b_outline,
                             "重试",
                             Some(UiMessage::BackLoginStep),
                         ));
@@ -1004,13 +998,13 @@ fn view_controller_prompt_bar<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiM
                 }
                 items = items.push(prompt_item(
                     p,
-                    SvgIcon::ControllerOptionsOutline,
+                    g.menu_outline,
                     "暂时跳过",
                     Some(UiMessage::SkipLoginForNow),
                 ));
                 items = items.push(prompt_item(
                     p,
-                    SvgIcon::ControllerDpadLeftOutline,
+                    g.dpad_left_outline,
                     "选择登录方式",
                     Some(UiMessage::Gamepad(GamepadAction::Move(
                         crate::ui::focus::FocusDir::Left,

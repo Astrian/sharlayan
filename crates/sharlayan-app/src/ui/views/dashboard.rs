@@ -1,98 +1,73 @@
 //! 3-Tab Main Dashboard Upper Content (`ui/views/dashboard.rs`):
-//! - Tab 0 (`DashboardTab::News`): Figma Bento Layout (`61:3386` / `95:1113` / `95:1268`) with
-//!   Mica-to-Opaque hover elevation (`Carousel` + `3×2 Quick link` + `News / Topic list` with
-//!   Right Stick controls and overhanging `RightStickerHoverTag`)
-//! - Tab 1 (`DashboardTab::SystemStat`): Live World Status & Data Center inspection
-//! - Tab 2 (`DashboardTab::Pref`): Client Integrity Verify / Repair, Theme toggle, Official Services & Account Logout
+//! - Tab 0 (`DashboardTab::News`): Figma Bento Layout (`61:3386` normal / `145:1807` with `Progress bento`
+//!   + `400 × 328` Right-Stick scrollable `News list` and overhanging `RightStickerHoverTag`)
+//! - Tab 1 (`DashboardTab::SystemStat`): Surge-inspired `944 × 456` 4-DC × 8-column `World tile` matrix
+//!   (`149:3098` / `164:4565`, mapping `runing`, `isout`, `isint`, `iscreate`, and `优待`/`特别优待`)
+//! - Tab 2 (`DashboardTab::Pref`): Delegated to [`crate::ui::views::preferences::view_preferences_tab`]
 
 use iced::mouse;
 use iced::widget::{
     button, column, container, horizontal_rule, horizontal_space, image, mouse_area, row, rule,
-    scrollable, text, vertical_space,
+    scrollable, stack, text, vertical_space,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
 use sharlayan_cn::news::{
-    CnAreaWorldGroup, CnBannerItem, CnNewsItem, CnNewsTagKind, BENTO_QUICK_LINKS,
-    SECONDARY_PORTAL_LINKS,
+    CnAreaWorldGroup, CnBannerItem, CnNewsItem, CnNewsTagKind, CnWorldStatus, BENTO_QUICK_LINKS,
 };
+use sharlayan_core::config::ControllerPromptStyle;
 use sharlayan_core::region::DataCenterRoute;
 
 use crate::ui::focus::{DashboardTab, FocusId};
 use crate::ui::mica::{
-    mica_bento_card, mica_bento_card_with_overhang, mica_carousel_card, mica_panel_card,
-    DashboardMicaSet,
+    mica_bento_card, mica_bento_card_with_overhang, mica_carousel_card, DashboardMicaSet,
 };
 use crate::ui::theme::{
-    figma_controller_prompt_button_style, focusable_ghost_button, focusable_outline_button,
-    with_focus_outline, PaletteTokens, FONT_BODY, FONT_LG, FONT_NEWS, FONT_SM, FONT_XS, RADIUS_LG,
-    RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    figma_controller_prompt_button_style, with_focus_outline, PaletteTokens, FONT_BODY, FONT_LG,
+    FONT_NEWS, FONT_SM, FONT_XS, RADIUS_MD, RADIUS_PILL,
 };
-use crate::ui::views::{status_dot, svg_icon, SvgIcon, UiMessage};
+use crate::ui::views::preferences::{view_preferences_tab, PreferencesTabProps};
+use crate::ui::views::{
+    svg_icon, ControllerGlyphSet, ProgressBentoState, SvgIcon, UiMessage,
+};
+
+pub const NEWS_COMPACT_SCROLL_ID: &str = "sharlayan-news-compact-scroll";
 
 pub struct DashboardUpperProps<'a> {
     pub palette: PaletteTokens,
+    pub controller_style: ControllerPromptStyle,
     pub focus: FocusId,
     pub active_tab: DashboardTab,
-    pub version_label: &'a str,
     pub binary_version_label: &'a str,
     pub mica_set: Option<&'a DashboardMicaSet>,
 
-    // Tab 0: Bento News
+    // Tab 0: Bento News + Progress Bento
     pub banners: &'a [CnBannerItem],
     pub active_banner_idx: usize,
     pub active_banner_image: Option<&'a image::Handle>,
     pub news_items: &'a [CnNewsItem],
     pub topic_items: &'a [CnNewsItem],
     pub selected_news_idx: usize,
+    pub progress_bento: &'a ProgressBentoState,
 
-    // Tab 1: SystemStat
+    // Tab 1: Surge-style Server Status Matrix (`149:3098`)
     pub routes: &'a [DataCenterRoute],
-    pub selected_area_id: &'a str,
     pub world_groups: &'a [CnAreaWorldGroup],
-    pub active_world_area_idx: usize,
 
-    // Tab 2: Pref & Logout
-    pub is_logged_in: bool,
-    pub account_masked: &'a str,
-    pub storage_summary: &'a str,
-    pub verify_banner: &'a str,
-    pub verify_or_patch_busy: bool,
-    pub error_banner: Option<&'a str>,
+    // Tab 2: 2-Column Preferences (`165:5006`)
+    pub pref: PreferencesTabProps<'a>,
 }
 
 pub fn view_upper_content<'a>(props: DashboardUpperProps<'a>) -> Element<'a, UiMessage> {
     let p = props.palette;
     match props.active_tab {
         DashboardTab::News => view_bento_news_tab(&props, p),
-        DashboardTab::SystemStat => wrap_legacy_upper_tab(view_system_stat_tab(&props, p)),
-        DashboardTab::Pref => wrap_legacy_upper_tab(view_pref_tab(&props, p)),
+        DashboardTab::SystemStat => view_system_stat_tab(&props, p),
+        DashboardTab::Pref => view_preferences_tab(&props.pref, p),
     }
 }
 
-fn wrap_legacy_upper_tab<'a>(tab_body: Element<'a, UiMessage>) -> Element<'a, UiMessage> {
-    container(
-        row![
-            container(tab_body)
-                .width(Length::Fixed(684.0))
-                .height(Length::Fill),
-            horizontal_space(),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .padding(Padding {
-        top: 12.0,
-        right: 16.0,
-        bottom: 4.0,
-        left: 8.0,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
 // ============================================================================
-// Tab 0: Bento News Page (`61:3386`, `95:1113`, `95:1268`)
+// Tab 0: Bento News Page (`61:3386` normal / `145:1807` with `Progress bento`)
 // ============================================================================
 
 const QUICK_LINK_ICONS: [SvgIcon; 6] = [
@@ -116,10 +91,21 @@ fn view_bento_news_tab<'a>(
     .width(Length::Fixed(340.0))
     .height(Length::Fixed(456.0));
 
-    let right_news = view_news_list_bento(props, p);
+    let right_col: Element<'a, UiMessage> = if props.progress_bento.is_visible() {
+        column![
+            view_news_list_bento(props, p, true),
+            view_progress_bento(props, p),
+        ]
+        .spacing(8.0)
+        .width(Length::Fixed(416.0))
+        .height(Length::Fixed(456.0))
+        .into()
+    } else {
+        view_news_list_bento(props, p, false)
+    };
 
     container(
-        row![left_col, right_news, horizontal_space()]
+        row![left_col, right_col, horizontal_space()]
             .spacing(8.0)
             .width(Length::Fill)
             .height(Length::Fill),
@@ -140,6 +126,7 @@ fn view_carousel_bento<'a>(
     p: PaletteTokens,
 ) -> Element<'a, UiMessage> {
     let hovered = props.focus == FocusId::NewsCarousel;
+    let glyphs = ControllerGlyphSet::for_style(props.controller_style);
     let current_banner = props.banners.get(props.active_banner_idx);
 
     let image_slot: Element<'a, UiMessage> = if let Some(handle) = props.active_banner_image {
@@ -186,10 +173,14 @@ fn view_carousel_bento<'a>(
 
     let mut right_indicators = row![].spacing(7.0).align_y(Alignment::Center);
     if hovered {
+        let (rw, rh) = match props.controller_style {
+            ControllerPromptStyle::SteamDeck => (14.5, 12.0),
+            ControllerPromptStyle::Xbox => (16.0, 16.0),
+        };
         let rstick_icon = container(svg_icon(
-            SvgIcon::ControllerStickRHorizontal,
-            14.5,
-            12.0,
+            glyphs.stick_r_horizontal,
+            rw,
+            rh,
             Some(Color::from_rgb(148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0)),
         ))
         .width(Length::Fixed(16.0))
@@ -345,11 +336,6 @@ fn view_quick_links_bento<'a>(
     .padding(Padding::from([0.0, 16.0]))
     .width(Length::Fill);
 
-    // Exact Figma `78:3608` (`340 × 288`) vertical coordinates (`y_rel = y - 176`):
-    // - `0..217px`: `25px` top padding + `2 × 96px` grid (`192px`)
-    // - `241px`: `1px` horizontal rule (`24px` gap below grid)
-    // - `258px`: `12px` binary version row (`16px` gap below rule, leaving `30px` unconstrained
-    //   vertical room so `cosmic-text` never culls the `15.6px` line!)
     let card_inner = column![
         grid,
         vertical_space().height(Length::Fixed(24.0)),
@@ -379,8 +365,10 @@ fn view_quick_links_bento<'a>(
 fn view_news_list_bento<'a>(
     props: &DashboardUpperProps<'a>,
     p: PaletteTokens,
+    compact_scrollable: bool,
 ) -> Element<'a, UiMessage> {
     let hovered = props.focus == FocusId::NewsList;
+    let card_h = if compact_scrollable { 328.0 } else { 456.0 };
 
     let news_slice = &props.news_items[..props.news_items.len().min(7)];
     let topic_slice = &props.topic_items[..props.topic_items.len().min(4)];
@@ -415,7 +403,7 @@ fn view_news_list_bento<'a>(
         }
     }
 
-    let fg_content = container(
+    let list_inner = container(
         column![
             view_news_section_header(p, "N E W S"),
             news_rows,
@@ -428,18 +416,39 @@ fn view_news_list_bento<'a>(
     .padding(Padding {
         top: 16.0,
         right: 0.0,
-        bottom: 14.0,
+        bottom: 16.0,
         left: 16.0,
     })
-    .width(Length::Fixed(416.0))
-    .height(Length::Fixed(456.0));
+    .width(Length::Fixed(416.0));
+
+    let fg_content: Element<'a, UiMessage> = if compact_scrollable {
+        scrollable(list_inner)
+            .id(scrollable::Id::new(NEWS_COMPACT_SCROLL_ID))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(0)
+                    .margin(0)
+                    .scroller_width(0),
+            ))
+            .width(Length::Fixed(416.0))
+            .height(Length::Fixed(card_h))
+            .into()
+    } else {
+        list_inner.height(Length::Fixed(card_h)).into()
+    };
+
+    let mica_surf = if compact_scrollable {
+        props.mica_set.map(|m| &m.news_list_compact)
+    } else {
+        props.mica_set.map(|m| &m.news_list)
+    };
 
     let card = mica_bento_card_with_overhang(
         fg_content,
         p,
-        props.mica_set.map(|m| &m.news_list),
+        mica_surf,
         400.0,
-        456.0,
+        card_h,
         16.0,
         RADIUS_MD,
         hovered,
@@ -457,6 +466,258 @@ fn view_news_list_bento<'a>(
             }
         })
         .into()
+}
+
+/// Renders all 8 Figma variants of `Progress bento` (`143:1700`, `400 × 120`).
+fn view_progress_bento<'a>(
+    props: &DashboardUpperProps<'a>,
+    p: PaletteTokens,
+) -> Element<'a, UiMessage> {
+    let elevated = props.focus == FocusId::NewsProgressBento;
+    let inner: Element<'a, UiMessage> = match props.progress_bento {
+        ProgressBentoState::Hidden => container(text("")).into(),
+
+        ProgressBentoState::AwaitDownload => container(
+            row![
+                text("安装游戏").size(FONT_LG).color(p.text_primary),
+                horizontal_space(),
+                svg_icon(SvgIcon::DownloadLine, 24.0, 24.0, Some(p.accent)),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding(Padding::from([0.0, 16.0]))
+        .width(Length::Fixed(400.0))
+        .height(Length::Fixed(120.0))
+        .align_y(Alignment::Center)
+        .into(),
+
+        ProgressBentoState::AwaitPatch { target_version } => container(
+            row![
+                column![
+                    text("游戏需要更新").size(FONT_LG).color(p.text_primary),
+                    text(target_version.as_str())
+                        .size(FONT_XS)
+                        .color(p.text_muted),
+                ]
+                .spacing(4.0),
+                horizontal_space(),
+                svg_icon(SvgIcon::DownloadLine, 24.0, 24.0, Some(p.accent)),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding(Padding::from([0.0, 16.0]))
+        .width(Length::Fixed(400.0))
+        .height(Length::Fixed(120.0))
+        .align_y(Alignment::Center)
+        .into(),
+
+        ProgressBentoState::ResourcesCounting => view_progress_bento_column(
+            p,
+            Some("准备开始下载"),
+            "正进行资源预统计",
+            None,
+            0.0,
+            false,
+            "",
+            None,
+        ),
+
+        ProgressBentoState::Downloading {
+            percent_text,
+            ratio_0_to_1,
+            bytes_and_speed,
+            eta_text,
+        } => view_progress_bento_column(
+            p,
+            Some("正在下载"),
+            percent_text,
+            Some(SvgIcon::PauseLine),
+            *ratio_0_to_1,
+            false,
+            bytes_and_speed,
+            Some(eta_text.as_str()),
+        ),
+
+        ProgressBentoState::DownloadPaused {
+            percent_text,
+            ratio_0_to_1,
+            bytes_text,
+        } => view_progress_bento_column(
+            p,
+            Some("下载暂停"),
+            percent_text,
+            Some(SvgIcon::DownloadLine),
+            *ratio_0_to_1,
+            false,
+            bytes_text,
+            None,
+        ),
+
+        ProgressBentoState::DownloadError {
+            ratio_0_to_1,
+            reason,
+        } => view_progress_bento_column(
+            p,
+            Some("下载暂停"),
+            "出现错误",
+            Some(SvgIcon::DownloadLine),
+            *ratio_0_to_1,
+            true,
+            reason,
+            None,
+        ),
+
+        ProgressBentoState::AssetMerging {
+            percent_text,
+            ratio_0_to_1,
+            bytes_and_speed,
+            eta_text,
+        } => view_progress_bento_column(
+            p,
+            Some("资源整理中"),
+            percent_text,
+            None,
+            *ratio_0_to_1,
+            false,
+            bytes_and_speed,
+            Some(eta_text.as_str()),
+        ),
+
+        ProgressBentoState::AssetMergedError {
+            ratio_0_to_1,
+            reason,
+        } => view_progress_bento_column(
+            p,
+            None,
+            "资源整理出错",
+            Some(SvgIcon::PlayLine),
+            *ratio_0_to_1,
+            true,
+            reason,
+            None,
+        ),
+    };
+
+    let card = mica_bento_card(
+        inner,
+        p,
+        props.mica_set.map(|m| &m.progress_bento),
+        400.0,
+        120.0,
+        RADIUS_MD,
+        elevated,
+    );
+
+    let mut area = mouse_area(card).on_enter(UiMessage::HoverProgressBento);
+    if props.progress_bento.is_actionable() {
+        area = area
+            .on_press(UiMessage::ProgressBentoActionPressed)
+            .interaction(mouse::Interaction::Pointer);
+    }
+    row![area, horizontal_space()]
+        .width(Length::Fixed(416.0))
+        .height(Length::Fixed(120.0))
+        .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_progress_bento_column<'a>(
+    p: PaletteTokens,
+    kicker: Option<&'static str>,
+    headline: &'a str,
+    right_icon: Option<SvgIcon>,
+    ratio_0_to_1: f32,
+    is_error_bar: bool,
+    footer_left: &'a str,
+    footer_right: Option<&'a str>,
+) -> Element<'a, UiMessage> {
+    const INNER_W: f32 = 368.0; // `400 - 16 * 2`
+
+    let mut title_stack = column![].spacing(0.0);
+    if let Some(k) = kicker {
+        title_stack = title_stack.push(text(k).size(FONT_NEWS).color(p.text_secondary));
+    }
+    title_stack = title_stack.push(text(headline).size(FONT_LG).color(p.text_primary));
+
+    let mut header_row = row![title_stack, horizontal_space()]
+        .align_y(Alignment::End)
+        .width(Length::Fill);
+    if let Some(ic) = right_icon {
+        header_row = header_row.push(svg_icon(ic, 24.0, 24.0, Some(p.text_primary)));
+    }
+
+    let clamped = ratio_0_to_1.clamp(0.0, 1.0);
+    let fill_w = (INNER_W * clamped).round();
+    let fill_color = if is_error_bar { p.danger } else { p.accent };
+
+    let track = container(text(""))
+        .width(Length::Fixed(INNER_W))
+        .height(Length::Fixed(4.0))
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(p.border_strong)), // `#CBD5E1`
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: RADIUS_PILL.into(),
+            },
+            ..Default::default()
+        });
+
+    let fill_bar = row![
+        container(text(""))
+            .width(Length::Fixed(fill_w))
+            .height(Length::Fixed(4.0))
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(fill_color)),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: RADIUS_PILL.into(),
+                },
+                ..Default::default()
+            }),
+        horizontal_space(),
+    ]
+    .width(Length::Fixed(INNER_W))
+    .height(Length::Fixed(4.0));
+
+    let progress_bar = stack![track, fill_bar]
+        .width(Length::Fixed(INNER_W))
+        .height(Length::Fixed(4.0));
+
+    let mut footer_row = row![
+        text(truncate_visual_units(footer_left, 42))
+            .size(FONT_XS)
+            .color(p.text_secondary)
+            .wrapping(text::Wrapping::None),
+        horizontal_space(),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .height(Length::Fixed(16.0));
+
+    if let Some(r_txt) = footer_right.filter(|s| !s.is_empty()) {
+        footer_row = footer_row.push(
+            text(r_txt)
+                .size(FONT_XS)
+                .color(p.text_secondary)
+                .wrapping(text::Wrapping::None),
+        );
+    }
+
+    container(
+        column![header_row, progress_bar, footer_row]
+            .spacing(5.0)
+            .width(Length::Fixed(INNER_W))
+            .align_x(Alignment::Start),
+    )
+    .padding(16.0)
+    .width(Length::Fixed(400.0))
+    .height(Length::Fixed(120.0))
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn view_news_section_header<'a>(
@@ -510,8 +771,6 @@ fn view_news_line_row<'a>(
 
     let tag_opt = resolve_news_tag_svg(item);
     let tag_w = tag_opt.map(|(_, w)| w + 4.0).unwrap_or(0.0);
-    // Keep exact `370px` text boundary (`372..742px`) so `RightStickerHoverTag` (`30×17`) sits
-    // cleanly at `x = 742..772px` (`16px` right overhang past the `756px` card edge!).
     let avail_title_px = 321.0 - tag_w - if selected_with_tag { 6.0 } else { 0.0 };
     let max_units = ((avail_title_px / 7.1).floor() as usize).max(12);
     let title_trunc = truncate_visual_units(&item.title, max_units);
@@ -566,7 +825,7 @@ fn view_news_line_row<'a>(
 }
 
 /// Truncates single-line CJK/ASCII strings cleanly by visual halfwidth units (`CJK = 2`, `ASCII = 1`).
-fn truncate_visual_units(s: &str, max_units: usize) -> String {
+pub(crate) fn truncate_visual_units(s: &str, max_units: usize) -> String {
     let total: usize = s
         .chars()
         .map(|c| if c.is_ascii() { 1 } else { 2 })
@@ -590,365 +849,220 @@ fn truncate_visual_units(s: &str, max_units: usize) -> String {
 }
 
 // ============================================================================
-// Tab 1: SystemStat (`view_system_stat_tab`)
+// Tab 1: Surge-Inspired Server Status Matrix (`149:3098` & `164:4565`)
 // ============================================================================
+
+const CANONICAL_CN_DCS: &[(&str, &[&str])] = &[
+    (
+        "陆行鸟",
+        &[
+            "拉诺西亚",
+            "幻影群岛",
+            "神意之地",
+            "萌芽池",
+            "红玉海",
+            "宇宙和音",
+            "沃仙曦染",
+            "晨曦王座",
+        ],
+    ),
+    (
+        "莫古力",
+        &[
+            "潮风亭",
+            "神拳痕",
+            "白银乡",
+            "白金幻象",
+            "旅人栈桥",
+            "拂晓之间",
+            "龙巢神殿",
+            "梦羽宝境",
+        ],
+    ),
+    (
+        "猫小胖",
+        &[
+            "紫水栈桥",
+            "延夏",
+            "静语庄园",
+            "摩杜纳",
+            "海猫茶屋",
+            "柔风海湾",
+            "琥珀原",
+        ],
+    ),
+    (
+        "豆豆柴",
+        &["水晶塔", "银泪湖", "太阳海岸", "伊修加德", "红茶川"],
+    ),
+];
 
 fn view_system_stat_tab<'a>(
     props: &DashboardUpperProps<'a>,
     p: PaletteTokens,
 ) -> Element<'a, UiMessage> {
-    let selected_route = props
-        .routes
-        .iter()
-        .find(|r| r.effective_area_id() == props.selected_area_id);
-    let current_dc_name = selected_route
-        .map(|r| r.name.as_str())
-        .unwrap_or("豆豆柴");
+    let mut sections_col = column![].width(Length::Fill).height(Length::Fill);
 
-    let mut area_tabs = row![].spacing(8).align_y(Alignment::Center);
-    if !props.routes.is_empty() {
-        for (idx, route) in props.routes.iter().enumerate() {
-            let dot_color = if route.is_open { p.accent } else { p.danger };
-            let is_selected_dc = route.effective_area_id() == props.selected_area_id;
-            let focused = props.focus == FocusId::WorldAreaTab(idx);
-
-            area_tabs = area_tabs.push(
-                button(
-                    row![
-                        status_dot(dot_color),
-                        text(&route.name).size(FONT_BODY),
-                        if is_selected_dc {
-                            text("✓").size(FONT_SM).color(p.accent_active)
-                        } else {
-                            text("")
-                        },
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding(Padding::from([8.0, 14.0]))
-                .style(focusable_ghost_button(p, focused, is_selected_dc, RADIUS_MD))
-                .on_press(UiMessage::SelectDataCenter(
-                    route.effective_area_id().to_string(),
-                )),
-            );
+    for (dc_idx, &(dc_name, fallback_worlds)) in CANONICAL_CN_DCS.iter().enumerate() {
+        if dc_idx > 0 {
+            sections_col = sections_col.push(vertical_space());
         }
-    } else {
-        for (idx, grp) in props.world_groups.iter().enumerate() {
-            let any_open = grp.worlds.iter().any(|w| w.running);
-            let dot_color = if any_open { p.accent } else { p.danger };
-            let selected = idx == props.active_world_area_idx;
-            let focused = props.focus == FocusId::WorldAreaTab(idx);
-            area_tabs = area_tabs.push(
-                button(
-                    row![status_dot(dot_color), text(&grp.area_name).size(FONT_BODY)]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                )
-                .padding(Padding::from([8.0, 14.0]))
-                .style(focusable_ghost_button(p, focused, selected, RADIUS_MD))
-                .on_press(UiMessage::SelectWorldAreaTab(idx)),
-            );
+
+        let route_open = props
+            .routes
+            .iter()
+            .find(|r| r.name == dc_name)
+            .map(|r| r.is_open)
+            .unwrap_or(true);
+
+        let live_group = props.world_groups.iter().find(|g| g.area_name == dc_name);
+
+        let mut tiles_row = row![].spacing(4.0).height(Length::Fixed(57.0));
+        if let Some(grp) = live_group.filter(|g| !g.worlds.is_empty()) {
+            for w in grp.worlds.iter().take(8) {
+                tiles_row = tiles_row.push(view_world_tile(
+                    p,
+                    &w.name,
+                    w.running,
+                    w.transfer_out,
+                    w.transfer_in,
+                    w.can_create_char,
+                    w.special_tag(),
+                ));
+            }
+        } else {
+            for &w_name in fallback_worlds.iter().take(8) {
+                let fallback_w = CnWorldStatus {
+                    name: w_name.to_string(),
+                    running: route_open,
+                    is_new_preferred: false,
+                    is_preferred: false,
+                    transfer_in: false,
+                    transfer_out: false,
+                    can_create_char: false,
+                };
+                tiles_row = tiles_row.push(view_world_tile(
+                    p,
+                    w_name,
+                    fallback_w.running,
+                    fallback_w.transfer_out,
+                    fallback_w.transfer_in,
+                    fallback_w.can_create_char,
+                    fallback_w.special_tag(),
+                ));
+            }
         }
-    }
 
-    let mut worlds_col = column![].spacing(6);
-    let matched_group = props
-        .world_groups
-        .iter()
-        .find(|g| g.area_name == current_dc_name)
-        .or_else(|| props.world_groups.get(props.active_world_area_idx));
-
-    if let Some(active_grp) = matched_group {
-        for w in &active_grp.worlds {
-            let dot_c = if w.running { p.accent } else { p.danger };
-            let tier_c = if w.is_new_preferred || w.is_preferred {
-                p.accent_active
-            } else {
-                p.text_muted
-            };
-            let create_label = if !w.running {
-                "维护中"
-            } else if w.can_create_char {
-                "可建角"
-            } else {
-                "限制建角"
-            };
-            let create_c = if w.running && w.can_create_char {
-                p.accent
-            } else {
-                p.text_muted
-            };
-
-            let w_row = container(
-                row![
-                    status_dot(dot_c),
-                    text(&w.name).size(FONT_BODY).color(p.text_primary),
-                    horizontal_space(),
-                    container(text(w.tier_label()).size(FONT_XS).color(tier_c))
-                        .padding(Padding::from([2.0, 8.0]))
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(
-                                if w.is_new_preferred || w.is_preferred {
-                                    p.accent_soft_bg
-                                } else {
-                                    p.bg_app
-                                },
-                            )),
-                            border: Border {
-                                color: Color::TRANSPARENT,
-                                width: 0.0,
-                                radius: RADIUS_PILL.into(),
-                            },
-                            ..Default::default()
-                        }),
-                    text(create_label)
-                        .size(FONT_XS)
-                        .color(create_c)
-                        .width(Length::Fixed(56.0)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .padding(Padding::from([8.0, 12.0]))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(p.bg_surface_alt)),
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: RADIUS_SM.into(),
-                },
-                ..Default::default()
-            });
-            worlds_col = worlds_col.push(w_row);
-        }
-    } else {
-        for r in props.routes {
-            let dot_c = if r.is_open { p.accent } else { p.danger };
-            worlds_col = worlds_col.push(
-                container(
-                    row![
-                        status_dot(dot_c),
-                        text(&r.name).size(FONT_BODY).color(p.text_primary),
-                        horizontal_space(),
-                        text(&r.status_label).size(FONT_SM).color(p.text_secondary),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .padding(Padding::from([10.0, 12.0])),
-            );
-        }
-    }
-
-    let inner = container(
-        column![
-            row![
-                text("全区全服状态与进入大区").size(FONT_LG).color(p.text_primary),
-                horizontal_space(),
-                container(
-                    text(format!("当前进入大区：{current_dc_name}"))
-                        .size(FONT_XS)
-                        .color(p.accent_active),
-                )
-                .padding(Padding::from([4.0, 10.0]))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(p.accent_soft_bg)),
-                    border: Border {
-                        color: Color::TRANSPARENT,
-                        width: 0.0,
-                        radius: RADIUS_PILL.into(),
-                    },
-                    ..Default::default()
-                }),
-            ]
-            .align_y(Alignment::Center),
-            area_tabs,
-            horizontal_rule(1).style(move |_| rule::Style {
-                color: p.border_subtle,
-                width: 1,
-                radius: 0.0.into(),
-                fill_mode: rule::FillMode::Full,
-            }),
-            scrollable(worlds_col).height(Length::Fill),
+        let dc_section = column![
+            text(dc_name).size(FONT_LG).color(p.text_primary),
+            tiles_row,
         ]
-        .spacing(10)
-        .height(Length::Fill),
-    )
-    .padding(16.0)
-    .width(Length::Fill)
-    .height(Length::Fill);
+        .spacing(4.0)
+        .width(Length::Fixed(912.0));
 
-    mica_panel_card(inner, p, props.mica_set.map(|m| &m.legacy_panel), RADIUS_LG)
+        sections_col = sections_col.push(dc_section);
+    }
+
+    let inner = container(sections_col)
+        .padding(16.0)
+        .width(Length::Fixed(944.0))
+        .height(Length::Fixed(456.0));
+
+    let card = mica_bento_card(
+        inner,
+        p,
+        props.mica_set.map(|m| &m.status_panel),
+        944.0,
+        456.0,
+        RADIUS_MD,
+        false,
+    );
+
+    container(card)
+        .padding(Padding {
+            top: 8.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 8.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
-// ============================================================================
-// Tab 2: Pref & Account Logout (`view_pref_tab`)
-// ============================================================================
-
-fn view_pref_tab<'a>(
-    props: &DashboardUpperProps<'a>,
+/// Renders Figma `World tile` (`162:3568`): `110.5 × 57`, `p = 4px`, `rounded = 2px`,
+/// `#10B981` (`Operational`) / `#EF4444` (`Down`).
+fn view_world_tile<'a>(
     p: PaletteTokens,
+    world_name: &'a str,
+    operational: bool,
+    transfer_out: bool,
+    transfer_in: bool,
+    can_create_char: bool,
+    special_tag: &'static str,
 ) -> Element<'a, UiMessage> {
-    let busy = props.verify_or_patch_busy;
-    let verify_row = row![
-        button(
-            column![
-                text("2 秒快速完整性校验").size(FONT_BODY),
-                text("比对元数据索引，秒级排查异常缺失")
-                    .size(FONT_XS)
-                    .color(p.text_secondary),
-            ]
-            .spacing(3),
-        )
-        .padding(Padding::from([10.0, 14.0]))
-        .width(Length::FillPortion(1))
-        .style(focusable_outline_button(
-            p,
-            props.focus == FocusId::SettingsFastVerify,
-            RADIUS_MD,
-        ))
-        .on_press_maybe((!busy).then_some(UiMessage::StartVerify {
-            deep_and_repair: false,
-        })),
-        button(
-            column![
-                text("深度全量校验与单文件修复").size(FONT_BODY),
-                text("逐字节重算 MD5 并自动拉取受损文件")
-                    .size(FONT_XS)
-                    .color(p.text_secondary),
-            ]
-            .spacing(3),
-        )
-        .padding(Padding::from([10.0, 14.0]))
-        .width(Length::FillPortion(1))
-        .style(focusable_outline_button(
-            p,
-            props.focus == FocusId::SettingsDeepRepair,
-            RADIUS_MD,
-        ))
-        .on_press_maybe((!busy).then_some(UiMessage::StartVerify {
-            deep_and_repair: true,
-        })),
-    ]
-    .spacing(12);
+    let tile_bg = if operational { p.accent } else { p.danger };
 
-    let theme_label = if p.is_dark {
-        "当前外观：掌机深色模式（点击切换为官方浅灰白风格）"
-    } else {
-        "当前外观：官方浅灰白风格（点击切换为掌机深色模式）"
-    };
-    let theme_btn = button(text(theme_label).size(FONT_SM))
-        .padding(Padding::from([10.0, 14.0]))
-        .width(Length::Fill)
-        .style(focusable_outline_button(
-            p,
-            props.focus == FocusId::SettingsToggleTheme,
-            RADIUS_MD,
-        ))
-        .on_press(UiMessage::ToggleDarkMode);
-
-    let mut sec_links = row![].spacing(10);
-    for (idx, &(label, url)) in SECONDARY_PORTAL_LINKS.iter().enumerate() {
-        sec_links = sec_links.push(
-            button(text(label).size(FONT_SM))
-                .padding(Padding::from([8.0, 12.0]))
-                .width(Length::FillPortion(1))
-                .style(focusable_outline_button(
-                    p,
-                    props.focus == FocusId::SettingsSecondaryLink(idx),
-                    RADIUS_SM,
-                ))
-                .on_press(UiMessage::OpenExternalUrl(url.to_string())),
-        );
+    let mut icons_row = row![].spacing(2.0).align_y(Alignment::Center);
+    if transfer_out {
+        icons_row = icons_row.push(svg_icon(
+            SvgIcon::UserSharedLine,
+            14.0,
+            14.0,
+            Some(Color::WHITE),
+        ));
+    }
+    if transfer_in {
+        icons_row = icons_row.push(svg_icon(
+            SvgIcon::UserReceivedLine,
+            14.0,
+            14.0,
+            Some(Color::WHITE),
+        ));
+    }
+    if can_create_char {
+        icons_row = icons_row.push(svg_icon(
+            SvgIcon::UserAddLine,
+            14.0,
+            14.0,
+            Some(Color::WHITE),
+        ));
     }
 
-    let mut col = column![
-        row![
-            text("设置与客户端维护").size(FONT_LG).color(p.text_primary),
-            horizontal_space(),
-            text(props.version_label).size(FONT_XS).color(p.text_muted),
+    let bottom_row = row![
+        icons_row,
+        horizontal_space(),
+        text(special_tag)
+            .size(FONT_XS)
+            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.60))
+            .wrapping(text::Wrapping::None),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    container(
+        column![
+            text(world_name)
+                .size(FONT_BODY)
+                .color(Color::WHITE)
+                .wrapping(text::Wrapping::None),
+            vertical_space(),
+            bottom_row,
         ]
-        .align_y(Alignment::Center),
-        text(props.storage_summary).size(FONT_XS).color(p.text_muted),
-        horizontal_rule(1).style(move |_| rule::Style {
-            color: p.border_subtle,
-            width: 1,
-            radius: 0.0.into(),
-            fill_mode: rule::FillMode::Full,
-        }),
-        text("客户端校验与修复").size(FONT_SM).color(p.text_secondary),
-        verify_row,
-    ]
-    .spacing(8);
-
-    if let Some(err) = props.error_banner.filter(|s| !s.is_empty()) {
-        col = col.push(
-            container(text(err).size(FONT_XS).color(p.danger))
-                .padding(Padding::from([8.0, 12.0]))
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(p.danger_soft_bg)),
-                    border: Border {
-                        color: Color::TRANSPARENT,
-                        width: 0.0,
-                        radius: RADIUS_SM.into(),
-                    },
-                    ..Default::default()
-                }),
-        );
-    } else if !props.verify_banner.is_empty() {
-        col = col.push(
-            container(text(props.verify_banner).size(FONT_SM).color(p.accent_active))
-                .padding(Padding::from([8.0, 12.0]))
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(p.accent_soft_bg)),
-                    border: Border {
-                        color: Color::TRANSPARENT,
-                        width: 0.0,
-                        radius: RADIUS_SM.into(),
-                    },
-                    ..Default::default()
-                }),
-        );
-    }
-
-    col = col
-        .push(text("界面外观").size(FONT_SM).color(p.text_secondary))
-        .push(theme_btn)
-        .push(text("更多官方服务").size(FONT_SM).color(p.text_secondary))
-        .push(sec_links);
-
-    if props.is_logged_in {
-        let logout_btn = button(
-            row![
-                svg_icon(SvgIcon::LogoutBoxRLine, 16.0, 16.0, Some(p.danger)),
-                text(format!("退出当前通行证登录（{}）", props.account_masked))
-                    .size(FONT_SM)
-                    .color(p.danger),
-            ]
-            .spacing(8.0)
-            .align_y(Alignment::Center),
-        )
-        .padding(Padding::from([9.0, 14.0]))
         .width(Length::Fill)
-        .style(focusable_outline_button(
-            p,
-            props.focus == FocusId::SettingsLogout,
-            RADIUS_MD,
-        ))
-        .on_press(UiMessage::ConfirmLogout);
-
-        col = col
-            .push(text("通行证会话").size(FONT_SM).color(p.text_secondary))
-            .push(logout_btn);
-    }
-
-    let inner = container(scrollable(col).height(Length::Fill))
-        .padding(16.0)
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-    mica_panel_card(inner, p, props.mica_set.map(|m| &m.legacy_panel), RADIUS_LG)
+        .height(Length::Fill),
+    )
+    .padding(4.0)
+    .width(Length::Fixed(110.5))
+    .height(Length::Fixed(57.0))
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(tile_bg)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 2.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
 }

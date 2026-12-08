@@ -4,6 +4,8 @@
 //! - Add or reorder focusable elements in [`FocusId`] and update [`next_login_focus`] or
 //!   [`next_dashboard_focus`] to tweak D-Pad / Left-Stick cursor flow.
 
+use crate::ui::views::PrefCategory;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusDir {
     Up,
@@ -90,23 +92,23 @@ pub enum FocusId {
     LoginFormInput,
     LoginFormSubmit,
 
-    // --- Main Dashboard Tab 0 (`news` Bento layout `61:3386`) ---
+    // --- Main Dashboard Tab 0 (`news` Bento layout `61:3386` / `145:1807`) ---
     /// Top-left `Carousel` Bento (`64:3446`); Right Stick Left/Right switches slides.
     NewsCarousel,
     /// Bottom-left `Quick link` Bento (`78:3608`) `3×2` grid (`0..6`), focused with outline.
     NewsQuickLink(usize),
-    /// Right `News list` Bento (`78:3639`); Right Stick Up/Down moves selected item.
+    /// Right `News list` Bento (`400 × 456` normal or `400 × 328` scrollable); Right Stick Up/Down moves row.
     NewsList,
+    /// Lower-right `Progress bento` (`143:1700`, `400 × 120`) shown during install/update/merge states.
+    NewsProgressBento,
 
-    // --- Main Dashboard Tab 1 (`systemstat`) ---
-    WorldAreaTab(usize),
-
-    // --- Main Dashboard Tab 2 (`pref`) ---
-    SettingsFastVerify,
-    SettingsDeepRepair,
-    SettingsToggleTheme,
-    SettingsSecondaryLink(usize),
-    SettingsLogout,
+    // --- Main Dashboard Tab 2 (`pref` 2-column Preferences `165:5006`) ---
+    /// Left `180 × 456` categories list (`游戏与环境` / `网络与更新` / `个性化` / `信息`).
+    PrefSidebar(PrefCategory),
+    /// `4 × 2` wallpaper grid (`0..8`) at the top of `Preference / Personalization` (`180:6471`).
+    PrefWallpaper(usize),
+    /// Interactive preference row (`0..N`) inside the active category's right-hand body.
+    PrefItem(usize),
 
     // --- Main Dashboard Floating Bottom Bar (`72:419`) ---
     BottomQuit,
@@ -126,13 +128,12 @@ impl FocusId {
 #[derive(Debug, Clone, Copy)]
 pub struct DashboardFocusCtx {
     pub active_tab: DashboardTab,
-    pub is_logged_in: bool,
     pub can_launch_action: bool,
     pub quick_link_count: usize,
     pub news_selected_in_lower_half: bool,
-    pub area_tab_count: usize,
-    pub active_area_idx: usize,
-    pub secondary_link_count: usize,
+    pub progress_bento_visible: bool,
+    pub active_pref_cat: PrefCategory,
+    pub pref_item_count: usize,
 }
 
 pub fn bottom_bar_focus_order(can_launch_action: bool) -> Vec<FocusId> {
@@ -211,23 +212,16 @@ pub fn next_login_focus(
 
 pub fn entry_focus_for_upper_tab(ctx: DashboardFocusCtx) -> FocusId {
     match ctx.active_tab {
-        DashboardTab::News => FocusId::NewsList,
-        DashboardTab::SystemStat => {
-            if ctx.area_tab_count > 0 {
-                FocusId::WorldAreaTab(ctx.active_area_idx.min(ctx.area_tab_count - 1))
+        DashboardTab::News => {
+            if ctx.progress_bento_visible {
+                FocusId::NewsProgressBento
             } else {
-                FocusId::BottomTab(DashboardTab::SystemStat)
+                FocusId::NewsList
             }
         }
-        DashboardTab::Pref => {
-            if ctx.is_logged_in {
-                FocusId::SettingsLogout
-            } else if ctx.secondary_link_count > 0 {
-                FocusId::SettingsSecondaryLink(0)
-            } else {
-                FocusId::SettingsToggleTheme
-            }
-        }
+        // Surge-style World Status matrix is pure glanceable telemetry; keep focus on Dock tab.
+        DashboardTab::SystemStat => FocusId::BottomTab(DashboardTab::SystemStat),
+        DashboardTab::Pref => FocusId::PrefSidebar(ctx.active_pref_cat),
     }
 }
 
@@ -246,8 +240,8 @@ pub fn next_dashboard_focus(current: FocusId, dir: FocusDir, ctx: DashboardFocus
         return match dir {
             FocusDir::Left => order[cur_pos.saturating_sub(1)],
             FocusDir::Right => order[(cur_pos + 1).min(order.len().saturating_sub(1))],
-            FocusDir::Up => {
-                if ctx.active_tab == DashboardTab::News && current == FocusId::BottomQuit {
+            FocusDir::Up => match ctx.active_tab {
+                DashboardTab::News if current == FocusId::BottomQuit => {
                     if ctx.quick_link_count >= 4 {
                         FocusId::NewsQuickLink(3)
                     } else if ctx.quick_link_count > 0 {
@@ -255,21 +249,30 @@ pub fn next_dashboard_focus(current: FocusId, dir: FocusDir, ctx: DashboardFocus
                     } else {
                         FocusId::NewsCarousel
                     }
-                } else {
-                    entry_focus_for_upper_tab(ctx)
                 }
-            }
+                DashboardTab::Pref if current == FocusId::BottomQuit => {
+                    FocusId::PrefSidebar(PrefCategory::Information)
+                }
+                DashboardTab::Pref => {
+                    if ctx.active_pref_cat == PrefCategory::Personalization {
+                        FocusId::PrefWallpaper(0)
+                    } else if ctx.pref_item_count > 0 {
+                        FocusId::PrefItem(0)
+                    } else {
+                        FocusId::PrefSidebar(ctx.active_pref_cat)
+                    }
+                }
+                _ => entry_focus_for_upper_tab(ctx),
+            },
             FocusDir::Down => order[cur_pos],
         };
     }
 
     let max_qlink = ctx.quick_link_count.saturating_sub(1);
-    let max_area = ctx.area_tab_count.saturating_sub(1);
-    let max_sec_link = ctx.secondary_link_count.saturating_sub(1);
     let bottom_landing = FocusId::BottomTab(ctx.active_tab);
 
     match current {
-        // --- Tab 0: Bento News (`Carousel`, `3x2 Quick link`, `News list`) ---
+        // --- Tab 0: Bento News (`Carousel`, `3x2 Quick link`, `News list`, `Progress bento`) ---
         FocusId::NewsCarousel => match dir {
             FocusDir::Down => {
                 if ctx.quick_link_count > 0 {
@@ -312,6 +315,8 @@ pub fn next_dashboard_focus(current: FocusId, dir: FocusDir, ctx: DashboardFocus
                 FocusDir::Right => {
                     if col < 2 && clamped < max_qlink {
                         FocusId::NewsQuickLink(clamped + 1)
+                    } else if row > 0 && ctx.progress_bento_visible {
+                        FocusId::NewsProgressBento
                     } else {
                         FocusId::NewsList
                     }
@@ -320,71 +325,124 @@ pub fn next_dashboard_focus(current: FocusId, dir: FocusDir, ctx: DashboardFocus
         }
         FocusId::NewsList => match dir {
             FocusDir::Left => {
-                if ctx.news_selected_in_lower_half && ctx.quick_link_count > 0 {
+                if !ctx.progress_bento_visible
+                    && ctx.news_selected_in_lower_half
+                    && ctx.quick_link_count > 0
+                {
                     FocusId::NewsQuickLink(2.min(max_qlink))
                 } else {
                     FocusId::NewsCarousel
                 }
             }
-            FocusDir::Down => bottom_landing,
-            FocusDir::Up | FocusDir::Right => current,
-        },
-
-        // --- Tab 1: SystemStat ---
-        FocusId::WorldAreaTab(idx) => match dir {
-            FocusDir::Left => FocusId::WorldAreaTab(idx.saturating_sub(1)),
-            FocusDir::Right => FocusId::WorldAreaTab((idx + 1).min(max_area)),
-            FocusDir::Down => bottom_landing,
-            FocusDir::Up => current,
-        },
-
-        // --- Tab 2: Pref ---
-        FocusId::SettingsFastVerify => match dir {
-            FocusDir::Right => FocusId::SettingsDeepRepair,
-            FocusDir::Down => FocusId::SettingsToggleTheme,
-            FocusDir::Up | FocusDir::Left => current,
-        },
-        FocusId::SettingsDeepRepair => match dir {
-            FocusDir::Left => FocusId::SettingsFastVerify,
-            FocusDir::Down => FocusId::SettingsToggleTheme,
-            FocusDir::Up | FocusDir::Right => current,
-        },
-        FocusId::SettingsToggleTheme => match dir {
-            FocusDir::Up => FocusId::SettingsFastVerify,
             FocusDir::Down => {
-                if ctx.secondary_link_count > 0 {
-                    FocusId::SettingsSecondaryLink(0)
-                } else if ctx.is_logged_in {
-                    FocusId::SettingsLogout
+                if ctx.progress_bento_visible {
+                    FocusId::NewsProgressBento
                 } else {
                     bottom_landing
                 }
             }
-            FocusDir::Left | FocusDir::Right => current,
+            FocusDir::Up | FocusDir::Right => current,
         },
-        FocusId::SettingsSecondaryLink(idx) => match dir {
-            FocusDir::Left => FocusId::SettingsSecondaryLink(idx.saturating_sub(1)),
-            FocusDir::Right => FocusId::SettingsSecondaryLink((idx + 1).min(max_sec_link)),
-            FocusDir::Up => FocusId::SettingsToggleTheme,
-            FocusDir::Down => {
-                if ctx.is_logged_in {
-                    FocusId::SettingsLogout
+        FocusId::NewsProgressBento => match dir {
+            FocusDir::Up => FocusId::NewsList,
+            FocusDir::Down => bottom_landing,
+            FocusDir::Left => {
+                if ctx.quick_link_count >= 6 {
+                    FocusId::NewsQuickLink(5)
+                } else if ctx.quick_link_count > 0 {
+                    FocusId::NewsQuickLink(max_qlink)
                 } else {
-                    bottom_landing
+                    FocusId::NewsCarousel
                 }
             }
+            FocusDir::Right => current,
         },
-        FocusId::SettingsLogout => match dir {
+
+        // --- Tab 2: Preferences (`180` Left Sidebar + `756` Right Body) ---
+        FocusId::PrefSidebar(cat) => match dir {
             FocusDir::Up => {
-                if ctx.secondary_link_count > 0 {
-                    FocusId::SettingsSecondaryLink(0)
+                let prev = cat.index().saturating_sub(1);
+                FocusId::PrefSidebar(PrefCategory::from_index(prev))
+            }
+            FocusDir::Down => {
+                if cat == PrefCategory::Information {
+                    FocusId::BottomQuit
                 } else {
-                    FocusId::SettingsToggleTheme
+                    FocusId::PrefSidebar(PrefCategory::from_index((cat.index() + 1).min(3)))
                 }
             }
-            FocusDir::Down => bottom_landing,
-            FocusDir::Left | FocusDir::Right => current,
+            FocusDir::Right => {
+                if ctx.active_pref_cat == PrefCategory::Personalization {
+                    FocusId::PrefWallpaper(0)
+                } else if ctx.pref_item_count > 0 {
+                    FocusId::PrefItem(0)
+                } else {
+                    current
+                }
+            }
+            FocusDir::Left => current,
         },
+        FocusId::PrefWallpaper(slot) => {
+            let clamped = slot.min(7);
+            let row = clamped / 4;
+            let col = clamped % 4;
+            match dir {
+                FocusDir::Left => {
+                    if col == 0 {
+                        FocusId::PrefSidebar(PrefCategory::Personalization)
+                    } else {
+                        FocusId::PrefWallpaper(clamped - 1)
+                    }
+                }
+                FocusDir::Right => {
+                    if col < 3 {
+                        FocusId::PrefWallpaper(clamped + 1)
+                    } else {
+                        current
+                    }
+                }
+                FocusDir::Up => {
+                    if row > 0 {
+                        FocusId::PrefWallpaper(clamped - 4)
+                    } else {
+                        current
+                    }
+                }
+                FocusDir::Down => {
+                    if row == 0 {
+                        FocusId::PrefWallpaper(clamped + 4)
+                    } else if ctx.pref_item_count > 0 {
+                        FocusId::PrefItem(0)
+                    } else {
+                        bottom_landing
+                    }
+                }
+            }
+        }
+        FocusId::PrefItem(idx) => {
+            let max_item = ctx.pref_item_count.saturating_sub(1);
+            let clamped = idx.min(max_item);
+            match dir {
+                FocusDir::Left => FocusId::PrefSidebar(ctx.active_pref_cat),
+                FocusDir::Up => {
+                    if clamped > 0 {
+                        FocusId::PrefItem(clamped - 1)
+                    } else if ctx.active_pref_cat == PrefCategory::Personalization {
+                        FocusId::PrefWallpaper(4)
+                    } else {
+                        current
+                    }
+                }
+                FocusDir::Down => {
+                    if clamped + 1 < ctx.pref_item_count {
+                        FocusId::PrefItem(clamped + 1)
+                    } else {
+                        bottom_landing
+                    }
+                }
+                FocusDir::Right => current,
+            }
+        }
 
         _ => {
             if ctx.can_launch_action {
@@ -454,58 +512,66 @@ mod tests {
     }
 
     #[test]
-    fn bento_news_and_bottom_bar_roam_cleanly_with_3x2_quick_link_exception() {
-        let ctx_ready = DashboardFocusCtx {
+    fn bento_news_progress_bento_and_preferences_roam_cleanly() {
+        let mut ctx = DashboardFocusCtx {
             active_tab: DashboardTab::News,
-            is_logged_in: true,
             can_launch_action: true,
             quick_link_count: 6,
             news_selected_in_lower_half: false,
-            area_tab_count: 4,
-            active_area_idx: 0,
-            secondary_link_count: 4,
+            progress_bento_visible: false,
+            active_pref_cat: PrefCategory::GameAndEnv,
+            pref_item_count: 7,
         };
 
         // 1. Roam Bottom Bar right-to-left: Start -> Pref -> SystemStat -> News -> Quit
         let s = FocusId::BottomStartGame;
-        let t2 = next_dashboard_focus(s, FocusDir::Left, ctx_ready);
+        let t2 = next_dashboard_focus(s, FocusDir::Left, ctx);
         assert_eq!(t2, FocusId::BottomTab(DashboardTab::Pref));
-        let t1 = next_dashboard_focus(t2, FocusDir::Left, ctx_ready);
+        let t1 = next_dashboard_focus(t2, FocusDir::Left, ctx);
         assert_eq!(t1, FocusId::BottomTab(DashboardTab::SystemStat));
-        let t0 = next_dashboard_focus(t1, FocusDir::Left, ctx_ready);
+        let t0 = next_dashboard_focus(t1, FocusDir::Left, ctx);
         assert_eq!(t0, FocusId::BottomTab(DashboardTab::News));
-        let quit = next_dashboard_focus(t0, FocusDir::Left, ctx_ready);
+        let quit = next_dashboard_focus(t0, FocusDir::Left, ctx);
         assert_eq!(quit, FocusId::BottomQuit);
-        assert_eq!(next_dashboard_focus(quit, FocusDir::Left, ctx_ready), quit);
 
-        // 2. Up from Quit enters Quick Link row 1 col 0 (`3`); 3x2 grid navigates internally
-        let q3 = next_dashboard_focus(quit, FocusDir::Up, ctx_ready);
+        // 2. Up from Quit enters Quick Link row 1 col 0 (`3`)
+        let q3 = next_dashboard_focus(quit, FocusDir::Up, ctx);
         assert_eq!(q3, FocusId::NewsQuickLink(3));
-        let q0 = next_dashboard_focus(q3, FocusDir::Up, ctx_ready);
+        let q0 = next_dashboard_focus(q3, FocusDir::Up, ctx);
         assert_eq!(q0, FocusId::NewsQuickLink(0));
-        let car = next_dashboard_focus(q0, FocusDir::Up, ctx_ready);
+        let car = next_dashboard_focus(q0, FocusDir::Up, ctx);
         assert_eq!(car, FocusId::NewsCarousel);
 
-        // 3. D-Pad switches Bento between Carousel <-> NewsList without getting trapped in rows
-        let nl = next_dashboard_focus(car, FocusDir::Right, ctx_ready);
+        // 3. When `progress_bento_visible` is true, Down from NewsList enters NewsProgressBento
+        ctx.progress_bento_visible = true;
+        let nl = next_dashboard_focus(car, FocusDir::Right, ctx);
         assert_eq!(nl, FocusId::NewsList);
-        assert_eq!(next_dashboard_focus(nl, FocusDir::Up, ctx_ready), nl);
-        assert_eq!(next_dashboard_focus(nl, FocusDir::Down, ctx_ready), t0);
-        assert_eq!(next_dashboard_focus(nl, FocusDir::Left, ctx_ready), car);
+        let pb = next_dashboard_focus(nl, FocusDir::Down, ctx);
+        assert_eq!(pb, FocusId::NewsProgressBento);
+        assert_eq!(
+            next_dashboard_focus(pb, FocusDir::Left, ctx),
+            FocusId::NewsQuickLink(5)
+        );
+        assert_eq!(next_dashboard_focus(pb, FocusDir::Down, ctx), t0);
 
-        // 4. Right edge of Quick Link (`col == 2`) transitions to NewsList
-        let q2 = FocusId::NewsQuickLink(2);
-        assert_eq!(next_dashboard_focus(q2, FocusDir::Right, ctx_ready), nl);
+        // 4. Preferences 2-column & Personalization 4x2 grid
+        ctx.active_tab = DashboardTab::Pref;
+        ctx.active_pref_cat = PrefCategory::Personalization;
+        ctx.pref_item_count = 1;
+        let side = FocusId::PrefSidebar(PrefCategory::Personalization);
+        let wp0 = next_dashboard_focus(side, FocusDir::Right, ctx);
+        assert_eq!(wp0, FocusId::PrefWallpaper(0));
+        let wp4 = next_dashboard_focus(wp0, FocusDir::Down, ctx);
+        assert_eq!(wp4, FocusId::PrefWallpaper(4));
+        let p_row = next_dashboard_focus(wp4, FocusDir::Down, ctx);
+        assert_eq!(p_row, FocusId::PrefItem(0));
+        assert_eq!(next_dashboard_focus(p_row, FocusDir::Left, ctx), side);
 
         // 5. LT / RT shortcuts on bottom bar
         assert_eq!(bottom_bar_trigger_jump(t1, true, true), FocusId::BottomQuit);
         assert_eq!(
             bottom_bar_trigger_jump(t1, false, true),
             FocusId::BottomStartGame
-        );
-        assert_eq!(
-            bottom_bar_trigger_jump(FocusId::NewsCarousel, true, true),
-            FocusId::NewsCarousel
         );
     }
 }

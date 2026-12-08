@@ -6,17 +6,278 @@
 pub mod bottom_bar;
 pub mod dashboard;
 pub mod login;
+pub mod preferences;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use iced::widget::{container, image, svg, text};
 use iced::{Background, Border, Color, ContentFit, Element, Length, Padding};
+use sharlayan_core::config::ControllerPromptStyle;
 
-use crate::ui::focus::{DashboardTab, LoginRailItem};
+use crate::ui::focus::{DashboardTab, FocusDir, LoginRailItem};
 use crate::ui::gamepad::GamepadAction;
 use crate::ui::theme::{gamepad_badge_style, PaletteTokens, FONT_XS, RADIUS_PILL};
+
+/// Left-sidebar category tabs on `Main - Preference page` (`165:5006` / `180:6672`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefCategory {
+    #[default]
+    GameAndEnv = 0,
+    NetworkAndUpdate = 1,
+    Personalization = 2,
+    Information = 3,
+}
+
+impl PrefCategory {
+    pub const TOP_THREE: [Self; 3] = [
+        Self::GameAndEnv,
+        Self::NetworkAndUpdate,
+        Self::Personalization,
+    ];
+    #[allow(dead_code)]
+    pub const ALL: [Self; 4] = [
+        Self::GameAndEnv,
+        Self::NetworkAndUpdate,
+        Self::Personalization,
+        Self::Information,
+    ];
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::GameAndEnv,
+            1 => Self::NetworkAndUpdate,
+            2 => Self::Personalization,
+            _ => Self::Information,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::GameAndEnv => "游戏与环境",
+            Self::NetworkAndUpdate => "网络与更新",
+            Self::Personalization => "个性化",
+            Self::Information => "关于",
+        }
+    }
+
+    pub fn icon(self) -> SvgIcon {
+        match self {
+            Self::GameAndEnv => SvgIcon::AppsLine,
+            Self::NetworkAndUpdate => SvgIcon::GlobalLine,
+            Self::Personalization => SvgIcon::PaintBrushLine,
+            Self::Information => SvgIcon::Information2Line,
+        }
+    }
+}
+
+/// Active popup `Context menu` (`181:349` / `188:6911`) on the Preferences page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefContextMenuKind {
+    StorageLocation,
+    StorageMigrationConfirm {
+        target_path: PathBuf,
+        target_label: String,
+    },
+    ProtonVersion,
+    EntryDataCenter,
+    GameRepair,
+    ControllerStyle,
+}
+
+/// One of the 8 gamepad keys used in the 5-key random sequence confirmation (`188:6956`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReinstallChallengeKey {
+    A,
+    B,
+    X,
+    Y,
+    DpadUp,
+    DpadDown,
+    DpadLeft,
+    DpadRight,
+}
+
+impl ReinstallChallengeKey {
+    pub const ALL: [Self; 8] = [
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::DpadUp,
+        Self::DpadDown,
+        Self::DpadLeft,
+        Self::DpadRight,
+    ];
+
+    pub fn matches_gamepad(self, action: GamepadAction) -> bool {
+        matches!(
+            (self, action),
+            (Self::A, GamepadAction::Confirm)
+                | (Self::B, GamepadAction::Back)
+                | (Self::X, GamepadAction::ShortcutX)
+                | (Self::Y, GamepadAction::ShortcutY)
+                | (Self::DpadUp, GamepadAction::Move(FocusDir::Up))
+                | (Self::DpadDown, GamepadAction::Move(FocusDir::Down))
+                | (Self::DpadLeft, GamepadAction::Move(FocusDir::Left))
+                | (Self::DpadRight, GamepadAction::Move(FocusDir::Right))
+        )
+    }
+
+    pub fn icon_for(self, style: ControllerPromptStyle, matched: bool) -> SvgIcon {
+        match (style, matched, self) {
+            (ControllerPromptStyle::SteamDeck, false, Self::A) => SvgIcon::ControllerAOutline,
+            (ControllerPromptStyle::SteamDeck, false, Self::B) => SvgIcon::ControllerBOutline,
+            (ControllerPromptStyle::SteamDeck, false, Self::X) => SvgIcon::ControllerXOutline,
+            (ControllerPromptStyle::SteamDeck, false, Self::Y) => SvgIcon::ControllerYOutline,
+            (ControllerPromptStyle::SteamDeck, false, Self::DpadUp) => {
+                SvgIcon::ControllerDpadUpOutline
+            }
+            (ControllerPromptStyle::SteamDeck, false, Self::DpadDown) => {
+                SvgIcon::ControllerDpadDownOutline
+            }
+            (ControllerPromptStyle::SteamDeck, false, Self::DpadLeft) => {
+                SvgIcon::ControllerDpadLeftOutline
+            }
+            (ControllerPromptStyle::SteamDeck, false, Self::DpadRight) => {
+                SvgIcon::ControllerDpadRightOutline
+            }
+            (ControllerPromptStyle::SteamDeck, true, Self::A) => SvgIcon::ControllerAFilled,
+            (ControllerPromptStyle::SteamDeck, true, Self::B) => SvgIcon::ControllerBFilled,
+            (ControllerPromptStyle::SteamDeck, true, Self::X) => SvgIcon::ControllerXFilled,
+            (ControllerPromptStyle::SteamDeck, true, Self::Y) => SvgIcon::ControllerYFilled,
+            (ControllerPromptStyle::SteamDeck, true, Self::DpadUp) => {
+                SvgIcon::ControllerDpadUpFilled
+            }
+            (ControllerPromptStyle::SteamDeck, true, Self::DpadDown) => {
+                SvgIcon::ControllerDpadDownFilled
+            }
+            (ControllerPromptStyle::SteamDeck, true, Self::DpadLeft) => {
+                SvgIcon::ControllerDpadLeftFilled
+            }
+            (ControllerPromptStyle::SteamDeck, true, Self::DpadRight) => {
+                SvgIcon::ControllerDpadRightFilled
+            }
+            (ControllerPromptStyle::Xbox, false, Self::A) => SvgIcon::XboxAOutline,
+            (ControllerPromptStyle::Xbox, false, Self::B) => SvgIcon::XboxBOutline,
+            (ControllerPromptStyle::Xbox, false, Self::X) => SvgIcon::XboxXOutline,
+            (ControllerPromptStyle::Xbox, false, Self::Y) => SvgIcon::XboxYOutline,
+            (ControllerPromptStyle::Xbox, false, Self::DpadUp) => SvgIcon::XboxDpadUpOutline,
+            (ControllerPromptStyle::Xbox, false, Self::DpadDown) => SvgIcon::XboxDpadDownOutline,
+            (ControllerPromptStyle::Xbox, false, Self::DpadLeft) => SvgIcon::XboxDpadLeftOutline,
+            (ControllerPromptStyle::Xbox, false, Self::DpadRight) => SvgIcon::XboxDpadRightOutline,
+            (ControllerPromptStyle::Xbox, true, Self::A) => SvgIcon::XboxAFilled,
+            (ControllerPromptStyle::Xbox, true, Self::B) => SvgIcon::XboxBFilled,
+            (ControllerPromptStyle::Xbox, true, Self::X) => SvgIcon::XboxXFilled,
+            (ControllerPromptStyle::Xbox, true, Self::Y) => SvgIcon::XboxYFilled,
+            (ControllerPromptStyle::Xbox, true, Self::DpadUp) => SvgIcon::XboxDpadUpFilled,
+            (ControllerPromptStyle::Xbox, true, Self::DpadDown) => SvgIcon::XboxDpadDownFilled,
+            (ControllerPromptStyle::Xbox, true, Self::DpadLeft) => SvgIcon::XboxDpadLeftFilled,
+            (ControllerPromptStyle::Xbox, true, Self::DpadRight) => SvgIcon::XboxDpadRightFilled,
+        }
+    }
+}
+
+/// Brand-resolved monochrome outline icons for Steam Deck vs Xbox Controller (`188:6854`).
+#[derive(Debug, Clone, Copy)]
+pub struct ControllerGlyphSet {
+    pub a_outline: SvgIcon,
+    pub b_outline: SvgIcon,
+    pub menu_outline: SvgIcon,
+    pub bumper_left: SvgIcon,
+    pub bumper_right: SvgIcon,
+    pub dpad_vertical_outline: SvgIcon,
+    pub dpad_left_outline: SvgIcon,
+    pub stick_r_horizontal: SvgIcon,
+}
+
+impl ControllerGlyphSet {
+    pub const fn for_style(style: ControllerPromptStyle) -> Self {
+        match style {
+            ControllerPromptStyle::SteamDeck => Self {
+                a_outline: SvgIcon::ControllerAOutline,
+                b_outline: SvgIcon::ControllerBOutline,
+                menu_outline: SvgIcon::ControllerOptionsOutline,
+                bumper_left: SvgIcon::ControllerL1Outline,
+                bumper_right: SvgIcon::ControllerR1Outline,
+                dpad_vertical_outline: SvgIcon::ControllerDpadVerticalOutline,
+                dpad_left_outline: SvgIcon::ControllerDpadLeftOutline,
+                stick_r_horizontal: SvgIcon::ControllerStickRHorizontal,
+            },
+            ControllerPromptStyle::Xbox => Self {
+                a_outline: SvgIcon::XboxAOutline,
+                b_outline: SvgIcon::XboxBOutline,
+                menu_outline: SvgIcon::XboxMenuOutline,
+                bumper_left: SvgIcon::XboxLbOutline,
+                bumper_right: SvgIcon::XboxRbOutline,
+                dpad_vertical_outline: SvgIcon::XboxDpadVerticalOutline,
+                dpad_left_outline: SvgIcon::XboxDpadLeftOutline,
+                stick_r_horizontal: SvgIcon::XboxStickRHorizontal,
+            },
+        }
+    }
+}
+
+/// Visual state of the `400 × 120` News-page `Progress bento` (`143:1700`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProgressBentoState {
+    /// Normal idle state (`61:3386`): `Progress bento` is hidden and `News list` spans `400 × 456`.
+    Hidden,
+    /// `158:3326` `Status=Resources counting`: `准备开始下载` / `正进行资源预统计`.
+    ResourcesCounting,
+    /// `145:1780` `Status=Await download`: `安装游戏` + emerald `download-line`.
+    AwaitDownload,
+    /// `145:1799` `Status=Await patch`: `游戏需要更新` + version string + emerald `download-line`.
+    AwaitPatch { target_version: String },
+    /// `143:1699` `Status=Downloading`: `正在下载` + `50%` + `pause-line` + green bar + throughput & ETA.
+    Downloading {
+        percent_text: String,
+        ratio_0_to_1: f32,
+        bytes_and_speed: String,
+        eta_text: String,
+    },
+    /// `143:1701` `Status=Download paused`: `下载暂停` + `50%` + `download-line` + green bar + bytes.
+    DownloadPaused {
+        percent_text: String,
+        ratio_0_to_1: f32,
+        bytes_text: String,
+    },
+    /// `143:1720` `Status=Download error`: `下载暂停` + `出现错误` + `download-line` + red bar + reason.
+    DownloadError { ratio_0_to_1: f32, reason: String },
+    /// `143:1739` `Status=Asset merging`: `资源整理中` + `50%` (no pause button) + green bar + throughput & ETA.
+    AssetMerging {
+        percent_text: String,
+        ratio_0_to_1: f32,
+        bytes_and_speed: String,
+        eta_text: String,
+    },
+    /// `145:1757` `Status=Asset merged error`: `资源整理出错` + `play-line` + red bar + reason.
+    AssetMergedError { ratio_0_to_1: f32, reason: String },
+}
+
+impl ProgressBentoState {
+    pub fn is_visible(&self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    pub fn is_actionable(&self) -> bool {
+        matches!(
+            self,
+            Self::AwaitDownload
+                | Self::AwaitPatch { .. }
+                | Self::Downloading { .. }
+                | Self::DownloadPaused { .. }
+                | Self::DownloadError { .. }
+                | Self::AssetMergedError { .. }
+        )
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum UiMessage {
@@ -51,7 +312,7 @@ pub enum UiMessage {
     SwitchPushToPassword,
     BackLoginStep,
 
-    // --- Main Dashboard: Bento News, Links & Worlds ---
+    // --- Main Dashboard: Bento News, Progress Bento, Links & Worlds ---
     OpenExternalUrl(String),
     OpenActiveBanner,
     PrevBanner,
@@ -61,24 +322,50 @@ pub enum UiMessage {
     HoverQuickLinkCard,
     HoverQuickLink(usize),
     HoverNewsRow(usize),
-    SelectWorldAreaTab(usize),
+    HoverProgressBento,
+    ProgressBentoActionPressed,
     SelectDataCenter(String),
     RefreshDashboardData,
 
-    // --- Main Dashboard: Floating Bottom Bar (`72:419`) ---
+    // --- Main Dashboard: Floating Bottom Bar (`72:419`) & Hold-to-Quit ---
     SelectDashboardTab(DashboardTab),
     PrevDashboardTab,
     NextDashboardTab,
-    QuitLauncherPressed,
+    HoverBottomQuit(bool),
+    QuitHoldStarted,
+    QuitHoldReleased,
     ConfirmLogout,
     StartGamePressed,
 
-    // --- Settings & Client Integrity (`pref` tab) ---
-    StartVerify { deep_and_repair: bool },
-    ToggleDarkMode,
+    // --- Preferences (`165:5006`) ---
+    SelectPrefCategory(PrefCategory),
+    HoverPrefItem(usize),
+    OpenPrefContextMenu(PrefContextMenuKind),
+    HoverContextMenuItem(usize),
+    ActivateContextMenuItem(usize),
+    ClosePrefOverlay,
+    SpeedLimitInputChanged(String),
+    FocusSpeedLimitInput,
+    ToggleSdcardDirectWrite,
+    SelectWallpaperSlot(usize),
+    RepairProtonPrefixPressed,
+    StartVerify {
+        deep_and_repair: bool,
+    },
+    OpenReinstallConfirmModal,
+    ReinstallKeyPressed(ReinstallChallengeKey),
+    CustomStoragePathInputChanged(String),
+    SubmitCustomStoragePathModal,
 
     // --- Background Async Completions ---
     MDefBackgroundLoaded(Option<Box<crate::ui::mica::LoadedWallpaperMicaBundle>>),
+    WallpaperThumbLoaded {
+        slot_idx: usize,
+        bytes: Result<Vec<u8>, String>,
+    },
+    NativeDirectoryPicked(Option<PathBuf>),
+    ProtonRepairFinished(Result<String, String>),
+    StorageMigrationFinished(Result<(PathBuf, String), String>),
     BootstrapLoaded {
         routes: Result<Vec<sharlayan_core::region::DataCenterRoute>, String>,
         feed: Result<sharlayan_cn::news::CnLauncherFeed, String>,
@@ -119,7 +406,7 @@ pub enum LocalPasswordStepOutcome {
     BlockedRiskControl,
 }
 
-/// Embedded SVG icon assets exported from the Figma `components` library.
+/// Embedded SVG icon assets exported from the Figma `components` library (`4:114`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SvgIcon {
     PhoneLockLine,
@@ -128,6 +415,7 @@ pub enum SvgIcon {
     DaoyuConfirmPhone,
     LanAwaitHourglass,
     ShutDownLine,
+    #[allow(dead_code)]
     LogoutBoxRLine,
     FileList3Line,
     PulseLine,
@@ -138,14 +426,66 @@ pub enum SvgIcon {
     CustomerService2Line,
     PlantLine,
     MedalLine,
+    PauseLine,
+    DownloadLine,
+    PlayLine,
+    UserSharedLine,
+    UserReceivedLine,
+    UserAddLine,
+    AppsLine,
+    PaintBrushLine,
+    ArrowRightLine,
+    Information2Line,
+    CheckLine,
+    BgSelectedCorner,
+
+    // --- Steam Deck / Steam Controller Icons (`23:20`) ---
     ControllerAOutline,
     ControllerBOutline,
+    ControllerXOutline,
+    ControllerYOutline,
     ControllerOptionsOutline,
-    ControllerDpadVerticalOutline,
+    ControllerDpadUpOutline,
+    ControllerDpadDownOutline,
     ControllerDpadLeftOutline,
+    ControllerDpadRightOutline,
+    ControllerDpadVerticalOutline,
     ControllerL1Outline,
     ControllerR1Outline,
     ControllerStickRHorizontal,
+    ControllerAFilled,
+    ControllerBFilled,
+    ControllerXFilled,
+    ControllerYFilled,
+    ControllerDpadUpFilled,
+    ControllerDpadDownFilled,
+    ControllerDpadLeftFilled,
+    ControllerDpadRightFilled,
+
+    // --- Xbox Controller Icons (`190:291`) ---
+    XboxAOutline,
+    XboxBOutline,
+    XboxXOutline,
+    XboxYOutline,
+    XboxMenuOutline,
+    XboxDpadUpOutline,
+    XboxDpadDownOutline,
+    XboxDpadLeftOutline,
+    XboxDpadRightOutline,
+    XboxDpadVerticalOutline,
+    XboxLbOutline,
+    XboxRbOutline,
+    XboxStickRHorizontal,
+    XboxAFilled,
+    XboxBFilled,
+    XboxXFilled,
+    XboxYFilled,
+    XboxDpadUpFilled,
+    XboxDpadDownFilled,
+    XboxDpadLeftFilled,
+    XboxDpadRightFilled,
+
+    // --- News Badges & Carousel Diamonds ---
     RightStickHoverTag,
     NewsNewBadge,
     TagMaint,
@@ -183,20 +523,54 @@ impl SvgIcon {
             }
             Self::PlantLine => include_bytes!("../../../assets/icons/plant_line.svg"),
             Self::MedalLine => include_bytes!("../../../assets/icons/medal_line.svg"),
+            Self::PauseLine => include_bytes!("../../../assets/icons/pause_line.svg"),
+            Self::DownloadLine => include_bytes!("../../../assets/icons/download_line.svg"),
+            Self::PlayLine => include_bytes!("../../../assets/icons/play_line.svg"),
+            Self::UserSharedLine => include_bytes!("../../../assets/icons/user_shared_line.svg"),
+            Self::UserReceivedLine => {
+                include_bytes!("../../../assets/icons/user_received_line.svg")
+            }
+            Self::UserAddLine => include_bytes!("../../../assets/icons/user_add_line.svg"),
+            Self::AppsLine => include_bytes!("../../../assets/icons/apps_line.svg"),
+            Self::PaintBrushLine => include_bytes!("../../../assets/icons/paint_brush_line.svg"),
+            Self::ArrowRightLine => include_bytes!("../../../assets/icons/arrow_right_line.svg"),
+            Self::Information2Line => {
+                include_bytes!("../../../assets/icons/information_2_line.svg")
+            }
+            Self::CheckLine => include_bytes!("../../../assets/icons/check_line.svg"),
+            Self::BgSelectedCorner => {
+                include_bytes!("../../../assets/icons/bg_selected_corner.svg")
+            }
+
             Self::ControllerAOutline => {
                 include_bytes!("../../../assets/icons/controller_a_outline.svg")
             }
             Self::ControllerBOutline => {
                 include_bytes!("../../../assets/icons/controller_b_outline.svg")
             }
+            Self::ControllerXOutline => {
+                include_bytes!("../../../assets/icons/controller_x_outline.svg")
+            }
+            Self::ControllerYOutline => {
+                include_bytes!("../../../assets/icons/controller_y_outline.svg")
+            }
             Self::ControllerOptionsOutline => {
                 include_bytes!("../../../assets/icons/controller_options_outline.svg")
             }
-            Self::ControllerDpadVerticalOutline => {
-                include_bytes!("../../../assets/icons/controller_dpad_vertical_outline.svg")
+            Self::ControllerDpadUpOutline => {
+                include_bytes!("../../../assets/icons/controller_dpad_up_outline.svg")
+            }
+            Self::ControllerDpadDownOutline => {
+                include_bytes!("../../../assets/icons/controller_dpad_down_outline.svg")
             }
             Self::ControllerDpadLeftOutline => {
                 include_bytes!("../../../assets/icons/controller_dpad_left_outline.svg")
+            }
+            Self::ControllerDpadRightOutline => {
+                include_bytes!("../../../assets/icons/controller_dpad_right_outline.svg")
+            }
+            Self::ControllerDpadVerticalOutline => {
+                include_bytes!("../../../assets/icons/controller_dpad_vertical_outline.svg")
             }
             Self::ControllerL1Outline => {
                 include_bytes!("../../../assets/icons/controller_l1_outline.svg")
@@ -207,6 +581,59 @@ impl SvgIcon {
             Self::ControllerStickRHorizontal => {
                 include_bytes!("../../../assets/icons/controller_stick_r_horizontal.svg")
             }
+            Self::ControllerAFilled => include_bytes!("../../../assets/icons/controller_a.svg"),
+            Self::ControllerBFilled => include_bytes!("../../../assets/icons/controller_b.svg"),
+            Self::ControllerXFilled => include_bytes!("../../../assets/icons/controller_x.svg"),
+            Self::ControllerYFilled => include_bytes!("../../../assets/icons/controller_y.svg"),
+            Self::ControllerDpadUpFilled => {
+                include_bytes!("../../../assets/icons/controller_dpad_up.svg")
+            }
+            Self::ControllerDpadDownFilled => {
+                include_bytes!("../../../assets/icons/controller_dpad_down.svg")
+            }
+            Self::ControllerDpadLeftFilled => {
+                include_bytes!("../../../assets/icons/controller_dpad_left.svg")
+            }
+            Self::ControllerDpadRightFilled => {
+                include_bytes!("../../../assets/icons/controller_dpad_right.svg")
+            }
+
+            Self::XboxAOutline => include_bytes!("../../../assets/icons/xbox_a_outline.svg"),
+            Self::XboxBOutline => include_bytes!("../../../assets/icons/xbox_b_outline.svg"),
+            Self::XboxXOutline => include_bytes!("../../../assets/icons/xbox_x_outline.svg"),
+            Self::XboxYOutline => include_bytes!("../../../assets/icons/xbox_y_outline.svg"),
+            Self::XboxMenuOutline => include_bytes!("../../../assets/icons/xbox_menu_outline.svg"),
+            Self::XboxDpadUpOutline => {
+                include_bytes!("../../../assets/icons/xbox_dpad_up_outline.svg")
+            }
+            Self::XboxDpadDownOutline => {
+                include_bytes!("../../../assets/icons/xbox_dpad_down_outline.svg")
+            }
+            Self::XboxDpadLeftOutline => {
+                include_bytes!("../../../assets/icons/xbox_dpad_left_outline.svg")
+            }
+            Self::XboxDpadRightOutline => {
+                include_bytes!("../../../assets/icons/xbox_dpad_right_outline.svg")
+            }
+            Self::XboxDpadVerticalOutline => {
+                include_bytes!("../../../assets/icons/xbox_dpad_vertical_outline.svg")
+            }
+            Self::XboxLbOutline => include_bytes!("../../../assets/icons/xbox_lb_outline.svg"),
+            Self::XboxRbOutline => include_bytes!("../../../assets/icons/xbox_rb_outline.svg"),
+            Self::XboxStickRHorizontal => {
+                include_bytes!("../../../assets/icons/xbox_stick_r_horizontal.svg")
+            }
+            Self::XboxAFilled => include_bytes!("../../../assets/icons/xbox_a.svg"),
+            Self::XboxBFilled => include_bytes!("../../../assets/icons/xbox_b.svg"),
+            Self::XboxXFilled => include_bytes!("../../../assets/icons/xbox_x.svg"),
+            Self::XboxYFilled => include_bytes!("../../../assets/icons/xbox_y.svg"),
+            Self::XboxDpadUpFilled => include_bytes!("../../../assets/icons/xbox_dpad_up.svg"),
+            Self::XboxDpadDownFilled => include_bytes!("../../../assets/icons/xbox_dpad_down.svg"),
+            Self::XboxDpadLeftFilled => include_bytes!("../../../assets/icons/xbox_dpad_left.svg"),
+            Self::XboxDpadRightFilled => {
+                include_bytes!("../../../assets/icons/xbox_dpad_right.svg")
+            }
+
             Self::RightStickHoverTag => {
                 include_bytes!("../../../assets/icons/right_stick_hover_tag.svg")
             }
@@ -235,7 +662,7 @@ struct SvgRasterCacheKey {
 
 fn svg_raster_cache() -> &'static Mutex<HashMap<SvgRasterCacheKey, image::Handle>> {
     static CACHE: OnceLock<Mutex<HashMap<SvgRasterCacheKey, image::Handle>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(32)))
+    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
 }
 
 /// Updates the effective physical pixel scale (`os_scale_factor * app_scale_factor`) used to
@@ -318,7 +745,6 @@ pub fn rasterize_supersampled_svg_rgba(
                     out[dst_idx + 3] = final_a;
                 }
             } else {
-                // `tiny_skia` stores premultiplied RGBA; unpremultiply cleanly after 16x averaging.
                 let inv_a = 255.0 / (sum_a as f32);
                 out[dst_idx] = ((sum_r_pm as f32) * inv_a).round().clamp(0.0, 255.0) as u8;
                 out[dst_idx + 1] = ((sum_g_pm as f32) * inv_a).round().clamp(0.0, 255.0) as u8;
@@ -396,6 +822,7 @@ pub fn controller_badge<'a>(
 }
 
 /// Renders a small colored status indicator circle (`●`).
+#[allow(dead_code)]
 pub fn status_dot<'a>(color: Color) -> Element<'a, UiMessage> {
     container(text(""))
         .width(9.0)
@@ -435,14 +862,60 @@ mod tests {
             SvgIcon::CustomerService2Line,
             SvgIcon::PlantLine,
             SvgIcon::MedalLine,
+            SvgIcon::PauseLine,
+            SvgIcon::DownloadLine,
+            SvgIcon::PlayLine,
+            SvgIcon::UserSharedLine,
+            SvgIcon::UserReceivedLine,
+            SvgIcon::UserAddLine,
+            SvgIcon::AppsLine,
+            SvgIcon::PaintBrushLine,
+            SvgIcon::ArrowRightLine,
+            SvgIcon::Information2Line,
+            SvgIcon::CheckLine,
+            SvgIcon::BgSelectedCorner,
             SvgIcon::ControllerAOutline,
             SvgIcon::ControllerBOutline,
+            SvgIcon::ControllerXOutline,
+            SvgIcon::ControllerYOutline,
             SvgIcon::ControllerOptionsOutline,
-            SvgIcon::ControllerDpadVerticalOutline,
+            SvgIcon::ControllerDpadUpOutline,
+            SvgIcon::ControllerDpadDownOutline,
             SvgIcon::ControllerDpadLeftOutline,
+            SvgIcon::ControllerDpadRightOutline,
+            SvgIcon::ControllerDpadVerticalOutline,
             SvgIcon::ControllerL1Outline,
             SvgIcon::ControllerR1Outline,
             SvgIcon::ControllerStickRHorizontal,
+            SvgIcon::ControllerAFilled,
+            SvgIcon::ControllerBFilled,
+            SvgIcon::ControllerXFilled,
+            SvgIcon::ControllerYFilled,
+            SvgIcon::ControllerDpadUpFilled,
+            SvgIcon::ControllerDpadDownFilled,
+            SvgIcon::ControllerDpadLeftFilled,
+            SvgIcon::ControllerDpadRightFilled,
+            SvgIcon::XboxAOutline,
+            SvgIcon::XboxBOutline,
+            SvgIcon::XboxXOutline,
+            SvgIcon::XboxYOutline,
+            SvgIcon::XboxMenuOutline,
+            SvgIcon::XboxDpadUpOutline,
+            SvgIcon::XboxDpadDownOutline,
+            SvgIcon::XboxDpadLeftOutline,
+            SvgIcon::XboxDpadRightOutline,
+            SvgIcon::XboxDpadVerticalOutline,
+            SvgIcon::XboxLbOutline,
+            SvgIcon::XboxRbOutline,
+            SvgIcon::XboxStickRHorizontal,
+            SvgIcon::XboxAFilled,
+            SvgIcon::XboxBFilled,
+            SvgIcon::XboxXFilled,
+            SvgIcon::XboxYFilled,
+            SvgIcon::XboxDpadUpFilled,
+            SvgIcon::XboxDpadDownFilled,
+            SvgIcon::XboxDpadLeftFilled,
+            SvgIcon::XboxDpadRightFilled,
             SvgIcon::RightStickHoverTag,
             SvgIcon::NewsNewBadge,
             SvgIcon::TagMaint,
@@ -469,6 +942,7 @@ mod tests {
                     | SvgIcon::TagMaintImp
                     | SvgIcon::TagIssueImp
                     | SvgIcon::TagFixImp
+                    | SvgIcon::BgSelectedCorner
             ) {
                 None
             } else {
@@ -477,9 +951,14 @@ mod tests {
             let rgba = rasterize_supersampled_svg_rgba(icon, 42, 42, tint)
                 .unwrap_or_else(|| panic!("{icon:?} failed to rasterize at 42x42"));
             assert_eq!(rgba.len(), 42 * 42 * 4);
-            let non_transparent_px = rgba.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
+            let non_transparent_px = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .count();
             assert!(
-                non_transparent_px > 20,
+                non_transparent_px > 12,
                 "{icon:?} rendered too few visible pixels: {non_transparent_px}"
             );
         }

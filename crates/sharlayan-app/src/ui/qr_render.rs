@@ -122,3 +122,37 @@ pub fn render_carousel_banner_handle(img_bytes: &[u8]) -> Option<image::Handle> 
 
     Some(image::Handle::from_rgba(DST_W, DST_H, resized.into_raw()))
 }
+
+/// Decodes a launcher wallpaper (`JPEG`/`PNG`) and center-crops (`object-cover`) to `306 × 172`
+/// (`@2x` of the `153 × 86` Figma Personalization wallpaper thumbnail tile `180:6471`).
+pub fn render_wallpaper_thumb_handle(img_bytes: &[u8]) -> Option<image::Handle> {
+    const DST_W: u32 = 306;
+    const DST_H: u32 = 172;
+
+    let decoded = ::image::load_from_memory(img_bytes).ok()?;
+    let (src_w, src_h) = (decoded.width().max(1), decoded.height().max(1));
+
+    let target_aspect = DST_W as f64 / DST_H as f64;
+    let src_aspect = src_w as f64 / src_h as f64;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > target_aspect {
+        let cw = ((src_h as f64 * target_aspect).round() as u32)
+            .max(1)
+            .min(src_w);
+        ((src_w - cw) / 2, 0, cw, src_h)
+    } else {
+        let ch = ((src_w as f64 / target_aspect).round() as u32)
+            .max(1)
+            .min(src_h);
+        (0, (src_h - ch) / 2, src_w, ch)
+    };
+
+    let cropped = decoded.crop_imm(crop_x, crop_y, crop_w, crop_h);
+    let resized = ::image::imageops::resize(
+        &cropped,
+        DST_W,
+        DST_H,
+        ::image::imageops::FilterType::Triangle,
+    );
+
+    Some(image::Handle::from_rgba(DST_W, DST_H, resized.into_raw()))
+}

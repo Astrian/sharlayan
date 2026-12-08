@@ -43,15 +43,17 @@ Bazzite 根分区只读且默认未安装 `systemd-devel`（无 `libudev.h`）�
 
 | 文件路径 | 修改场景 | 注意事项 |
 | :--- | :--- | :--- |
-| `ui/theme.rs` | 修改色板（`PaletteTokens::light` / `dark`）、圆角、字号阶梯、底栏宽高与 `with_focus_outline` 描边 | 逻辑画布基准为 `960 × 540`；`with_focus_outline` 恒定占用 `4px` 外扩边距，外层间距需同步扣除 `FOCUS_OUTLINE_BLEED` |
-| `ui/mica.rs` | 调整 Bento 卡片与悬浮底栏的分离高斯模糊半径、鲜艳度提亮系数、`@2x` SDF 圆角与高光内描边或 Hover 阴影深度 | 统一复用 `mica_bento_card` / `mica_carousel_card` / `mica_bento_card_with_overhang` / `mica_dock_backdrop`，切勿在视图层手写裸 `rgba` 半透明背景（会透出未模糊锐利线条）；修改后建议同步更新 Figma `components` 页的 `Mica Surface` 组件集 |
-| `ui/focus.rs` | 调整十字键 / 左摇杆在 Bento 模块间的漫游路径（`3×2` 快捷链接九宫格为例外）及底栏 `LT / RT` 快捷跳转 | 全文件均为无副作用纯函数（`next_login_focus`、`next_dashboard_focus`、`bottom_bar_trigger_jump`），可直接按网格直觉增删 `FocusId` 分支 |
-| `ui/gamepad.rs` | 调整 `/dev/input/event*` 左/右摇杆死区迟滞带、右摇杆连发间隔（`320ms / 125ms`）或模拟扳机阈值 | 打开设备时务必用 `EVIOCGABS` 播种静态初始值，避免静态微偏误触发 |
-| `ui/qr_render.rs` | 调整二维码像素倍率或轮播图横幅 `680 × 266`（`@2x`）居中裁切与顶角 SDF 圆角遮罩 | `iced::widget::Image` 在 `0.13.4` 无内置 `border_radius`，圆角图片需在此处预烘焙 SDF Alpha |
-| `ui/views/login.rs` | 调整《使用前须知》及三模登录页（叨鱼扫码、手机浏览器 4 位 SAS 配对、虚拟键盘向导与底部手柄提示栏） | 仅接收只读 Props 并返回 `Element<UiMessage>`，严禁在视图函数内发起 I/O |
-| `ui/views/dashboard.rs` | 调整主界面 `news`（Bento 轮播、九宫格快捷链接与二进制版本、新闻话题流与右摇杆角标）、`systemstat`、`pref`（含账号登出）视图 | 固定高度卡片内避免过多 `spacing` 挤压末端文本至 `< 15.6px`（会触发 `cosmic-text` 整行剔除）；单行版本号需加 `.wrapping(Wrapping::None)` |
-| `ui/views/bottom_bar.rs` | 调整悬浮底栏（左侧红色电源退出按钮+脱敏账号、中间 `L1/R1` 三栏切换与绿黄红状态条、右侧主按钮与下载/合并双阶段实时进度条） | 新增 `Noto Serif SC Bold` 衬线字形（如未来 `"安装游戏"`）时，必须同步重生成 `assets/fonts/NotoSerifSC-Bold-Subset.ttf` 静态 `glyf` 子集 |
-| `ui/app.rs` | 编排自适应视口缩放、客户端路径防污染自愈、异步状态机、实时进度流水线与进程退出交接 | **所有同步网络/磁盘调用必须经由 `perform_blocking` 在独立 OS 线程执行**，切勿直接放进 `Task::perform(async move { ... })` 阻塞 `futures-executor` |
+| `ui/theme.rs` | 修改色板（`PaletteTokens::light` / `dark`）、圆角、字号阶梯、底栏宽高（`START_BTN_WIDTH = 174.0`）与 `with_focus_outline` 描边 | 逻辑画布基准为 `960 × 540`；`with_focus_outline` 恒定占用 `4px` 外扩边距，外层间距需同步扣除 `FOCUS_OUTLINE_BLEED` |
+| `ui/mica.rs` | 调整 Bento 卡片与悬浮底栏的高斯模糊半径、鲜艳度提亮、`@2x` SDF 圆角或 `DashboardMicaSet` 各卡片空间裁切坐标 | 统一复用 `mica_bento_card` / `mica_carousel_card` / `mica_bento_card_with_overhang` / `mica_dock_backdrop`，切勿在视图层手写裸 `rgba` 半透明背景；新增主面板时需在 `bake_dashboard_set` 中同步登记空间矩形 |
+| `ui/focus.rs` | 调整十字键 / 左摇杆在新闻页 Bento（含 `Progress bento`）、偏好设置双栏（含 `4×2` 壁纸网格）及底栏 `LT / RT` 间的漫游路径 | 全文件均为无副作用纯函数（`next_login_focus`、`next_dashboard_focus`、`bottom_bar_trigger_jump`），修改偏好设置条目数时需保持与 `preferences::pref_item_count_for_category` 一致 |
+| `ui/gamepad.rs` | 调整 `/dev/input/event*` 左/右摇杆死区迟滞带、右摇杆连发间隔（`320ms / 125ms`）、`ConfirmReleased` 释放事件或模拟扳机阈值 | 打开设备时务必用 `EVIOCGABS` 播种静态初始值；`BTN_SOUTH` 释放（`value == 0`）用于打断底栏长按退出计时 |
+| `ui/qr_render.rs` | 调整二维码像素倍率、轮播横幅 `680 × 266`（`@2x`）顶角 SDF 圆角裁切或壁纸缩略图 `306 × 172`（`@2x`）居中裁切 | `iced::widget::Image` 在 `0.13.4` 无内置 `border_radius`，圆角图片需在此处预烘焙 SDF Alpha；偏好设置 `153 × 86` 壁纸贴图为直角以贴合 `13 × 13` 选中三角角标 |
+| `ui/views/mod.rs` | 新增 `SvgIcon`（含 Steam Deck / Xbox 双品牌图标映射 `ControllerGlyphSet`）、`ProgressBentoState` 或 `UiMessage` | 新增 SVG 资产必须去除外框背板 `<rect>`，并同步加入 `tests::supersampled_svg_rasterizer_renders_all_embedded_icons_cleanly` |
+| `ui/views/login.rs` | 调整《使用前须知》及三模登录页（叨鱼扫码、手机浏览器 4 位 SAS 配对、虚拟键盘向导与底部动态品牌手柄提示栏） | 仅接收只读 Props 并返回 `Element<UiMessage>`，底部按键图标统一从 `ControllerGlyphSet::for_style` 解析 |
+| `ui/views/dashboard.rs` | 调整新闻页（轮播、九宫格快捷链接、双态 `News list` 可滚动列表与八态 `Progress bento`）及 Surge 风格四大区 `110.5 × 57` `World tile` 状态矩阵 | 固定高度卡片内避免过多 `spacing` 挤压末端文本至 `< 15.6px`（会触发 `cosmic-text` 整行剔除）；单行版本号与进度摘要需加 `.wrapping(Wrapping::None)` |
+| `ui/views/preferences.rs` | 调整四分类双栏偏好设置（`游戏与环境`、`网络与更新`、`个性化`、`关于`）、浮动 `Context menu`、5 键随机序列重装弹窗及自定义路径弹窗 | 右侧滚动面板内容宽度固定为 `628px`（左右预留 `FOCUS_OUTLINE_BLEED`）；增删可交互行时同步更新 `pref_item_count_for_category` 与 `app.rs` 中的 `activate_focused_pref_item` |
+| `ui/views/bottom_bar.rs` | 调整悬浮底栏（左侧长按退出电源按钮 + `Important ops tooltip`、中间 `L1/LB`/`R1/RB` 三栏切换、右侧统一 `174 × 60` 主按钮与窄体进度槽） | 新增 `Noto Serif SC Bold` 衬线字形（如 `启动游戏`、`前往登录`、`安装游戏`、`更新可用`、`还没开门`）时，必须同步重生成 `assets/fonts/NotoSerifSC-Bold-Subset.ttf` 静态 `glyf` 子集 |
+| `ui/app.rs` | 编排自适应视口缩放、长按退出 `0.9s` 计时、壁纸切换实时 Mica 重烘焙、存储位置切换/迁移与异步状态机 | **所有同步网络/磁盘调用必须经由 `perform_blocking` 在独立 OS 线程执行**，切勿直接放进 `Task::perform(async move { ... })` 阻塞 `futures-executor` |
 
 ---
 

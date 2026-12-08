@@ -25,8 +25,8 @@ pub const BOTTOM_BAR_WIDTH: f32 = 944.0;
 pub const BOTTOM_BAR_HEIGHT: f32 = 60.0;
 pub const BOTTOM_BAR_MARGIN: f32 = 8.0;
 pub const START_BTN_WIDTH: f32 = 174.0;
-pub const LOADING_BOX_WIDTH: f32 = 228.0;
 
+#[allow(dead_code)]
 pub const RADIUS_SM: f32 = 8.0;
 pub const RADIUS_MD: f32 = 8.0;
 pub const RADIUS_LG: f32 = 12.0;
@@ -248,6 +248,7 @@ pub fn gamepad_badge_style(p: PaletteTokens, on_accent: bool) -> impl Fn(&Theme)
 }
 
 /// Interactive surface button with crisp `emerald-500` gamepad Focus Ring.
+#[allow(dead_code)]
 pub fn focusable_ghost_button(
     p: PaletteTokens,
     focused: bool,

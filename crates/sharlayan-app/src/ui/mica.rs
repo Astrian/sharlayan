@@ -98,7 +98,11 @@ pub struct DashboardMicaSet {
     pub carousel_footer: DualModeMicaSurface,
     pub quick_links: DualModeMicaSurface,
     pub news_list: DualModeMicaSurface,
-    pub legacy_panel: DualModeMicaSurface,
+    pub news_list_compact: DualModeMicaSurface,
+    pub progress_bento: DualModeMicaSurface,
+    pub status_panel: DualModeMicaSurface,
+    pub pref_categories: DualModeMicaSurface,
+    pub pref_body: DualModeMicaSurface,
     pub bottom_bar: DualModeMicaSurface,
 }
 
@@ -172,9 +176,16 @@ impl MicaWallpaperSource {
         };
         let quick_links_rect = MicaRect::new(8.0, 176.0, 340.0, 288.0);
         let news_list_rect = MicaRect::new(356.0, 8.0, 400.0, 456.0);
+        let news_list_compact_rect = MicaRect::new(356.0, 8.0, 400.0, 328.0);
+        let progress_bento_rect = MicaRect::new(356.0, 344.0, 400.0, 120.0);
 
-        let upper_h = (vh as f32 - (BOTTOM_BAR_HEIGHT + BOTTOM_BAR_MARGIN * 2.0)).max(200.0);
-        let legacy_panel_rect = MicaRect::new(8.0, 12.0, 684.0, (upper_h - 16.0).max(160.0));
+        let upper_panel_w = (vw as f32 - 16.0).max(320.0);
+        let upper_panel_h = (vh as f32 - (BOTTOM_BAR_HEIGHT + BOTTOM_BAR_MARGIN * 2.0) - 8.0).max(200.0);
+        let status_panel_rect = MicaRect::new(8.0, 8.0, upper_panel_w, upper_panel_h);
+        let pref_categories_rect = MicaRect::new(8.0, 8.0, 180.0, upper_panel_h);
+        let pref_body_rect =
+            MicaRect::new(196.0, 8.0, (upper_panel_w - 188.0).max(200.0), upper_panel_h);
+
         let bar_rect = MicaRect::new(
             BOTTOM_BAR_MARGIN,
             vh as f32 - BOTTOM_BAR_MARGIN - BOTTOM_BAR_HEIGHT,
@@ -217,12 +228,44 @@ impl MicaWallpaperSource {
                 RADIUS_MD.into(),
                 MicaMaterialKind::BentoCard,
             ),
-            legacy_panel: bake_dual_surface(
+            news_list_compact: bake_dual_surface(
                 &bento_blurred,
                 vw,
                 vh,
-                legacy_panel_rect,
-                RADIUS_LG.into(),
+                news_list_compact_rect,
+                RADIUS_MD.into(),
+                MicaMaterialKind::BentoCard,
+            ),
+            progress_bento: bake_dual_surface(
+                &bento_blurred,
+                vw,
+                vh,
+                progress_bento_rect,
+                RADIUS_MD.into(),
+                MicaMaterialKind::BentoCard,
+            ),
+            status_panel: bake_dual_surface(
+                &bento_blurred,
+                vw,
+                vh,
+                status_panel_rect,
+                RADIUS_MD.into(),
+                MicaMaterialKind::BentoCard,
+            ),
+            pref_categories: bake_dual_surface(
+                &bento_blurred,
+                vw,
+                vh,
+                pref_categories_rect,
+                RADIUS_MD.into(),
+                MicaMaterialKind::BentoCard,
+            ),
+            pref_body: bake_dual_surface(
+                &bento_blurred,
+                vw,
+                vh,
+                pref_body_rect,
+                RADIUS_MD.into(),
                 MicaMaterialKind::BentoCard,
             ),
             bottom_bar: bake_dual_surface(
@@ -546,6 +589,7 @@ fn elevated_opaque_fill_style(p: PaletteTokens, radii: Radius) -> impl Fn(&Theme
 }
 
 /// Wraps a legacy fixed-size upper panel (`SystemStat` / `Pref`) with genuine frosted Mica backdrop.
+#[allow(dead_code)]
 pub fn mica_panel_card<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     palette: PaletteTokens,

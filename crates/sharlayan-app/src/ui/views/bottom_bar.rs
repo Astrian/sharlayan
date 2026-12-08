@@ -1,19 +1,26 @@
-//! Figma `944 × 60` Floating Acrylic Main Dashboard Bottom Bar (`ui/views/bottom_bar.rs`).
+//! Figma `944 × 60` Floating Mica Main Dashboard Bottom Bar (`ui/views/bottom_bar.rs`).
 //!
-//! Implements all Figma `Bottom bar` (`72:419`) states:
-//! - Left (`72:347`): Red `shut-down-line` (`24×24` Quit Launcher button) + `4×4` separator dot +
+//! Implements all 8 Figma `Bottom bar` (`72:419`) states with unified `174 × 60` narrow right status:
+//! - Left (`72:347`): Red `shut-down-line` (`24×24` Hold-to-Quit button) + `4×4` separator dot +
 //!   `som***@example.com` (or `"未登录"` when unauthenticated)
-//! - Center (`72:350`): `[L1]` + 3-Tab switcher (`news`, `systemstat` with Green/Yellow/Red DC bar, `pref`) + `[R1]`
-//! - Right (`72:357` / `72:376` / `72:395` / `72:415`):
+//! - Center (`72:350`): `[L1/LB]` + 3-Tab switcher (`news`, `systemstat` with Green/Yellow/Red DC bar, `pref`) + `[R1/RB]`
+//! - Right (`174 × 60` across all variants):
 //!   - Ready & Logged In -> `174 × 60` emerald gradient `"启动游戏"` (`Noto Serif SC Bold 24px`)
-//!   - Unauthenticated -> `174 × 60` emerald gradient `"前往登录"` (`Noto Serif SC Bold 24px`)
-//!   - Selected DC Maintenance -> `174 × 60` neutral grey `"还没开门"` (`Noto Serif SC Bold 24px`)
+//!   - Unauthenticated (`Ready`) -> `174 × 60` emerald gradient `"前往登录"` (`Noto Serif SC Bold 24px`)
+//!   - Await Install (`78:3566`) -> `174 × 60` emerald gradient `"安装游戏"` (`Noto Serif SC Bold 24px`)
+//!   - Await Patch (`145:2011`) -> `174 × 60` emerald gradient `"更新可用"` (`Noto Serif SC Bold 24px`)
+//!   - Selected DC Maintenance (`72:379`) -> `174 × 60` neutral grey `"还没开门"` (`Noto Serif SC Bold 24px`)
 //!   - Transitional (`CheckingVersion` / `Verifying` / `Launching`) -> `174 × 60` neutral grey `"请稍等"` (`MiSans 16px`)
-//!   - Asset / Patch Downloading & Merging -> `228 × 60` progress bar (`92 GB / 140 GB - 1h 05m 29s`, `MiSans 12px`)
+//!   - Downloading (`72:400`) / Asset Merging (`145:2637`) -> `174 × 60` narrow progress fill (`正在下载 - 约 1h` / `资源整理 - 约 1h`)
+//! - Overhanging `Important ops tooltip` (`147:2886` / `147:2898` at `x=24, y=448`): `(A) 按住以关闭启动器`.
 
 use iced::border::Radius;
-use iced::widget::{button, column, container, horizontal_space, row, stack, text, vertical_space};
+use iced::mouse;
+use iced::widget::{
+    button, column, container, horizontal_space, mouse_area, row, stack, text, vertical_space,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use sharlayan_core::config::ControllerPromptStyle;
 
 use crate::ui::focus::{DashboardTab, FocusId};
 use crate::ui::mica::{mica_dock_backdrop, DualModeMicaSurface};
@@ -21,10 +28,10 @@ use crate::ui::theme::{
     figma_bottom_bar_shadow_style, figma_controller_prompt_button_style,
     figma_launch_cta_button_style, figma_right_disabled_surface_style, figma_tab_item_button_style,
     with_focus_outline, PaletteTokens, BOTTOM_BAR_HEIGHT, BOTTOM_BAR_MARGIN, FOCUS_OUTLINE_BLEED,
-    FOCUS_OUTLINE_WIDTH, FONT_BODY, FONT_LG, FONT_SERIF_BOLD, FONT_XS, LOADING_BOX_WIDTH,
-    RADIUS_LG, RADIUS_PILL, START_BTN_WIDTH,
+    FOCUS_OUTLINE_WIDTH, FONT_BODY, FONT_LG, FONT_SERIF_BOLD, FONT_XS, RADIUS_LG, RADIUS_PILL,
+    START_BTN_WIDTH,
 };
-use crate::ui::views::{svg_icon, SvgIcon, UiMessage};
+use crate::ui::views::{svg_icon, ControllerGlyphSet, SvgIcon, UiMessage};
 
 /// Overall Data Center health indicator bar (`8 × 2`, `rounded-[3px]`) under the `systemstat` tab (`58:3157`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,26 +47,41 @@ pub enum DcOverallIndicator {
 #[derive(Debug, Clone)]
 pub enum BottomActionState {
     CheckingVersion,
+    AwaitInstall,
+    AwaitPatch,
+    CountingResources,
     Downloading {
         ratio_0_to_1: f32,
-        status_text: String,
+        dock_text: String,
+    },
+    DownloadPaused {
+        is_install: bool,
+    },
+    DownloadError {
+        is_install: bool,
     },
     ApplyingPatch {
         ratio_0_to_1: f32,
-        status_text: String,
+        dock_text: String,
     },
+    AssetMergeError,
     Verifying,
     Ready,
     Launching,
-    Error(String),
 }
 
 impl BottomActionState {
-    /// Returns true when the right-hand primary button is clickable (`启动游戏` or `前往登录`).
+    /// Returns true when the right-hand `174 × 60` primary CTA button is clickable.
     pub fn can_launch_or_login(&self, is_logged_in: bool, selected_area_open: bool) -> bool {
         match self {
-            Self::Ready | Self::Error(_) => !is_logged_in || selected_area_open,
+            Self::AwaitInstall
+            | Self::AwaitPatch
+            | Self::DownloadPaused { .. }
+            | Self::DownloadError { .. }
+            | Self::AssetMergeError => true,
+            Self::Ready => !is_logged_in || selected_area_open,
             Self::CheckingVersion
+            | Self::CountingResources
             | Self::Downloading { .. }
             | Self::ApplyingPatch { .. }
             | Self::Verifying
@@ -70,30 +92,50 @@ impl BottomActionState {
 
 pub struct BottomBarProps<'a> {
     pub palette: PaletteTokens,
+    pub controller_style: ControllerPromptStyle,
     pub focus: FocusId,
     pub active_tab: DashboardTab,
     pub dc_indicator: DcOverallIndicator,
     pub is_logged_in: bool,
     pub account_masked: &'a str,
     pub selected_area_open: bool,
+    pub quit_locked: bool,
     pub action_state: &'a BottomActionState,
     pub bottom_bar_mica: Option<&'a DualModeMicaSurface>,
 }
 
 pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> {
     let p = props.palette;
+    let glyphs = ControllerGlyphSet::for_style(props.controller_style);
     let can_start = props
         .action_state
         .can_launch_or_login(props.is_logged_in, props.selected_area_open);
 
     // ------------------------------------------------------------------------
-    // 1. Left: Quit Launcher (`shut-down-line` `24×24`) + `4×4` Dot + Account (`72:347`)
+    // 1. Left: Hold-to-Quit (`shut-down-line` `24×24`) + `4×4` Dot + Account (`72:347`)
     // ------------------------------------------------------------------------
-    let quit_focused = props.focus == FocusId::BottomQuit;
-    let quit_btn = button(svg_icon(SvgIcon::ShutDownLine, 24.0, 24.0, Some(p.danger)))
-        .padding(2.0)
-        .style(figma_controller_prompt_button_style(p))
-        .on_press(UiMessage::QuitLauncherPressed);
+    let quit_focused = props.focus == FocusId::BottomQuit && !props.quit_locked;
+    let quit_tint = if props.quit_locked {
+        Color {
+            a: 0.35,
+            ..p.danger
+        }
+    } else {
+        p.danger
+    };
+    let quit_visual = container(svg_icon(SvgIcon::ShutDownLine, 24.0, 24.0, Some(quit_tint)))
+        .padding(2.0);
+    let quit_interactive: Element<'a, UiMessage> = if props.quit_locked {
+        quit_visual.into()
+    } else {
+        mouse_area(quit_visual)
+            .on_enter(UiMessage::HoverBottomQuit(true))
+            .on_exit(UiMessage::HoverBottomQuit(false))
+            .on_press(UiMessage::QuitHoldStarted)
+            .on_release(UiMessage::QuitHoldReleased)
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    };
 
     let sep_dot = container(text(""))
         .width(Length::Fixed(4.0))
@@ -118,11 +160,9 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
         "未登录"
     };
 
-    // `8px` Figma gap between `24×24` power icon and `4×4` dot:
-    // `2px` button padding + `4px` focus bleed + `2px` spacing = `8px` exact!
     let left_slot: Element<'a, UiMessage> = container(
         row![
-            with_focus_outline(quit_btn, p, quit_focused, 4.0),
+            with_focus_outline(quit_interactive, p, quit_focused, 4.0),
             row![
                 sep_dot,
                 text(account_display).size(FONT_XS).color(p.text_secondary),
@@ -144,10 +184,10 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
     .into();
 
     // ------------------------------------------------------------------------
-    // 2. Center: `[L1]` + 3-Tab Bar (`news` / `systemstat` / `pref`) + `[R1]` (`72:350`)
+    // 2. Center: `[L1/LB]` + 3-Tab Bar (`news` / `systemstat` / `pref`) + `[R1/RB]` (`72:350`)
     // ------------------------------------------------------------------------
     let l1_btn = button(svg_icon(
-        SvgIcon::ControllerL1Outline,
+        glyphs.bumper_left,
         24.0,
         24.0,
         Some(p.text_secondary),
@@ -157,7 +197,7 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
     .on_press(UiMessage::PrevDashboardTab);
 
     let r1_btn = button(svg_icon(
-        SvgIcon::ControllerR1Outline,
+        glyphs.bumper_right,
         24.0,
         24.0,
         Some(p.text_secondary),
@@ -190,17 +230,31 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
     .align_y(Alignment::Center);
 
     // ------------------------------------------------------------------------
-    // 3. Right: Primary Action (`174 × 60`) or Download/Merge Progress (`228 × 60`)
+    // 3. Right: Unified `174 × 60` (`START_BTN_WIDTH`) Primary Action or Narrow Progress
     // ------------------------------------------------------------------------
     let right_slot: Element<'a, UiMessage> = match props.action_state {
+        BottomActionState::CountingResources => {
+            view_narrow_loading_progress_box(p, 0.0, "正在下载 - 预统计")
+        }
         BottomActionState::Downloading {
             ratio_0_to_1,
-            status_text,
+            dock_text,
         }
         | BottomActionState::ApplyingPatch {
             ratio_0_to_1,
-            status_text,
-        } => view_loading_progress_box(p, *ratio_0_to_1, status_text),
+            dock_text,
+        } => view_narrow_loading_progress_box(p, *ratio_0_to_1, dock_text),
+
+        BottomActionState::AwaitInstall
+        | BottomActionState::DownloadPaused { is_install: true }
+        | BottomActionState::DownloadError { is_install: true } => {
+            view_active_launch_button(p, "安装游戏")
+        }
+
+        BottomActionState::AwaitPatch
+        | BottomActionState::DownloadPaused { is_install: false }
+        | BottomActionState::DownloadError { is_install: false }
+        | BottomActionState::AssetMergeError => view_active_launch_button(p, "更新可用"),
 
         BottomActionState::CheckingVersion
         | BottomActionState::Verifying
@@ -216,7 +270,7 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
         .style(figma_right_disabled_surface_style(p))
         .into(),
 
-        BottomActionState::Ready | BottomActionState::Error(_) => {
+        BottomActionState::Ready => {
             if !props.is_logged_in {
                 view_active_launch_button(p, "前往登录")
             } else if props.selected_area_open {
@@ -239,7 +293,7 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
     };
 
     // ------------------------------------------------------------------------
-    // 4. Assemble Full-Width (`0.5rem = 8px` Margin) Acrylic Bar + Shadow + Focus Ring
+    // 4. Assemble Full-Width (`0.5rem = 8px` Margin) Mica Bar + Shadow + Focus Ring
     // ------------------------------------------------------------------------
     let bar_foreground = row![left_slot, horizontal_space(), right_slot]
         .width(Length::Fill)
@@ -313,6 +367,114 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
         .into()
 }
 
+/// Renders Figma `Important ops tooltip` (`147:2886` Default / `147:2898` `Press and hold`):
+/// `135 × 36`, `rounded-[4px]`, `bg-[rgba(71,85,105,0.95)]`, floating at `(x = 24, y = 448)`
+/// right above the bottom-left Quit Launcher icon (`147:2937`).
+pub fn view_quit_hold_tooltip<'a>(
+    controller_style: ControllerPromptStyle,
+    hold_ratio: Option<f32>,
+) -> Element<'a, UiMessage> {
+    const TOOLTIP_W: f32 = 156.0;
+    const TOOLTIP_H: f32 = 36.0;
+
+    let glyphs = ControllerGlyphSet::for_style(controller_style);
+    let text_color = Color::from_rgb(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0); // `#F1F5F9`
+
+    let base_bg: Element<'a, UiMessage> = container(text(""))
+        .width(Length::Fixed(TOOLTIP_W))
+        .height(Length::Fixed(TOOLTIP_H))
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                71.0 / 255.0,
+                85.0 / 255.0,
+                105.0 / 255.0,
+                0.95,
+            ))),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 4.0.into(),
+            },
+            ..Default::default()
+        })
+        .into();
+
+    let fill_w = hold_ratio
+        .map(|r| (TOOLTIP_W * r.clamp(0.0, 1.0)).round())
+        .unwrap_or(0.0);
+    let right_r = (fill_w - (TOOLTIP_W - 4.0)).clamp(0.0, 4.0);
+    let progress_layer: Element<'a, UiMessage> = row![
+        container(text(""))
+            .width(Length::Fixed(fill_w))
+            .height(Length::Fixed(TOOLTIP_H))
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    248.0 / 255.0,
+                    250.0 / 255.0,
+                    252.0 / 255.0,
+                    0.22,
+                ))),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: Radius {
+                        top_left: 4.0,
+                        top_right: right_r,
+                        bottom_right: right_r,
+                        bottom_left: 4.0,
+                    },
+                },
+                ..Default::default()
+            }),
+        horizontal_space(),
+    ]
+    .width(Length::Fixed(TOOLTIP_W))
+    .height(Length::Fixed(TOOLTIP_H))
+    .into();
+
+    let fg_row: Element<'a, UiMessage> = container(
+        row![
+            svg_icon(glyphs.a_outline, 24.0, 24.0, Some(text_color)),
+            text("按住以关闭启动器")
+                .size(FONT_XS)
+                .color(text_color)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(6.0)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding::from([0.0, 10.0]))
+    .width(Length::Fixed(TOOLTIP_W))
+    .height(Length::Fixed(TOOLTIP_H))
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .into();
+
+    let badge = stack![base_bg, progress_layer, fg_row]
+        .width(Length::Fixed(TOOLTIP_W))
+        .height(Length::Fixed(TOOLTIP_H));
+
+    container(
+        column![
+            vertical_space(),
+            row![
+                container(badge).padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 56.0,
+                    left: 24.0,
+                }),
+                horizontal_space(),
+            ],
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
 fn view_tab_item<'a>(
     p: PaletteTokens,
     tab: DashboardTab,
@@ -378,10 +540,7 @@ fn view_tab_item<'a>(
     with_focus_outline(btn, p, focused, 4.0)
 }
 
-fn view_active_launch_button<'a>(
-    p: PaletteTokens,
-    label: &'a str,
-) -> Element<'a, UiMessage> {
+fn view_active_launch_button<'a>(p: PaletteTokens, label: &'a str) -> Element<'a, UiMessage> {
     button(
         container(
             text(label)
@@ -402,14 +561,16 @@ fn view_active_launch_button<'a>(
     .into()
 }
 
-fn view_loading_progress_box<'a>(
+/// Narrow `174 × 60` (`START_BTN_WIDTH`) progress fill matching Figma `72:400` (`正在下载 - 约 1h`)
+/// and `145:2637` (`资源整理 - 约 1h`).
+fn view_narrow_loading_progress_box<'a>(
     p: PaletteTokens,
     ratio_0_to_1: f32,
     status_text: &'a str,
 ) -> Element<'a, UiMessage> {
     let clamped = ratio_0_to_1.clamp(0.0, 1.0);
-    let fill_w = (LOADING_BOX_WIDTH * clamped).round();
-    let right_r = (fill_w - (LOADING_BOX_WIDTH - RADIUS_LG)).clamp(0.0, RADIUS_LG);
+    let fill_w = (START_BTN_WIDTH * clamped).round();
+    let right_r = (fill_w - (START_BTN_WIDTH - RADIUS_LG)).clamp(0.0, RADIUS_LG);
 
     let fill_layer = row![
         container(text(""))
@@ -419,7 +580,7 @@ fn view_loading_progress_box<'a>(
                 background: Some(Background::Color(if p.is_dark {
                     Color::from_rgba(16.0 / 255.0, 185.0 / 255.0, 129.0 / 255.0, 0.34)
                 } else {
-                    Color::from_rgba(110.0 / 255.0, 231.0 / 255.0, 183.0 / 255.0, 0.42)
+                    Color::from_rgba(236.0 / 255.0, 253.0 / 255.0, 245.0 / 255.0, 0.42)
                 })),
                 border: Border {
                     color: Color::TRANSPARENT,
@@ -435,17 +596,22 @@ fn view_loading_progress_box<'a>(
             }),
         horizontal_space(),
     ]
-    .width(Length::Fixed(LOADING_BOX_WIDTH))
+    .width(Length::Fixed(START_BTN_WIDTH))
     .height(Length::Fill);
 
-    let label_layer = container(text(status_text).size(FONT_XS).color(p.text_secondary))
-        .width(Length::Fixed(LOADING_BOX_WIDTH))
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
+    let label_layer = container(
+        text(status_text)
+            .size(FONT_XS)
+            .color(p.text_secondary)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Fixed(START_BTN_WIDTH))
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center);
 
     container(stack![fill_layer, label_layer])
-        .width(Length::Fixed(LOADING_BOX_WIDTH))
+        .width(Length::Fixed(START_BTN_WIDTH))
         .height(Length::Fill)
         .style(figma_right_disabled_surface_style(p))
         .into()

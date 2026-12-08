@@ -8,6 +8,61 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// Handheld button prompt glyph theme (`个性化 -> 手柄按键提示`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControllerPromptStyle {
+    SteamDeck,
+    Xbox,
+}
+
+impl ControllerPromptStyle {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::SteamDeck => "Steam Deck / Steam Controller",
+            Self::Xbox => "Xbox Controller",
+        }
+    }
+
+    /// Auto-detects the host handheld brand on first launch (`/sys/devices/virtual/dmi/id/*`):
+    /// - ROG Ally / Ally X (`RC71L`, `RC72L`, `ROG Ally`), Legion Go, MSI Claw, GPD, AYANEO -> [`Self::Xbox`]
+    /// - Valve Steam Deck (`Jupiter`, `Galileo`) or generic desktop -> [`Self::SteamDeck`]
+    pub fn detect_default_for_host() -> Self {
+        let mut combined = String::new();
+        for rel in ["product_name", "board_name", "product_family", "sys_vendor"] {
+            if let Ok(s) = fs::read_to_string(Path::new("/sys/devices/virtual/dmi/id").join(rel)) {
+                combined.push_str(&s.to_ascii_lowercase());
+                combined.push(' ');
+            }
+        }
+        Self::classify_dmi_fingerprint(&combined)
+    }
+
+    pub fn classify_dmi_fingerprint(lower_dmi: &str) -> Self {
+        if lower_dmi.contains("jupiter")
+            || lower_dmi.contains("galileo")
+            || lower_dmi.contains("steam deck")
+        {
+            return Self::SteamDeck;
+        }
+        const XBOX_HANDHELD_TOKENS: &[&str] = &[
+            "rog ally",
+            "rc71l",
+            "rc72l",
+            "legion go",
+            "83e1",
+            "claw",
+            "ayaneo",
+            "onexplayer",
+            "gpd",
+        ];
+        if XBOX_HANDHELD_TOKENS.iter().any(|tok| lower_dmi.contains(tok)) {
+            return Self::Xbox;
+        }
+        Self::SteamDeck
+    }
+}
+
 /// Non-sensitive persistent user configuration (`~/.config/sharlayan/config.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LauncherConfig {
@@ -23,9 +78,27 @@ pub struct LauncherConfig {
     /// or `None` / `"default"` for `LauncherSkin3.0/images/m_def.jpg`.
     #[serde(default)]
     pub wallpaper_key: Option<String>,
+    /// Controller prompt glyph theme (`None` auto-detects ROG Ally -> Xbox, Steam Deck -> SteamDeck).
+    #[serde(default)]
+    pub controller_prompt_style: Option<ControllerPromptStyle>,
+    /// Download rate cap in `kB/s` (`0` = unlimited, matching `0 代表不作限制`).
+    #[serde(default)]
+    pub download_speed_limit_kbps: u64,
+    /// When true and target storage is `RemovableFlash` (SD card), write directly to SD card
+    /// skipping internal SSD staging (`SD 卡直接写入`).
+    #[serde(default)]
+    pub sdcard_direct_write: bool,
+    /// Explicit Proton tool directory name (`None` or `"auto"` = `"自动"`).
+    #[serde(default)]
+    pub preferred_proton_name: Option<String>,
 }
 
 impl LauncherConfig {
+    pub fn effective_controller_style(&self) -> ControllerPromptStyle {
+        self.controller_prompt_style
+            .unwrap_or_else(ControllerPromptStyle::detect_default_for_host)
+    }
+
     pub fn default_path() -> Option<PathBuf> {
         if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
             return Some(PathBuf::from(xdg).join("sharlayan/config.json"));

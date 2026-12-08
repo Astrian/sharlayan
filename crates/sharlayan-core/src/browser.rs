@@ -59,6 +59,52 @@ pub fn open_steam_onscreen_keyboard() {
     }
 }
 
+/// Attempts to open a native Desktop directory picker (`kdialog` or `zenity`) synchronously
+/// from a background worker thread. Returns `None` immediately when running inside `gamescope`
+/// (where external GTK/Qt dialogs cannot be driven reliably by gamepad) or if neither tool exists.
+pub fn try_pick_directory_native(initial_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if is_gamescope_compositor() {
+        return None;
+    }
+    let start_arg = initial_dir
+        .and_then(|p| p.to_str())
+        .unwrap_or(".");
+
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getexistingdirectory", start_arg, "--title", "选择《最终幻想14》客户端目录"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(std::path::PathBuf::from(s));
+            }
+        }
+        return None;
+    }
+
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--directory",
+            "--title=选择《最终幻想14》客户端目录",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(std::path::PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
 fn spawn_detached(program: &str, args: &[&str]) -> std::io::Result<()> {
     Command::new(program)
         .args(args)

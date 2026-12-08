@@ -44,11 +44,11 @@ pub const BENTO_QUICK_LINKS: &[(&str, &str)] = &[
     ),
     (
         "新人招待",
-        "https://actff1.web.sdo.com/20180707jifen/index.html",
+        "https://actff1.web.sdo.com/20250713_ZhaoDaiNew/index.html#/index",
     ),
     (
         "后勤补给站",
-        "https://actff1.web.sdo.com/20180525ighzp/index.html",
+        "https://actff1.web.sdo.com/project/141028dgf/index.html",
     ),
 ];
 
@@ -68,11 +68,11 @@ pub const SECONDARY_PORTAL_LINKS: &[(&str, &str)] = &[
     ("石之家社区", "https://ff14risingstones.web.sdo.com/"),
     (
         "萌新招待",
-        "https://actff1.web.sdo.com/20180707jifen/index.html",
+        "https://actff1.web.sdo.com/20250713_ZhaoDaiNew/index.html#/index",
     ),
     (
         "后勤补给站",
-        "https://actff1.web.sdo.com/20180525ighzp/index.html",
+        "https://actff1.web.sdo.com/project/141028dgf/index.html",
     ),
     (
         "客服中心",
@@ -137,6 +137,8 @@ pub struct CnWorldStatus {
     pub running: bool,
     pub is_new_preferred: bool,
     pub is_preferred: bool,
+    pub transfer_in: bool,
+    pub transfer_out: bool,
     pub can_create_char: bool,
 }
 
@@ -148,6 +150,17 @@ impl CnWorldStatus {
             "优待"
         } else {
             "通常"
+        }
+    }
+
+    /// Label shown on the bottom-right of Figma `World tile` (`162:3568`): empty on standard worlds.
+    pub fn special_tag(&self) -> &'static str {
+        if self.is_new_preferred {
+            "特别优待"
+        } else if self.is_preferred {
+            "优待"
+        } else {
+            ""
         }
     }
 }
@@ -164,6 +177,7 @@ pub struct CnLauncherFeed {
     pub news: Vec<CnNewsItem>,
     pub topics: Vec<CnNewsItem>,
     pub world_groups: Vec<CnAreaWorldGroup>,
+    pub wallpapers: Vec<CnBannerItem>,
 }
 
 #[derive(Deserialize)]
@@ -217,6 +231,10 @@ struct RawWorldEntry {
     #[serde(default)]
     isupgrade: bool,
     #[serde(default)]
+    isint: bool,
+    #[serde(default)]
+    isout: bool,
+    #[serde(default)]
     iscreate: bool,
 }
 
@@ -228,7 +246,7 @@ fn build_feed_agent() -> ureq::Agent {
         .build()
 }
 
-/// Fetches banners, official news, event topics, and per-World status (best-effort per section).
+/// Fetches banners, official news, event topics, per-World status, and official wallpapers (best-effort per section).
 pub fn fetch_cn_launcher_feed() -> Result<CnLauncherFeed, String> {
     let agent = build_feed_agent();
     let mut feed = CnLauncherFeed::default();
@@ -262,6 +280,12 @@ pub fn fetch_cn_launcher_feed() -> Result<CnLauncherFeed, String> {
     if let Ok(raw) = fetch_json_text(&agent, CN_WORLD_STATUS_URL) {
         if let Ok(parsed) = parse_world_status_json(&raw) {
             feed.world_groups = parsed;
+        }
+    }
+    if let Ok(raw) = fetch_json_text(&agent, CN_WALLPAPER_LIST_URL) {
+        if let Ok(mut parsed) = parse_banners_json(&raw) {
+            parsed.truncate(7);
+            feed.wallpapers = parsed;
         }
     }
 
@@ -407,6 +431,8 @@ pub fn parse_world_status_json(raw: &str) -> Result<Vec<CnAreaWorldGroup>, Strin
                     running: w.runing,
                     is_new_preferred: w.isnew,
                     is_preferred: w.isupgrade,
+                    transfer_in: w.isint,
+                    transfer_out: w.isout,
                     can_create_char: w.iscreate,
                 })
                 .collect(),
@@ -587,6 +613,41 @@ fn wallpaper_cache_path_for_key(safe_key: &str) -> Option<PathBuf> {
     })
 }
 
+/// Computes the stable cache key for a `CategoryCode=8322` official wallpaper entry
+/// (using `title` if ASCII-safe like `"bg1"`, otherwise `"wp_<id>"`).
+pub fn wallpaper_key_for_item(item: &CnBannerItem) -> String {
+    let clean: String = item
+        .title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if !clean.is_empty() {
+        clean
+    } else {
+        format!("wp_{}", item.id)
+    }
+}
+
+/// Loads a `CategoryCode=8322` wallpaper from XDG disk cache (`< 1ms`) or downloads and caches it.
+pub fn load_or_fetch_wallpaper_item_bytes(item: &CnBannerItem) -> Result<Vec<u8>, String> {
+    let safe_key = wallpaper_key_for_item(item);
+    if let Some(cache_path) = wallpaper_cache_path_for_key(&safe_key) {
+        if let Ok(bytes) = fs::read(&cache_path) {
+            if bytes.len() > 1024 {
+                return Ok(bytes);
+            }
+        }
+    }
+    let bytes = fetch_banner_image_bytes(&item.image_url)?;
+    if bytes.len() <= 1024 {
+        return Err("downloaded wallpaper image too small".to_string());
+    }
+    if let Some(cache_path) = wallpaper_cache_path_for_key(&safe_key) {
+        let _ = write_atomic_cache_file(&cache_path, &bytes);
+    }
+    Ok(bytes)
+}
+
 fn load_or_fetch_character_wallpaper(key: &str) -> Option<Vec<u8>> {
     let safe_key: String = key
         .chars()
@@ -613,7 +674,7 @@ fn load_or_fetch_character_wallpaper(key: &str) -> Option<Vec<u8>> {
     let items = parse_banners_json(&raw).ok()?;
     let matched = items
         .iter()
-        .find(|item| item.title.eq_ignore_ascii_case(&safe_key))
+        .find(|item| wallpaper_key_for_item(item).eq_ignore_ascii_case(&safe_key))
         .or_else(|| {
             if safe_key.eq_ignore_ascii_case("character") {
                 items.first()
@@ -622,14 +683,7 @@ fn load_or_fetch_character_wallpaper(key: &str) -> Option<Vec<u8>> {
             }
         })?;
 
-    let bytes = fetch_banner_image_bytes(&matched.image_url).ok()?;
-    if bytes.len() <= 1024 {
-        return None;
-    }
-    if let Some(cache_path) = wallpaper_cache_path_for_key(&safe_key) {
-        let _ = write_atomic_cache_file(&cache_path, &bytes);
-    }
-    Some(bytes)
+    load_or_fetch_wallpaper_item_bytes(matched).ok()
 }
 
 /// Loads `m_def.jpg` locally (`< 1ms`), or automatically downloads, MD5-verifies, and caches it
@@ -796,12 +850,16 @@ mod tests {
             parse_news_json_with_cutoff(news_json, 7, 24, Some(pub_ts + 25 * 3600)).unwrap();
         assert!(!stale[0].is_new);
 
-        let worlds_json = r#"{"IsSuccess":true,"Data":[{"AreaName":"陆行鸟","Group":[{"name":"拉诺西亚","runing":true,"isnew":false,"iscreate":false,"isupgrade":true}]}]}"#;
+        let worlds_json = r#"{"IsSuccess":true,"Data":[{"AreaName":"陆行鸟","Group":[{"name":"拉诺西亚","runing":true,"isnew":false,"isint":false,"isout":true,"iscreate":false,"isupgrade":true}]}]}"#;
         let groups = parse_world_status_json(worlds_json).unwrap();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].area_name, "陆行鸟");
         assert_eq!(groups[0].worlds[0].name, "拉诺西亚");
         assert_eq!(groups[0].worlds[0].tier_label(), "优待");
+        assert_eq!(groups[0].worlds[0].special_tag(), "优待");
+        assert!(!groups[0].worlds[0].transfer_in);
+        assert!(groups[0].worlds[0].transfer_out);
+        assert!(!groups[0].worlds[0].can_create_char);
     }
 
     #[test]
