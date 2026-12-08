@@ -255,34 +255,130 @@ pub struct PushMessageStatus {
     pub reason: Option<String>,
 }
 
-/// Stateful context held in memory when `staticLogin.json` requests secondary Daoyu OTP (`nextAction != 0`).
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct PendingSecondaryOtp {
-    guid: String,
-    account: String,
-    area_id: String,
-}
-
-impl fmt::Debug for PendingSecondaryOtp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PendingSecondaryOtp")
-            .field("guid", &"[REDACTED]")
-            .field("account_masked", &mask_account(&self.account))
-            .field("area_id", &self.area_id)
-            .finish()
-    }
-}
-
 /// Outcome of submitting a primary static password (`staticLogin.json`).
+///
+/// Note: interactive secondary SMS/OTP input is intentionally unsupported; accounts triggering
+/// extra verification (`nextAction != 0` or risk-control errors) transition directly to the
+/// `"无法登录"` guidance screen directing players to Daoyu QR scan or Daoyu 6-digit dynamic code.
+#[derive(Debug, Clone)]
 pub enum PrimaryCredentialOutcome {
     Authenticated {
         ticket: SensitiveTicket,
         session: SavedAuthSession,
     },
     NeedSecondaryOtp {
-        pending: PendingSecondaryOtp,
         prompt: String,
     },
+}
+
+/// Scrubs query strings and sensitive credential parameters (`password=`, `tgt=`, `CASTGC=`,
+/// `ticket=`, `autoLoginSessionKey=`, `codeKey=`, `sndaId=`, `inputUserId=`, `pushMsgSessionKey=`,
+/// `cdn_key=`) from arbitrary error messages so secrets never leak to UI, LAN frames, or stderr.
+pub fn sanitize_http_error_secrets(raw: &str) -> String {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "password",
+        "dynamicpwd",
+        "tgt",
+        "castgc",
+        "ticket",
+        "autologinsessionkey",
+        "keepluginkey",
+        "codekey",
+        "sndaid",
+        "inputuserid",
+        "pushmsgsessionkey",
+        "cdn_key",
+        "secret",
+    ];
+
+    // 1. Strip any `?query` segment attached to `http://` or `https://` URLs.
+    let mut url_scrubbed = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(scheme_pos) = rest
+        .find("https://")
+        .into_iter()
+        .chain(rest.find("http://"))
+        .min()
+    {
+        url_scrubbed.push_str(&rest[..scheme_pos]);
+        let after_scheme = &rest[scheme_pos..];
+        let url_end = after_scheme
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ';'))
+            .unwrap_or(after_scheme.len());
+        let url_token = &after_scheme[..url_end];
+        if let Some((base, _query)) = url_token.split_once('?') {
+            url_scrubbed.push_str(base);
+            url_scrubbed.push_str("?[REDACTED]");
+        } else {
+            url_scrubbed.push_str(url_token);
+        }
+        rest = &after_scheme[url_end..];
+    }
+    url_scrubbed.push_str(rest);
+
+    // 2. Defense-in-depth: redact standalone `key=value` sensitive tokens anywhere in the string.
+    let lower = url_scrubbed.to_ascii_lowercase();
+    let bytes = url_scrubbed.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(url_scrubbed.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let mut matched_key_len = None;
+        for &key in SENSITIVE_KEYS {
+            let kb = key.as_bytes();
+            if idx + kb.len() < lower_bytes.len()
+                && &lower_bytes[idx..idx + kb.len()] == kb
+                && lower_bytes[idx + kb.len()] == b'='
+            {
+                let prev_ok = idx == 0
+                    || !bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_';
+                if prev_ok {
+                    matched_key_len = Some(kb.len());
+                    break;
+                }
+            }
+        }
+
+        if let Some(klen) = matched_key_len {
+            out.push_str(&url_scrubbed[idx..idx + klen + 1]);
+            out.push_str("[REDACTED]");
+            let val_start = idx + klen + 1;
+            let mut val_end = val_start;
+            while val_end < bytes.len() {
+                let c = bytes[val_end] as char;
+                if c.is_whitespace() || matches!(c, '&' | ';' | '"' | '\'' | ')' | ']' | ',') {
+                    break;
+                }
+                val_end += 1;
+            }
+            idx = val_end;
+        } else {
+            let ch = url_scrubbed[idx..].chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Formats a [`ureq::Error`] without embedding the request URL (which in `ureq 2.x`'s `Display`
+/// impl includes full GET query parameters and signed CDN tokens).
+pub fn format_redacted_ureq_error(context: &str, err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            format!("{context}: HTTP {code} ({})", resp.status_text())
+        }
+        ureq::Error::Transport(tr) => match tr.message() {
+            Some(msg) if !msg.trim().is_empty() => {
+                format!(
+                    "{context}: {:?} ({})",
+                    tr.kind(),
+                    sanitize_http_error_secrets(msg)
+                )
+            }
+            _ => format!("{context}: {:?}", tr.kind()),
+        },
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,6 +393,7 @@ struct CasEnvelope {
 
 pub struct SdoCasClient {
     agent: ureq::Agent,
+    base_url: String,
 }
 
 impl Default for SdoCasClient {
@@ -307,12 +404,20 @@ impl Default for SdoCasClient {
 
 impl SdoCasClient {
     pub fn new() -> Self {
+        Self::with_base_url(SDO_CAS_BASE)
+    }
+
+    pub fn with_base_url(base_url: impl Into<String>) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(15))
             .user_agent(SDO_USER_AGENT)
             .build();
-        Self { agent }
+        let normalized = base_url.into().trim_end_matches('/').to_string();
+        Self {
+            agent,
+            base_url: normalized,
+        }
     }
 
     fn common_query(area_id: &str) -> String {
@@ -324,7 +429,8 @@ impl SdoCasClient {
 
     fn fetch_guid(&self, area_id: &str) -> Result<String, String> {
         let url = format!(
-            "{SDO_CAS_BASE}/authen/getGuid.json?generateDynamicKey=1&{}",
+            "{}/authen/getGuid.json?generateDynamicKey=1&{}",
+            self.base_url,
             Self::common_query(area_id)
         );
         let env = self.get_cas_json(&url, None)?;
@@ -343,14 +449,15 @@ impl SdoCasClient {
     pub fn request_qr_login(&self, area_id: &str) -> Result<QrLoginChallenge, String> {
         let guid = self.fetch_guid(area_id)?;
         let url = format!(
-            "{SDO_CAS_BASE}/authen/getCodeKey.json?maxsize=145&{}",
+            "{}/authen/getCodeKey.json?maxsize=145&{}",
+            self.base_url,
             Self::common_query(area_id)
         );
         let resp = self
             .agent
             .get(&url)
             .call()
-            .map_err(|e| format!("failed to request Daoyu QR code: {e}"))?;
+            .map_err(|e| format_redacted_ureq_error("请求叨鱼二维码失败", e))?;
 
         let mut code_key = String::new();
         for cookie_hdr in resp.all("set-cookie") {
@@ -385,7 +492,8 @@ impl SdoCasClient {
         area_id: &str,
     ) -> Result<LoginPollOutcome, String> {
         let url = format!(
-            "{SDO_CAS_BASE}/authen/codeKeyLogin.json?codeKey={}&guid={}&autoLoginFlag=1&autoLoginKeepTime=14&serviceUrl={}&{}",
+            "{}/authen/codeKeyLogin.json?codeKey={}&guid={}&autoLoginFlag=1&autoLoginKeepTime=14&serviceUrl={}&{}",
+            self.base_url,
             urlencoding::encode(&challenge.code_key),
             urlencoding::encode(&challenge.guid),
             urlencoding::encode(SDO_SERVICE_URL),
@@ -409,16 +517,21 @@ impl SdoCasClient {
         };
 
         if !saved.tgt.is_empty() {
-            if let Ok(res) =
-                self.exchange_tgt_for_ticket(&saved.tgt, &guid, area_id, &saved.account_masked, &saved.auto_login_session_key)
-            {
+            if let Ok(res) = self.exchange_tgt_for_ticket(
+                &saved.tgt,
+                &guid,
+                area_id,
+                &saved.account_masked,
+                &saved.auto_login_session_key,
+            ) {
                 return Ok(res);
             }
         }
 
         if !saved.auto_login_session_key.is_empty() {
             let url = format!(
-                "{SDO_CAS_BASE}/authen/autoLogin.json?autoLoginSessionKey={}&guid={}&serviceUrl={}&{}",
+                "{}/authen/autoLogin.json?autoLoginSessionKey={}&guid={}&serviceUrl={}&{}",
+                self.base_url,
                 urlencoding::encode(&saved.auto_login_session_key),
                 urlencoding::encode(&guid),
                 urlencoding::encode(SDO_SERVICE_URL),
@@ -463,7 +576,8 @@ impl SdoCasClient {
         let guid = self.fetch_guid(area_id)?;
         let res = if let Some(acc) = account_opt.map(str::trim).filter(|s| !s.is_empty()) {
             let static_url = format!(
-                "{SDO_CAS_BASE}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
+                "{}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
+                self.base_url,
                 urlencoding::encode(acc),
                 urlencoding::encode(&normalized_code),
                 urlencoding::encode(&guid),
@@ -500,7 +614,8 @@ impl SdoCasClient {
         account_opt: Option<&str>,
     ) -> Result<(SensitiveTicket, SavedAuthSession), String> {
         let mut url = format!(
-            "{SDO_CAS_BASE}/authen/dynamicLogin.json?encryptFlag=0&guid={}&loginType=2&password={}&keepLoginFlag=1&autoLoginFlag=1&autoLoginKeepTime=14&serviceUrl={}&{}",
+            "{}/authen/dynamicLogin.json?encryptFlag=0&guid={}&loginType=2&password={}&keepLoginFlag=1&autoLoginFlag=1&autoLoginKeepTime=14&serviceUrl={}&{}",
+            self.base_url,
             urlencoding::encode(guid),
             urlencoding::encode(upper_code),
             urlencoding::encode(SDO_SERVICE_URL),
@@ -525,55 +640,9 @@ impl SdoCasClient {
         self.finalize_login_success(&env.data, castgc, guid, area_id, account_opt)
     }
 
-    /// Authenticates using account + static password (`staticLogin.json`), with optional secondary Daoyu OTP.
-    pub fn login_with_static_password(
-        &self,
-        account: &str,
-        password: &str,
-        optional_otp: Option<&str>,
-        area_id: &str,
-    ) -> Result<(SensitiveTicket, SavedAuthSession), String> {
-        let guid = self.fetch_guid(area_id)?;
-        let url = format!(
-            "{SDO_CAS_BASE}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
-            urlencoding::encode(account.trim()),
-            urlencoding::encode(password),
-            urlencoding::encode(&guid),
-            urlencoding::encode(SDO_SERVICE_URL),
-            Self::common_query(area_id)
-        );
-        let (env, castgc) = self.get_cas_json_with_cookie_capture(&url, None)?;
-        if env.return_code != 0 {
-            return Err(extract_cas_error(&env));
-        }
-        let next_action = env.data.get("nextAction").and_then(|v| v.as_i64()).unwrap_or(0);
-        if next_action != 0 {
-            if let Some(otp_raw) = optional_otp {
-                let mut upper_otp: String = otp_raw
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect::<String>()
-                    .to_uppercase();
-                if !upper_otp.is_empty() {
-                    let res = self.submit_secondary_dynamic_code(
-                        &guid,
-                        &upper_otp,
-                        area_id,
-                        Some(account),
-                    );
-                    upper_otp.zeroize();
-                    return res;
-                }
-            }
-            return Err(format!(
-                "当前账号开启了登录保护需二次验证 (nextAction={next_action}，请直接使用【叨鱼动态码】、【叨鱼推送】或在密码页一并填写动态码): {}",
-                extract_cas_error(&env)
-            ));
-        }
-        self.finalize_login_success(&env.data, castgc, &guid, area_id, Some(account))
-    }
-
-    /// Submits primary static password and preserves `guid` if CAS requests secondary Daoyu OTP (`nextAction != 0`).
+    /// Submits primary static password (`staticLogin.json`). If CAS requests extra verification
+    /// (`nextAction != 0`), returns [`PrimaryCredentialOutcome::NeedSecondaryOtp`] so the UI
+    /// displays the `"无法登录"` guidance screen without collecting SMS OTP.
     pub fn submit_primary_password_step(
         &self,
         account: &str,
@@ -590,7 +659,8 @@ impl SdoCasClient {
 
         let guid = self.fetch_guid(area_id)?;
         let url = format!(
-            "{SDO_CAS_BASE}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
+            "{}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
+            self.base_url,
             urlencoding::encode(trimmed_acc),
             urlencoding::encode(password),
             urlencoding::encode(&guid),
@@ -608,41 +678,13 @@ impl SdoCasClient {
             .unwrap_or(0);
         if next_action != 0 {
             return Ok(PrimaryCredentialOutcome::NeedSecondaryOtp {
-                pending: PendingSecondaryOtp {
-                    guid,
-                    account: trimmed_acc.to_string(),
-                    area_id: area_id.to_string(),
-                },
-                prompt: "该账号已开启登录保护，请输入叨鱼 6 位动态密码完成验证".to_string(),
+                prompt: "服务器要求你进行额外验证。这导致 Sharlayan 无法直接登录到你的通行证。"
+                    .to_string(),
             });
         }
         let (ticket, session) =
             self.finalize_login_success(&env.data, castgc, &guid, area_id, Some(trimmed_acc))?;
         Ok(PrimaryCredentialOutcome::Authenticated { ticket, session })
-    }
-
-    /// Completes secondary 6-character Daoyu OTP verification on an existing `PendingSecondaryOtp` session.
-    pub fn complete_secondary_otp_step(
-        &self,
-        pending: &PendingSecondaryOtp,
-        otp_code: &str,
-    ) -> Result<(SensitiveTicket, SavedAuthSession), String> {
-        let mut upper_otp: String = otp_code
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_uppercase();
-        if upper_otp.is_empty() {
-            return Err("叨鱼动态密码不能为空".to_string());
-        }
-        let res = self.submit_secondary_dynamic_code(
-            &pending.guid,
-            &upper_otp,
-            &pending.area_id,
-            Some(&pending.account),
-        );
-        upper_otp.zeroize();
-        res
     }
 
     /// Queries `getPushMessageStatus.json` to check whether the account can receive Daoyu 1-tap Push.
@@ -656,7 +698,8 @@ impl SdoCasClient {
             return Err("登录账号不能为空".to_string());
         }
         let url = format!(
-            "{SDO_CAS_BASE}/authen/getPushMessageStatus.json?inputUserId={}&{}",
+            "{}/authen/getPushMessageStatus.json?inputUserId={}&{}",
+            self.base_url,
             urlencoding::encode(trimmed),
             Self::common_query(area_id)
         );
@@ -696,7 +739,8 @@ impl SdoCasClient {
     /// Best-effort cancellation of an in-flight Daoyu 1-tap Push challenge (`cancelPushMessage.json`).
     pub fn cancel_daoyu_push(&self, challenge: &PushLoginChallenge, area_id: &str) {
         let url = format!(
-            "{SDO_CAS_BASE}/authen/cancelPushMessage.json?pushMsgSessionKey={}&guid={}&{}",
+            "{}/authen/cancelPushMessage.json?pushMsgSessionKey={}&guid={}&{}",
+            self.base_url,
             urlencoding::encode(&challenge.push_session_key),
             urlencoding::encode(&challenge.guid),
             Self::common_query(area_id)
@@ -713,7 +757,8 @@ impl SdoCasClient {
     ) -> Result<PushLoginChallenge, String> {
         let guid = self.fetch_guid(area_id)?;
         let url = format!(
-            "{SDO_CAS_BASE}/authen/sendPushMessage.json?inputUserId={}&{}",
+            "{}/authen/sendPushMessage.json?inputUserId={}&{}",
+            self.base_url,
             urlencoding::encode(account.trim()),
             Self::common_query(area_id)
         );
@@ -750,7 +795,8 @@ impl SdoCasClient {
         area_id: &str,
     ) -> Result<LoginPollOutcome, String> {
         let url = format!(
-            "{SDO_CAS_BASE}/authen/pushMessageLogin.json?pushMsgSessionKey={}&guid={}&autoLoginFlag=1&autoLoginKeepTime=14&serviceUrl={}&{}",
+            "{}/authen/pushMessageLogin.json?pushMsgSessionKey={}&guid={}&autoLoginFlag=1&autoLoginKeepTime=14&serviceUrl={}&{}",
+            self.base_url,
             urlencoding::encode(&challenge.push_session_key),
             urlencoding::encode(&challenge.guid),
             urlencoding::encode(SDO_SERVICE_URL),
@@ -906,7 +952,8 @@ impl SdoCasClient {
     ) -> Result<(SensitiveTicket, SavedAuthSession), String> {
         let cookie = format!("CASTGC={tgt}");
         let sso_url = format!(
-            "{SDO_CAS_BASE}/authen/ssoLogin.json?tgt={}&guid={}&serviceUrl={}&{}",
+            "{}/authen/ssoLogin.json?tgt={}&guid={}&serviceUrl={}&{}",
+            self.base_url,
             urlencoding::encode(tgt),
             urlencoding::encode(guid),
             urlencoding::encode(SDO_SERVICE_URL),
@@ -966,7 +1013,7 @@ impl SdoCasClient {
         }
         let resp = req
             .call()
-            .map_err(|e| format!("CAS HTTP request failed: {e}"))?;
+            .map_err(|e| format_redacted_ureq_error("CAS 认证请求失败", e))?;
 
         let mut castgc = None;
         for hdr in resp.all("set-cookie") {
@@ -980,10 +1027,10 @@ impl SdoCasClient {
 
         let mut raw = resp
             .into_string()
-            .map_err(|e| format!("failed reading CAS response body: {e}"))?;
+            .map_err(|e| sanitize_http_error_secrets(&format!("读取 CAS 响应失败: {e}")))?;
         let json_slice = strip_jsonp(&raw);
         let parsed: CasEnvelope = serde_json::from_str(json_slice)
-            .map_err(|e| format!("failed parsing CAS JSON envelope: {e}"))?;
+            .map_err(|e| format!("解析 CAS 响应 JSON 失败: {e}"))?;
         raw.zeroize();
         Ok((parsed, castgc))
     }
@@ -1078,5 +1125,91 @@ mod tests {
         assert!(bmp.width >= 7 && bmp.height >= 7);
         let rendered = bmp.render_unicode_halfblock();
         assert!(!rendered.is_empty());
+    }
+
+    #[test]
+    fn cas_http_status_and_transport_errors_never_leak_passwords_tgt_or_account_query() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        const PW_SENTINEL: &str = "SENTINEL_PW_991_TOPSECRET";
+        const TGT_SENTINEL: &str = "SENTINEL_TGT_992_LONGTERM";
+        const AUTO_SENTINEL: &str = "SENTINEL_AUTO_993_KEEPKEY";
+        const USER_SENTINEL: &str = "SENTINEL_USER_994_PII";
+
+        // 1. Direct string sanitizer defense-in-depth check
+        let raw_leak = format!(
+            "https://cas.sdo.com/authen/staticLogin.json?inputUserId={USER_SENTINEL}&password={PW_SENTINEL}: status code 500 (tgt={TGT_SENTINEL}&autoLoginSessionKey={AUTO_SENTINEL})"
+        );
+        let scrubbed = sanitize_http_error_secrets(&raw_leak);
+        for s in [PW_SENTINEL, TGT_SENTINEL, AUTO_SENTINEL, USER_SENTINEL] {
+            assert!(
+                !scrubbed.contains(s),
+                "sanitizer leaked secret `{s}` in `{scrubbed}`"
+            );
+        }
+
+        // 2. End-to-end ureq::Error::Status(500) & Transport check against local Mock CAS server
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if req_str.contains("getGuid.json") {
+                    let body = r#"{"return_code":0,"data":{"guid":"mock_guid_001"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if idx == 1 {
+                    // Force `ureq::Error::Status(502, ...)` on `staticLogin.json?password=SENTINEL...`
+                    let body = "Bad Gateway";
+                    let resp = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    // Abrupt EOF before HTTP status line -> forces `ureq::Error::Transport` on `ssoLogin.json?tgt=SENTINEL...`
+                    drop(stream);
+                }
+            }
+        });
+
+        let cas = SdoCasClient::with_base_url(format!("http://{addr}"));
+        let pw_err = cas
+            .submit_primary_password_step(USER_SENTINEL, PW_SENTINEL, "8")
+            .expect_err("502 on staticLogin must fail");
+        for s in [PW_SENTINEL, USER_SENTINEL] {
+            assert!(
+                !pw_err.contains(s),
+                "CAS HTTP 502 error leaked `{s}`: {pw_err}"
+            );
+        }
+
+        let saved = SavedAuthSession {
+            tgt: TGT_SENTINEL.to_string(),
+            auto_login_session_key: AUTO_SENTINEL.to_string(),
+            guid: "mock_guid_001".to_string(),
+            account_masked: "SEN***PII".to_string(),
+            updated_unix_sec: 1,
+        };
+        // Next request (`ssoLogin.json`) drops TCP; `autoLogin.json` fails connect because server exits
+        let resume_err = cas
+            .resume_saved_session(&saved, "8")
+            .expect_err("dropped CAS connection must fail");
+        for s in [TGT_SENTINEL, AUTO_SENTINEL] {
+            assert!(
+                !resume_err.contains(s),
+                "CAS transport error leaked `{s}`: {resume_err}"
+            );
+        }
+
+        server_handle.join().unwrap();
     }
 }

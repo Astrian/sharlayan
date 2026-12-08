@@ -86,7 +86,6 @@ export function createMockPairingAndTransport(options: MockLanOptions = {}): {
 	let sasConfirmed = false
 	let currentAccount = ""
 	let pushPollCount = 0
-	let pendingSecondary = false
 
 	const transport: LanTransport = {
 		async fetchMeta(): Promise<LanMetaResponse> {
@@ -188,7 +187,6 @@ export function createMockPairingAndTransport(options: MockLanOptions = {}): {
 				}
 				case "submit_account": {
 					currentAccount = decodedAction.account.trim()
-					pendingSecondary = false
 					pushPollCount = 0
 					if (!currentAccount) {
 						reply = {
@@ -246,25 +244,10 @@ export function createMockPairingAndTransport(options: MockLanOptions = {}): {
 					const secret = decodedAction.secret.trim()
 					const ch =
 						decodedAction.channel === "auto" || !decodedAction.channel
-							? pendingSecondary
-								? "secondary_otp"
-								: classifyCredentialChannel(secret)
+							? classifyCredentialChannel(secret)
 							: decodedAction.channel
 
-					if (ch === "secondary_otp") {
-						if (secret.toLowerCase() === "wrong" || secret === "000000") {
-							reply = {
-								type: "retry_error",
-								message: "动态密码错误或已过期，请重新输入",
-							}
-						} else {
-							pendingSecondary = false
-							reply = {
-								type: "authenticated",
-								accountMasked: maskAccount(currentAccount),
-							}
-						}
-					} else if (secret === "wrong") {
+					if (secret === "wrong") {
 						reply = {
 							type: "retry_error",
 							message: "账号或密码不正确，请检查后重试",
@@ -276,12 +259,11 @@ export function createMockPairingAndTransport(options: MockLanOptions = {}): {
 							secret === "need2fa" ||
 							currentAccount.toLowerCase().includes("2fa"))
 					) {
-						pendingSecondary = true
 						reply = {
 							type: "need_secondary_otp",
 							accountMasked: maskAccount(currentAccount),
 							prompt:
-								"检测到异地或新设备登录保护，请输入「叨鱼」App 内的 6 位动态密码。",
+								"服务器要求你进行额外验证。这导致 Sharlayan 无法直接登录到你的通行证。",
 						}
 					} else {
 						reply = {

@@ -23,7 +23,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -223,8 +223,6 @@ pub enum CredentialChannel {
     DaoyuOtp,
     /// Static password (autofilled by mobile password manager).
     Password,
-    /// Secondary 6-character Daoyu dynamic code after static password triggered `nextAction != 0`.
-    SecondaryOtp,
 }
 
 /// Classifies a user-entered secret into `DaoyuOtp` (exact 6 ASCII alphanumeric chars) vs `Password`.
@@ -571,7 +569,16 @@ where
     let shared_pub_b64url = Arc::new(server_pub_b64url);
     let shared_dist = Arc::new(web_dist);
     let lock_state: Arc<Mutex<Option<HandshakeLockState>>> = Arc::new(Mutex::new(None));
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let (done_tx, done_rx) = mpsc::channel::<B::Output>();
+    const MAX_CONCURRENT_LAN_CONNS: usize = 16;
+
+    struct ActiveConnGuard(Arc<AtomicUsize>);
+    impl Drop for ActiveConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     let outcome = loop {
         if let Ok(output) = done_rx.try_recv() {
@@ -590,6 +597,17 @@ where
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_LAN_CONNS {
+                    let _ = write_http_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        b"Too Many Concurrent Connections",
+                    );
+                    continue;
+                }
+                active_conns.fetch_add(1, Ordering::AcqRel);
+                let conn_guard = ActiveConnGuard(Arc::clone(&active_conns));
 
                 let remaining = deadline
                     .saturating_duration_since(Instant::now())
@@ -604,6 +622,7 @@ where
                 let tx_conn = done_tx.clone();
 
                 thread::spawn(move || {
+                    let _guard = conn_guard;
                     if let Some(final_out) = handle_v2_http_conn(
                         &mut stream,
                         &tok,
@@ -657,12 +676,18 @@ where
     let hs_route = format!("{base_prefix}/api/handshake");
     let action_route = format!("{base_prefix}/api/action");
 
-    // 1. Static asset serving when `web/lan-auth/dist` is available (e.g. `/assets/...` or `/pair/<token>/assets/...`)
+    // 1. Static asset serving when `web/lan-auth/dist` is available.
+    // Token-prefixed paths (`/pair/<token>/...`) may read any safe static asset; unprefixed root
+    // asset requests emitted by Vite bundles are strictly limited to `assets/*` and `sharlayan.svg`
+    // (never `index.html`), preventing tokenless entry-page enumeration on the LAN.
     if method == "GET" && path != base_prefix && path != format!("{base_prefix}/") {
         if let Some(dist_root) = web_dist {
-            let rel_candidate = path
-                .strip_prefix(&format!("{base_prefix}/"))
-                .or_else(|| path.strip_prefix('/'));
+            let rel_candidate = if let Some(rel) = path.strip_prefix(&format!("{base_prefix}/")) {
+                Some(rel)
+            } else {
+                path.strip_prefix('/')
+                    .filter(|&rel| rel.starts_with("assets/") || rel == "sharlayan.svg")
+            };
             if let Some(rel) = rel_candidate {
                 if let Some((mime, bytes)) = read_safe_static_asset(dist_root, rel) {
                     let _ = write_http_response(stream, "200 OK", mime, &bytes);
@@ -1111,10 +1136,19 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
         return None;
     }
 
-    while total < header_end + content_len {
-        match stream.read(&mut buf[total..header_end + content_len]) {
+    // Copy any body prefix already read after `\r\n\r\n`, then stream remaining bytes into a
+    // dedicated `Vec<u8>` so `header_end + content_len > 16384` can never slice past `buf`!
+    let mut body_bytes = Vec::with_capacity(content_len);
+    let already_in_buf = total.saturating_sub(header_end).min(content_len);
+    if already_in_buf > 0 {
+        body_bytes.extend_from_slice(&buf[header_end..header_end + already_in_buf]);
+    }
+    let mut chunk = [0u8; 4096];
+    while body_bytes.len() < content_len {
+        let rem = (content_len - body_bytes.len()).min(chunk.len());
+        match stream.read(&mut chunk[..rem]) {
             Ok(0) => break,
-            Ok(n) => total += n,
+            Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10));
@@ -1131,7 +1165,6 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
             }
         }
     }
-    let body_bytes = buf[header_end..total.min(header_end + content_len)].to_vec();
     Some((method, path, body_bytes))
 }
 
@@ -1633,7 +1666,6 @@ const MOBILE_V2_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
   const FALLBACK_SPK = "__SHARLAYAN_PUBKEY__";
   let ttl = parseInt("__SHARLAYAN_TTL__", 10) || 180;
   let sessionKey = null;
-  let secondaryMode = false;
   let pushTimer = null;
 
   const ttlEl = document.getElementById("ttl");
@@ -1879,7 +1911,6 @@ const MOBILE_V2_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
   const badge = document.getElementById("channelBadge");
   secretInput.addEventListener("input", () => {
     const v = secretInput.value.trim();
-    if (secondaryMode) { badge.textContent = "二次验证：叨鱼 6 位动态密码"; return; }
     if (/^[A-Za-z0-9]{6}$/.test(v)) badge.textContent = "已识别为：叨鱼 6 位动态密码（自动转大写验证）";
     else if (v.length > 0) badge.textContent = "已识别为：静态密码渠道";
     else badge.textContent = "待输入";
@@ -1984,13 +2015,7 @@ mod tests {
                 (CredentialChannel::Password, "need2fa_pass") => {
                     Ok(CredentialStepOutcome::NeedSecondaryOtp {
                         account_masked: "fa***ck".into(),
-                        prompt: "请输入二次动态码".into(),
-                    })
-                }
-                (CredentialChannel::SecondaryOtp, "ZX98AB") => {
-                    Ok(CredentialStepOutcome::Authenticated {
-                        account_masked: "fa***ck".into(),
-                        output: "TICKET_OK_2FA".into(),
+                        prompt: "服务器要求你进行额外验证。这导致 Sharlayan 无法直接登录到你的通行证。".into(),
                     })
                 }
                 _ => Ok(CredentialStepOutcome::RetryError {
@@ -2105,18 +2130,48 @@ mod tests {
             }),
             LanServerResponse::NeedSecondaryOtp { .. }
         ));
-        assert_eq!(
-            call_action(&LanClientAction::SubmitCredential {
-                channel: CredentialChannel::SecondaryOtp,
-                secret: "ZX98AB".into()
-            }),
-            LanServerResponse::Authenticated {
-                account_masked: "fa***ck".into()
-            }
-        );
+
+        // Also test near-16KiB header + 4KiB body (`header_end + content_len > 16384`) without panic,
+        // switching from blocked static password to 6-char Daoyu dynamic code (`BSTFMV`)!
+        let valid_otp_frame = serde_json::to_vec(
+            &encrypt_v2_json(
+                &k_enc,
+                &LanClientAction::SubmitCredential {
+                    channel: CredentialChannel::DaoyuOtp,
+                    secret: "BSTFMV".into(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut padded_body = valid_otp_frame;
+        padded_body.extend(std::iter::repeat_n(b' ', 3500));
+        {
+            let big_header_val = "x".repeat(14_500);
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = format!(
+                "POST /pair/{token}/api/action HTTP/1.1\r\nHost: localhost\r\nX-Pad: {big_header_val}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                padded_body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.write_all(&padded_body).unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            let split = find_subslice(&raw, b"\r\n\r\n").unwrap();
+            let hdr = String::from_utf8_lossy(&raw[..split]);
+            assert!(hdr.starts_with("HTTP/1.1 200 OK"), "unexpected status on large header+body: {hdr}");
+            let r_frame: V2CipherFrame = serde_json::from_slice(&raw[split + 4..]).unwrap();
+            let resp: LanServerResponse = decrypt_v2_json(&k_enc, &r_frame).unwrap();
+            assert_eq!(
+                resp,
+                LanServerResponse::Authenticated {
+                    account_masked: "fa***ck".into()
+                }
+            );
+        }
 
         match session.wait().unwrap() {
-            LanV2SessionResult::Authenticated(out) => assert_eq!(out, "TICKET_OK_2FA"),
+            LanV2SessionResult::Authenticated(out) => assert_eq!(out, "TICKET_OK_OTP"),
             _ => panic!("expected Authenticated"),
         }
 

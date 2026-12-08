@@ -234,24 +234,21 @@ describe("@sharlayan/lan-client full multi-round session & error tiers", () => {
 					err.canRetry === true,
 			)
 
-			// Correct static password under 2FA scenario -> triggers need_secondary_otp
+			// Correct static password under 2FA/risk-control scenario -> triggers need_secondary_otp ("无法登录" block)
 			const credRes = await session.submitPrimaryCredential(
 				"MyComplexStaticPassword!",
 			)
 			assert.equal(credRes.kind, "need_secondary_otp")
+			if (credRes.kind === "need_secondary_otp") {
+				assert.match(credRes.prompt, /额外验证/)
+			}
 
-			// Wrong secondary OTP -> recoverable RETRY_ERROR
-			await assert.rejects(
-				() => session.submitSecondaryOtp("000000"),
-				(err: unknown) =>
-					isLanAuthError(err) &&
-					err.code === "RETRY_ERROR" &&
-					err.tier === "recoverable",
-			)
-
-			// Valid secondary OTP -> completes session
-			const finalRes = await session.submitSecondaryOtp("BSTFMV")
-			assert.equal(finalRes.accountMasked, "13***00")
+			// Returning and using a 6-char Daoyu dynamic code completes the session cleanly
+			const finalRes = await session.submitPrimaryCredential("BSTFMV")
+			assert.equal(finalRes.kind, "authenticated")
+			if (finalRes.kind === "authenticated") {
+				assert.equal(finalRes.accountMasked, "13***00")
+			}
 		} finally {
 			session.dispose()
 		}

@@ -1,11 +1,12 @@
 //! Multi-round LAN companion v2 backend adapter bridging `sharlayan-lan-auth` to Shengqu `SdoCasClient`.
 //!
-//! Coordinates the 5-step YouTube-on-TV style handheld authentication flow:
+//! Coordinates the handheld mobile-assisted authentication flow:
 //! 1. Mutual ECDH SAS confirmation (enforced by `sharlayan-lan-auth`)
 //! 2. Account input (`begin_account`)
 //! 3. Automatic Daoyu 1-tap Push pre-check & trigger (`getPushMessageStatus` + `sendPushMessage`)
 //! 4. Seamless fallback to password / 6-char alphanumeric Daoyu dynamic password
-//! 5. Credential verification on handheld (including stateful `nextAction != 0` secondary OTP)
+//! 5. Credential verification on handheld (blocking extra-verification / risk-control accounts
+//!    with the unified `"无法登录"` guidance screen)
 
 use std::sync::Mutex;
 
@@ -18,22 +19,20 @@ use sharlayan_lan_auth::{
 use zeroize::Zeroize;
 
 use crate::auth::{
-    is_cas_risk_control_error, LoginPollOutcome, PendingSecondaryOtp, PrimaryCredentialOutcome,
-    PushLoginChallenge, SdoCasClient,
+    is_cas_risk_control_error, LoginPollOutcome, PrimaryCredentialOutcome, PushLoginChallenge,
+    SdoCasClient,
 };
 
 #[derive(Default)]
 struct CnSessionInner {
     account: String,
     active_push: Option<PushLoginChallenge>,
-    pending_secondary: Option<PendingSecondaryOtp>,
 }
 
 impl Drop for CnSessionInner {
     fn drop(&mut self) {
         self.account.zeroize();
         self.active_push = None;
-        self.pending_secondary = None;
     }
 }
 
@@ -45,8 +44,12 @@ pub struct CnLanAuthBackend {
 
 impl CnLanAuthBackend {
     pub fn new(area_id: impl Into<String>) -> Self {
+        Self::with_cas_client(area_id, SdoCasClient::new())
+    }
+
+    pub fn with_cas_client(area_id: impl Into<String>, cas: SdoCasClient) -> Self {
         Self {
-            cas: SdoCasClient::new(),
+            cas,
             area_id: area_id.into(),
             inner: Mutex::new(CnSessionInner::default()),
         }
@@ -71,7 +74,6 @@ impl LanAuthBackend for CnLanAuthBackend {
             if let Some(prev_push) = guard.active_push.take() {
                 self.cas.cancel_daoyu_push(&prev_push, &self.area_id);
             }
-            guard.pending_secondary = None;
             guard.account.zeroize();
             guard.account.push_str(trimmed);
         }
@@ -181,7 +183,7 @@ impl LanAuthBackend for CnLanAuthBackend {
         channel: CredentialChannel,
         secret: &str,
     ) -> Result<CredentialStepOutcome<Self::Output>, String> {
-        let (account, pending_opt) = {
+        let account = {
             let mut guard = self
                 .inner
                 .lock()
@@ -189,7 +191,7 @@ impl LanAuthBackend for CnLanAuthBackend {
             if let Some(prev_push) = guard.active_push.take() {
                 self.cas.cancel_daoyu_push(&prev_push, &self.area_id);
             }
-            (guard.account.clone(), guard.pending_secondary.clone())
+            guard.account.clone()
         };
 
         if account.trim().is_empty() {
@@ -199,37 +201,11 @@ impl LanAuthBackend for CnLanAuthBackend {
         }
 
         let effective_channel = match channel {
-            CredentialChannel::Auto => {
-                if pending_opt.is_some() {
-                    CredentialChannel::SecondaryOtp
-                } else {
-                    classify_credential_channel(secret)
-                }
-            }
+            CredentialChannel::Auto => classify_credential_channel(secret),
             explicit => explicit,
         };
 
         let result = match effective_channel {
-            CredentialChannel::SecondaryOtp => {
-                let Some(ref pending) = pending_opt else {
-                    return Ok(CredentialStepOutcome::RetryError {
-                        message: "二次验证上下文已失效，请重新输入密码".to_string(),
-                    });
-                };
-                match self.cas.complete_secondary_otp_step(pending, secret) {
-                    Ok((ticket, session)) => {
-                        let masked = ticket.account_masked().to_string();
-                        if let Ok(mut guard) = self.inner.lock() {
-                            guard.pending_secondary = None;
-                        }
-                        Ok(CredentialStepOutcome::Authenticated {
-                            account_masked: masked,
-                            output: (ticket, session),
-                        })
-                    }
-                    Err(msg) => Ok(CredentialStepOutcome::RetryError { message: msg }),
-                }
-            }
             CredentialChannel::DaoyuOtp => {
                 match self
                     .cas
@@ -288,23 +264,16 @@ impl CnLanAuthBackend {
                     output: (ticket, session),
                 })
             }
-            Ok(PrimaryCredentialOutcome::NeedSecondaryOtp { .. }) => {
+            Ok(PrimaryCredentialOutcome::NeedSecondaryOtp { prompt }) => {
                 let masked = mask_account(account);
-                if let Ok(mut guard) = self.inner.lock() {
-                    guard.pending_secondary = None;
-                }
                 Ok(CredentialStepOutcome::NeedSecondaryOtp {
                     account_masked: masked,
-                    prompt: "服务器要求你进行额外验证。这导致 Sharlayan 无法直接登录到你的通行证。"
-                        .to_string(),
+                    prompt,
                 })
             }
             Err(msg) => {
                 if is_cas_risk_control_error(&msg) {
                     let masked = mask_account(account);
-                    if let Ok(mut guard) = self.inner.lock() {
-                        guard.pending_secondary = None;
-                    }
                     return Ok(CredentialStepOutcome::NeedSecondaryOtp {
                         account_masked: masked,
                         prompt: "服务器要求你进行额外验证。这导致 Sharlayan 无法直接登录到你的通行证。"
@@ -314,5 +283,142 @@ impl CnLanAuthBackend {
                 Ok(CredentialStepOutcome::RetryError { message: msg })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn cn_lan_auth_backend_integrates_with_mock_cas_for_extra_verification_otp_and_secret_redaction() {
+        const SECRET_PW_SENTINEL: &str = "SENTINEL_LAN_PW_778899";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+
+                let (status, body) = if req.contains("getPushMessageStatus.json") {
+                    (
+                        "200 OK",
+                        r#"{"return_code":0,"data":{"appInstallStatus":0,"pushMessageSwitchStatus":0,"blackListStatus":0}}"#,
+                    )
+                } else if req.contains("getGuid.json") {
+                    ("200 OK", r#"{"return_code":0,"data":{"guid":"g_lan_01"}}"#)
+                } else if req.contains("staticLogin.json") && req.contains(SECRET_PW_SENTINEL) {
+                    ("500 Internal Server Error", "CAS upstream crash")
+                } else if req.contains("staticLogin.json") && req.contains("password=risk_next_action") {
+                    (
+                        "200 OK",
+                        r#"{"return_code":0,"data":{"nextAction":2,"failReason":"需短信验证"}}"#,
+                    )
+                } else if req.contains("staticLogin.json") && req.contains("password=risk_err_code") {
+                    (
+                        "200 OK",
+                        r#"{"return_code":-10821099,"error_type":1,"data":{"failReason":"检测到异地登录，请完成手机验证"}}"#,
+                    )
+                } else if req.contains("staticLogin.json") && req.contains("password=BSTFMV") {
+                    (
+                        "200 OK",
+                        r#"{"return_code":0,"data":{"nextAction":0,"ticket":"TK_OTP_OK","sndaId":"10086","tgt":"TGT_OK"}}"#,
+                    )
+                } else {
+                    ("404 Not Found", "{}")
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let cas = SdoCasClient::with_base_url(format!("http://{addr}"));
+        let backend = CnLanAuthBackend::with_cas_client("8", cas);
+
+        // 1. Account without push falls back cleanly to password/OTP entry
+        match backend.begin_account("13800138000").unwrap() {
+            AccountStepOutcome::FallbackPassword { account_masked, .. } => {
+                assert!(account_masked.contains("***"));
+            }
+            _ => panic!("expected FallbackPassword"),
+        }
+
+        // 2. CAS HTTP 500 on staticLogin must return RetryError WITHOUT leaking `SECRET_PW_SENTINEL`
+        match backend
+            .submit_credential(CredentialChannel::Password, SECRET_PW_SENTINEL)
+            .unwrap()
+        {
+            CredentialStepOutcome::RetryError { message } => {
+                assert!(
+                    !message.contains(SECRET_PW_SENTINEL),
+                    "LAN RetryError leaked password sentinel: {message}"
+                );
+                assert!(
+                    !message.contains("13800138000"),
+                    "LAN RetryError leaked raw account PII: {message}"
+                );
+            }
+            _ => panic!("expected RetryError on HTTP 500"),
+        }
+
+        // 3. `nextAction != 0` triggers `NeedSecondaryOtp` ("无法登录" guidance screen)
+        match backend
+            .submit_credential(CredentialChannel::Password, "risk_next_action")
+            .unwrap()
+        {
+            CredentialStepOutcome::NeedSecondaryOtp { prompt, .. } => {
+                assert!(prompt.contains("额外验证"));
+            }
+            _ => panic!("expected NeedSecondaryOtp for nextAction != 0"),
+        }
+
+        // 4. Risk-control `return_code != 0` ALSO triggers `NeedSecondaryOtp` ("无法登录" guidance screen)
+        match backend
+            .submit_credential(CredentialChannel::Password, "risk_err_code")
+            .unwrap()
+        {
+            CredentialStepOutcome::NeedSecondaryOtp { prompt, .. } => {
+                assert!(prompt.contains("额外验证"));
+            }
+            _ => panic!("expected NeedSecondaryOtp for risk-control error"),
+        }
+
+        // 5. Returning and submitting 6-char Daoyu dynamic code (`bstfmv` -> `BSTFMV`) authenticates!
+        match backend
+            .submit_credential(CredentialChannel::Auto, "bstfmv")
+            .unwrap()
+        {
+            CredentialStepOutcome::Authenticated { output: (ticket, _), .. } => {
+                assert_eq!(ticket.ticket(), "TK_OTP_OK");
+                assert_eq!(ticket.snda_id(), "10086");
+            }
+            _ => panic!("expected Authenticated via Daoyu dynamic code"),
+        }
+
+        drop(backend);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
     }
 }

@@ -1,8 +1,4 @@
-export type CredentialChannel =
-	| "auto"
-	| "daoyu_otp"
-	| "password"
-	| "secondary_otp"
+export type CredentialChannel = "auto" | "daoyu_otp" | "password"
 
 export type LanClientAction =
 	| { type: "confirm_sas" }

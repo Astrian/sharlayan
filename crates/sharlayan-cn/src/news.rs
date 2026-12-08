@@ -305,7 +305,7 @@ pub fn fetch_banner_image_bytes(image_url: &str) -> Result<Vec<u8>, String> {
     let resp = agent
         .get(trimmed)
         .call()
-        .map_err(|e| format!("failed downloading banner image: {e}"))?;
+        .map_err(|e| crate::auth::format_redacted_ureq_error("failed downloading banner image", e))?;
     let mut bytes = Vec::with_capacity(128 * 1024);
     resp.into_reader()
         .take(4 * 1024 * 1024)
@@ -515,9 +515,9 @@ fn fetch_json_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
     agent
         .get(url)
         .call()
-        .map_err(|e| format!("GET {url} failed: {e}"))?
+        .map_err(|e| crate::auth::format_redacted_ureq_error("GET news feed failed", e))?
         .into_string()
-        .map_err(|e| format!("reading {url} failed: {e}"))
+        .map_err(|e| format!("reading news feed failed: {e}"))
 }
 
 pub fn default_m_def_cache_path() -> Option<PathBuf> {

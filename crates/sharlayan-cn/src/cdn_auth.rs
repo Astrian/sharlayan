@@ -100,7 +100,7 @@ impl CdnAuthSigner {
             .get(CN_V3CTRL_XML_URL)
             .timeout(Duration::from_secs(15))
             .call()
-            .map_err(|e| format!("failed fetching v3ctrl.xml: {e}"))?;
+            .map_err(|e| crate::auth::format_redacted_ureq_error("failed fetching v3ctrl.xml", e))?;
         let mut raw_bytes = Vec::with_capacity(16384);
         use std::io::Read as _;
         resp.into_reader()
@@ -432,18 +432,29 @@ mod tests {
                 0x674b_0000,
             )
             .unwrap();
-        let expected_sig = Md5Hasher::digest_lower_hex(
-            b"0123456789abcdefFEDCBA9876543210/v3client/build/100001900/8847/diff/test.dat674b0000",
-        );
+        // Independent golden MD5 digest (`python3 hashlib.md5`) for Type-2:
         assert_eq!(
             req.url,
-            format!(
-                "https://ff14.jijiagames.com/{expected_sig}/674b0000/v3client/build/100001900/8847/diff/test.dat"
-            )
+            "https://ff14.jijiagames.com/3ac6da072ef9b7f4938e93db9d51ba18/674b0000/v3client/build/100001900/8847/diff/test.dat"
         );
         assert_eq!(req.referer.as_deref(), Some("http://example.sdo.com"));
 
-        // Verify UTC+8 formatting: 2026-11-30 08:00:00 UTC -> 2026-11-30 16:00 UTC+8
+        // Verify UTC+8 formatting & independent golden MD5 digest for Type-1 (`1_796_025_600` -> `202611301600`):
         assert_eq!(format_utc8_ymdhm(1_796_025_600), "202611301600");
+        let signer_t1 = CdnAuthSigner {
+            auth_type: 1,
+            cdn_key: "0123456789abcdefFEDCBA9876543210".into(),
+            referer: "http://example.sdo.com".into(),
+        };
+        let req_t1 = signer_t1
+            .sign_url_at(
+                "https://ff14.jijiagames.com/v3client/build/100001900/8847/diff/test.dat",
+                1_796_025_600,
+            )
+            .unwrap();
+        assert_eq!(
+            req_t1.url,
+            "https://ff14.jijiagames.com/202611301600/fc8e1dba10169bb116eeab56781ea64a/v3client/build/100001900/8847/diff/test.dat"
+        );
     }
 }

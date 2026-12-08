@@ -111,7 +111,7 @@ pub fn fetch_cn_data_centers() -> Result<Vec<DataCenterRoute>, String> {
                 return parse_server_json(&body);
             }
             Err(e) => {
-                last_err = format!("{url}: {e}");
+                last_err = crate::auth::format_redacted_ureq_error("server.json", e);
             }
         }
     }

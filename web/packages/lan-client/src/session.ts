@@ -379,41 +379,6 @@ export class LanAuthSession {
 		})
 	}
 
-	async submitSecondaryOtp(rawOtp: string): Promise<{ accountMasked: string }> {
-		const compact = rawOtp.replace(/\s+/g, "")
-		if (!/^[A-Za-z0-9]{6}$/.test(compact)) {
-			throw new LanAuthError(
-				"请输入「叨鱼」App 显示的 6 位字母或数字动态密码",
-				{
-					code: "VALIDATION_ERROR",
-					tier: "recoverable",
-				},
-			)
-		}
-
-		const key = this.requireSessionKey()
-		const resp = await this.transport.sendEncryptedAction(key, {
-			type: "submit_credential",
-			channel: "secondary_otp",
-			secret: compact,
-		})
-
-		if (resp.type === "authenticated") {
-			this.markCompleted()
-			return { accountMasked: resp.accountMasked }
-		}
-		if (resp.type === "retry_error") {
-			throw new LanAuthError(resp.message, {
-				code: "RETRY_ERROR",
-				tier: "recoverable",
-			})
-		}
-		throw new LanAuthError("二次安全验证时收到未知响应", {
-			code: "PROTOCOL_ERROR",
-			tier: "fatal",
-		})
-	}
-
 	dispose(): void {
 		this.disposed = true
 		this.stopPushPolling()
