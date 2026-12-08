@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  web-qa:
+    name: Mobile Portal & LAN Crypto QA
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web workspace dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck & Biome lint (@sharlayan/lan-client)
+        working-directory: web/packages/lan-client
+        run: pnpm run check
+
+      - name: Biome lint & format check (lan-auth)
+        working-directory: web/lan-auth
+        run: pnpm run lint
+
+      - name: Run @sharlayan/lan-client crypto & protocol test suite
+        working-directory: web/packages/lan-client
+        run: pnpm test
+
+      - name: Typecheck & build production mobile portal bundle
+        working-directory: web/lan-auth
+        run: pnpm run build
+
+      - name: Upload lan-auth-dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lan-auth-dist
+          path: web/lan-auth/dist
+          if-no-files-found: error
+
+  rust-qa:
+    name: Rust Hydration, Mock CDN, COM Bridge & UI QA
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install xdelta3, Mono C# compiler, and desktop-file-utils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xdelta3 mono-mcs desktop-file-utils
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify SdoComBridge.cs compiles cleanly to x86 Win32 PE (-warnaserror)
+        run: |
+          mcs -nologo -target:winexe -platform:x86 -warnaserror -out:/tmp/SdoComBridge.exe compat/SdoComBridge.cs
+          head -c 2 /tmp/SdoComBridge.exe | grep -q "MZ"
+
+      - name: Run workspace Clippy (-D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run full QA & E2E test suite (with live xdelta3 CLI differential oracle)
+        env:
+          SHARLAYAN_CI_REQUIRE_XDELTA3: "1"
+        run: cargo test --locked --all-targets -- --nocapture
+
+  publish-release:
+    name: Build & Publish Portable Linux Release (tar.gz + AppImage)
+    needs:
+      - web-qa
+      - rust-qa
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install desktop-file-utils and file
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils file
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify git tag matches workspace Cargo.toml version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ "$TAG_VER" != "$CARGO_VER" ]]; then
+            echo "ERROR: Git tag (${GITHUB_REF_NAME}) does not match Cargo.toml version (v${CARGO_VER})!" >&2
+            exit 1
+          fi
+
+      - name: Build optimized release binary
+        run: |
+          cargo build --release --locked
+          strip target/release/sharlayan
+
+      - name: Audit ELF DT_NEEDED whitelist, GLIBC_2.35 ceiling, .desktop, and CLI smoke
+        run: bash packaging/audit-release-binary.sh target/release/sharlayan --max-glibc 2.35
+
+      - name: Download lan-auth-dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lan-auth-dist
+          path: dist-staging/sharlayan/lan-auth-dist
+
+      - name: Package tar.gz, AppImage, and SHA256SUMS.txt
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TAR_NAME="sharlayan-${TAG}-x86_64-linux.tar.gz"
+          APPIMG_NAME="Sharlayan-${TAG}-x86_64.AppImage"
+
+          mkdir -p dist-staging/sharlayan release-out
+          cp target/release/sharlayan dist-staging/sharlayan/sharlayan
+          cp crates/sharlayan-app/assets/sharlayan.desktop dist-staging/sharlayan/sharlayan.desktop
+          cp crates/sharlayan-app/assets/icons/sharlayan.svg dist-staging/sharlayan/sharlayan.svg
+          cp packaging/install.sh dist-staging/sharlayan/install.sh
+          cp UNLICENSE dist-staging/sharlayan/UNLICENSE
+          chmod +x dist-staging/sharlayan/sharlayan dist-staging/sharlayan/install.sh
+
+          tar -C dist-staging -czf "release-out/${TAR_NAME}" sharlayan
+          bash packaging/build-appimage.sh \
+            target/release/sharlayan \
+            dist-staging/sharlayan/lan-auth-dist \
+            "release-out/${APPIMG_NAME}"
+          "./release-out/${APPIMG_NAME}" --appimage-extract-and-run --help
+
+          (cd release-out && sha256sum "$TAR_NAME" "$APPIMG_NAME" > SHA256SUMS.txt)
+          cat release-out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-out/sharlayan-${{ github.ref_name }}-x86_64-linux.tar.gz
+            release-out/Sharlayan-${{ github.ref_name }}-x86_64.AppImage
+            release-out/SHA256SUMS.txt

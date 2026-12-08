@@ -36,3 +36,7 @@ fi
 echo "✓ Sharlayan 已安装至 ${OPT_DIR}/sharlayan"
 echo "  命令行入口: ${BIN_DIR}/sharlayan"
 echo "  桌面快捷方式: ${APP_DIR}/sharlayan.desktop"
+
+if [[ "${1:-}" == "--add-to-steam" ]]; then
+    "${OPT_DIR}/sharlayan" add-to-steam || true
+fi
