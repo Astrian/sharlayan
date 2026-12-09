@@ -7,16 +7,25 @@
 //! - Per-World status (`https://ff14act.web.sdo.com/api/serverStatus/getServerStatus`)
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use sharlayan_core::md5::Md5Hasher;
+use sharlayan_core::patch::{create_exclusive_patch_temp_file, sync_parent_dir};
 
 use crate::cdn_auth::CdnAuthSigner;
-use crate::updater::{build_apppc_file_url, parse_all_files_list};
+use crate::updater::{build_apppc_file_url, derive_cn_backup_cdn_url, parse_all_files_list};
+
+const MAX_FEED_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LAUNCHER_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn is_supported_image_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 8 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+}
 
 pub const CN_BANNER_LIST_URL: &str =
     "https://cqnews.web.sdo.com/api/news/newsList?gameCode=ff&CategoryCode=8319&pageIndex=0&pageSize=6";
@@ -208,6 +217,10 @@ struct RawNewsRecord {
 
 #[derive(Deserialize)]
 struct RawWorldStatusEnvelope {
+    #[serde(rename = "IsSuccess")]
+    is_success: Option<bool>,
+    #[serde(rename = "Message", default)]
+    message: Option<String>,
     #[serde(rename = "Data", default)]
     data: Vec<RawAreaGroup>,
 }
@@ -308,9 +321,15 @@ pub fn fetch_banner_image_bytes(image_url: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| crate::auth::format_redacted_ureq_error("failed downloading banner image", e))?;
     let mut bytes = Vec::with_capacity(128 * 1024);
     resp.into_reader()
-        .take(4 * 1024 * 1024)
+        .take(MAX_LAUNCHER_IMAGE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("failed reading banner image stream: {e}"))?;
+    if bytes.len() as u64 > MAX_LAUNCHER_IMAGE_BYTES {
+        return Err("banner image exceeded 4 MiB safety limit".to_string());
+    }
+    if !is_supported_image_magic(&bytes) {
+        return Err("downloaded banner response is not a valid JPEG or PNG image".to_string());
+    }
     Ok(bytes)
 }
 
@@ -415,6 +434,12 @@ pub fn parse_world_status_json(raw: &str) -> Result<Vec<CnAreaWorldGroup>, Strin
     } else {
         let env: RawWorldStatusEnvelope =
             serde_json::from_str(slice).map_err(|e| format!("world status JSON: {e}"))?;
+        if env.is_success == Some(false) {
+            return Err(format!(
+                "world status API reported IsSuccess=false ({})",
+                env.message.unwrap_or_default()
+            ));
+        }
         env.data
     };
 
@@ -512,12 +537,19 @@ fn strip_optional_jsonp(s: &str) -> &str {
 }
 
 fn fetch_json_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
-    agent
+    let resp = agent
         .get(url)
         .call()
-        .map_err(|e| crate::auth::format_redacted_ureq_error("GET news feed failed", e))?
-        .into_string()
-        .map_err(|e| format!("reading news feed failed: {e}"))
+        .map_err(|e| crate::auth::format_redacted_ureq_error("GET news feed failed", e))?;
+    let mut buf = Vec::with_capacity(16 * 1024);
+    resp.into_reader()
+        .take(MAX_FEED_JSON_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("reading news feed failed: {e}"))?;
+    if buf.len() as u64 > MAX_FEED_JSON_BYTES {
+        return Err("news feed payload exceeded 4 MiB safety cap".to_string());
+    }
+    String::from_utf8(buf).map_err(|e| format!("news feed invalid UTF-8: {e}"))
 }
 
 pub fn default_m_def_cache_path() -> Option<PathBuf> {
@@ -527,43 +559,70 @@ pub fn default_m_def_cache_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/sharlayan/m_def.jpg"))
 }
 
-/// Discovers and reads the official high-key silver-mist launcher background (`LauncherSkin3.0/images/m_def.jpg`)
-/// read-only from the user's local FFXIV CN installation or XDG cache without bundling copyrighted assets in Git.
+fn read_validated_local_image(path: &Path, min_bytes: u64) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() <= min_bytes || meta.len() > MAX_LAUNCHER_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() as u64 <= min_bytes
+        || bytes.len() as u64 > MAX_LAUNCHER_IMAGE_BYTES
+        || !is_supported_image_magic(&bytes)
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Discovers and reads the official high-key silver-mist launcher background (`m_def.jpg`)
+/// read-only from the user's local FFXIV CN installation (`Launcher3Update/LauncherSkin3.0` or
+/// `LauncherSkin3.0`) or XDG cache without bundling copyrighted assets in Git.
 pub fn load_local_m_def_background(
     client_root: Option<&Path>,
     compat_data: Option<&Path>,
 ) -> Option<Vec<u8>> {
-    const REL_SKIN: &str = "LauncherSkin3.0/images/m_def.jpg";
+    const REL_SKINS: &[&str] = &[
+        "Launcher3Update/LauncherSkin3.0/images/m_def.jpg",
+        "LauncherSkin3.0/images/m_def.jpg",
+    ];
     let mut candidates: Vec<PathBuf> = Vec::new();
+    let push_root_variants = |out: &mut Vec<PathBuf>, base: &Path| {
+        for rel in REL_SKINS {
+            out.push(base.join(rel));
+        }
+    };
 
     if let Some(root) = client_root {
-        candidates.push(root.join(REL_SKIN));
+        push_root_variants(&mut candidates, root);
+        push_root_variants(&mut candidates, &root.join("game"));
         if let Some(parent) = root.parent() {
-            candidates.push(parent.join(REL_SKIN));
+            push_root_variants(&mut candidates, parent);
         }
     }
     if let Some(cd) = compat_data {
-        let drive_c = if cd.ends_with("pfx") {
+        let drive_c = if cd.ends_with("drive_c") {
+            cd.to_path_buf()
+        } else if cd.ends_with("pfx") {
             cd.join("drive_c")
-        } else {
+        } else if cd.join("pfx/drive_c").is_dir() || !cd.join("drive_c").is_dir() {
             cd.join("pfx/drive_c")
+        } else {
+            cd.join("drive_c")
         };
-        candidates.push(drive_c.join("FF14").join(REL_SKIN));
-        candidates.push(
-            drive_c
-                .join("Program Files/上海数龙科技有限公司/最终幻想XIV")
-                .join(REL_SKIN),
+        push_root_variants(&mut candidates, &drive_c.join("FF14"));
+        push_root_variants(
+            &mut candidates,
+            &drive_c.join("Program Files/上海数龙科技有限公司/最终幻想XIV"),
         );
-        candidates.push(
-            drive_c
-                .join("Program Files (x86)/上海数龙科技有限公司/最终幻想XIV")
-                .join(REL_SKIN),
+        push_root_variants(
+            &mut candidates,
+            &drive_c.join("Program Files (x86)/上海数龙科技有限公司/最终幻想XIV"),
         );
     }
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(
-            home.join(".local/share/ff14-cn/pfx/drive_c/Program Files/上海数龙科技有限公司/最终幻想XIV")
-                .join(REL_SKIN),
+        push_root_variants(
+            &mut candidates,
+            &home.join(".local/share/ff14-cn/pfx/drive_c/Program Files/上海数龙科技有限公司/最终幻想XIV"),
         );
     }
     if let Some(cache_path) = default_m_def_cache_path() {
@@ -571,10 +630,8 @@ pub fn load_local_m_def_background(
     }
 
     for path in candidates {
-        if let Ok(bytes) = fs::read(&path) {
-            if bytes.len() > 512 {
-                return Some(bytes);
-            }
+        if let Some(bytes) = read_validated_local_image(&path, 512) {
+            return Some(bytes);
         }
     }
     None
@@ -632,10 +689,8 @@ pub fn wallpaper_key_for_item(item: &CnBannerItem) -> String {
 pub fn load_or_fetch_wallpaper_item_bytes(item: &CnBannerItem) -> Result<Vec<u8>, String> {
     let safe_key = wallpaper_key_for_item(item);
     if let Some(cache_path) = wallpaper_cache_path_for_key(&safe_key) {
-        if let Ok(bytes) = fs::read(&cache_path) {
-            if bytes.len() > 1024 {
-                return Ok(bytes);
-            }
+        if let Some(bytes) = read_validated_local_image(&cache_path, 1024) {
+            return Ok(bytes);
         }
     }
     let bytes = fetch_banner_image_bytes(&item.image_url)?;
@@ -658,10 +713,8 @@ fn load_or_fetch_character_wallpaper(key: &str) -> Option<Vec<u8>> {
     }
 
     if let Some(cache_path) = wallpaper_cache_path_for_key(&safe_key) {
-        if let Ok(bytes) = fs::read(&cache_path) {
-            if bytes.len() > 1024 {
-                return Some(bytes);
-            }
+        if let Some(bytes) = read_validated_local_image(&cache_path, 1024) {
+            return Some(bytes);
         }
     }
 
@@ -719,6 +772,9 @@ pub fn fetch_remote_m_def_background() -> Result<Vec<u8>, String> {
         .iter()
         .find(|f| f.rel_path.ends_with("LauncherSkin3.0/images/m_def.jpg"))
         .ok_or_else(|| "m_def.jpg entry not found in 791000814 manifest".to_string())?;
+    if entry.size == 0 || entry.size > MAX_LAUNCHER_IMAGE_BYTES {
+        return Err(format!("unexpected m_def.jpg manifest size: {}", entry.size));
+    }
 
     let primary_url = build_apppc_file_url(
         &manifest.apppc_base_url,
@@ -726,7 +782,7 @@ pub fn fetch_remote_m_def_background() -> Result<Vec<u8>, String> {
         &manifest.v3_version,
         &entry.rel_path,
     );
-    let backup_url = primary_url.replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
+    let backup_url = derive_cn_backup_cdn_url(&primary_url);
     let mut url_candidates = vec![primary_url.clone()];
     if backup_url != primary_url {
         url_candidates.push(backup_url);
@@ -785,7 +841,7 @@ fn download_and_verify_asset(
 
     let mut bytes = Vec::with_capacity((expected_size as usize).min(2 * 1024 * 1024));
     resp.into_reader()
-        .take(2 * 1024 * 1024)
+        .take(expected_size.saturating_add(1).min(MAX_LAUNCHER_IMAGE_BYTES + 1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("reading m_def.jpg stream failed: {e}"))?;
 
@@ -801,6 +857,9 @@ fn download_and_verify_asset(
             "m_def.jpg MD5 mismatch: expected {expected_md5_upper}, got {actual_md5}"
         ));
     }
+    if !is_supported_image_magic(&bytes) {
+        return Err("m_def.jpg payload is not a valid JPEG or PNG image".to_string());
+    }
     Ok(bytes)
 }
 
@@ -809,19 +868,22 @@ fn write_atomic_cache_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating cache dir {}: {e}", parent.display()))?;
     }
-    let tmp = dest.with_extension(format!("jpg.tmp.{}", std::process::id()));
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp)
+    let (mut f, tmp) = create_exclusive_patch_temp_file(dest)
         .map_err(|e| format!("failed creating temp cache file: {e}"))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("failed writing temp cache file: {e}"))?;
-    f.sync_all()
-        .map_err(|e| format!("failed syncing temp cache file: {e}"))?;
-    drop(f);
-    fs::rename(&tmp, dest).map_err(|e| format!("failed committing cached m_def.jpg: {e}"))
+    let commit_res = (|| -> Result<(), String> {
+        f.write_all(bytes)
+            .map_err(|e| format!("failed writing temp cache file: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("failed syncing temp cache file: {e}"))?;
+        drop(f);
+        fs::rename(&tmp, dest).map_err(|e| format!("failed committing cached image: {e}"))?;
+        sync_parent_dir(dest);
+        Ok(())
+    })();
+    if commit_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    commit_res
 }
 
 #[cfg(test)]
@@ -860,6 +922,35 @@ mod tests {
         assert!(!groups[0].worlds[0].transfer_in);
         assert!(groups[0].worlds[0].transfer_out);
         assert!(!groups[0].worlds[0].can_create_char);
+
+        let failed_worlds_json = r#"{"IsSuccess":false,"Message":"maintenance","Data":[]}"#;
+        assert!(parse_world_status_json(failed_worlds_json).is_err());
+    }
+
+    #[test]
+    fn discovers_launcher3update_local_m_def_and_rejects_non_image_captive_html() {
+        let dir = std::env::temp_dir().join(format!("sharlayan-news-mdef-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("FF14");
+        let skin_dir = root.join("Launcher3Update/LauncherSkin3.0/images");
+        fs::create_dir_all(&skin_dir).unwrap();
+
+        // 1. Captive-portal HTML (> 512 bytes) placed at `LauncherSkin3.0/images/m_def.jpg` must be rejected!
+        let fake_html_dir = root.join("LauncherSkin3.0/images");
+        fs::create_dir_all(&fake_html_dir).unwrap();
+        let html_portal = "<html><body>Captive Wi-Fi Portal</body></html>".repeat(20);
+        fs::write(fake_html_dir.join("m_def.jpg"), html_portal.as_bytes()).unwrap();
+
+        // 2. Valid JPEG magic (`FF D8 FF ...`) at `Launcher3Update/LauncherSkin3.0/images/m_def.jpg` is discovered!
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(1024, 0xA5);
+        fs::write(skin_dir.join("m_def.jpg"), &jpeg).unwrap();
+
+        let loaded = load_local_m_def_background(Some(&root), None)
+            .expect("must discover Launcher3Update/LauncherSkin3.0/images/m_def.jpg");
+        assert_eq!(loaded, jpeg);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

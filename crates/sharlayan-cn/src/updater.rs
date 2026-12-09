@@ -4,7 +4,7 @@
 //! 1. Reconciles local `game/LocalVersion3.xml` & `game/ffxivgame.ver` with `v2v3Check.json`.
 //! 2. Fetches `ver2.dat` and plans shortest-path `PatchEdge` hops via BFS.
 //! 3. Signs CDN requests via `CdnAuthSigner`, downloads `*_FileList.dat` and `.zip` archives into
-//!    `policy.staging_dir` (`/tmp/sharlayan-staging` on MicroSD to prevent flash contention) with
+//!    `policy.staging_dir` (`$XDG_CACHE_HOME/sharlayan/staging` on MicroSD to prevent flash contention) with
 //!    HTTP `Range` resume and MD5 validation.
 //! 4. Applies `patch_delta_direct.dat` using the zero-reread "1-Read-3-Compute" `xdelta3` pipeline,
 //!    supporting idempotent crash recovery and committing `ffxivgame.ver` & `LocalVersion3.xml` LAST.
@@ -13,8 +13,10 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -24,7 +26,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use sharlayan_core::md5::Md5Hasher;
 use sharlayan_core::patch::{
-    apply_xdelta3_file_1read3compute_with_hook, sync_parent_dir, temp_patch_path_for,
+    apply_xdelta3_file_1read3compute_with_hook, create_exclusive_patch_temp_file, sync_parent_dir,
     write_verified_new_file_with_hook,
 };
 use sharlayan_core::region::RegionProvider;
@@ -724,21 +726,23 @@ fn write_pending_step_commit_journal(
     };
     let bytes = serde_json::to_vec(&tx)
         .map_err(|e| format!("failed serializing step commit journal: {e}"))?;
-    let tmp = temp_patch_path_for(&journal_path);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp)
+    let (mut f, tmp) = create_exclusive_patch_temp_file(&journal_path)
         .map_err(|e| format!("failed creating temp step commit journal: {e}"))?;
-    f.write_all(&bytes)
-        .map_err(|e| format!("failed writing temp step commit journal: {e}"))?;
-    f.sync_all()
-        .map_err(|e| format!("failed syncing temp step commit journal: {e}"))?;
-    drop(f);
-    fs::rename(&tmp, &journal_path)
-        .map_err(|e| format!("failed committing step commit journal: {e}"))?;
-    sync_parent_dir(&journal_path);
+    let commit_res = (|| -> Result<(), String> {
+        f.write_all(&bytes)
+            .map_err(|e| format!("failed writing temp step commit journal: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("failed syncing temp step commit journal: {e}"))?;
+        drop(f);
+        fs::rename(&tmp, &journal_path)
+            .map_err(|e| format!("failed committing step commit journal: {e}"))?;
+        sync_parent_dir(&journal_path);
+        Ok(())
+    })();
+    if commit_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    commit_res?;
     Ok(journal_path)
 }
 
@@ -1130,7 +1134,7 @@ where
                     }
                 }
             } else {
-                let part_path = PathBuf::from(format!("{}.part", staged_path.display()));
+                let part_path = resumable_part_path_for(&staged_path);
                 if let Ok(meta) = fs::metadata(&part_path) {
                     already_bytes = meta.len().min(sz_val);
                 }
@@ -1151,10 +1155,9 @@ where
         step_downloads.push(zips_for_step);
     }
 
-    // Dual-disk free-space pre-check & `SD 卡直接写入` threshold (updated for global Stage-1 download:
-    // peak staging footprint on internal SSD is the full remaining planned download size `remaining_staging_bytes`).
-    const ONE_GIB: u64 = 1024 * 1024 * 1024;
-    const FIVE_GIB: u64 = 5 * ONE_GIB;
+    // Dual-disk free-space pre-check & `SD 卡直接写入` threshold:
+    // Verifies BOTH internal SSD staging capacity (when separate_staging_disk) AND target disk
+    // hydration headroom (`same_disk_staging + net_delta + max(largest_dat, 13 GiB) + 1 GiB`).
     let staging_stat = statvfs_free_and_fsid(&policy.staging_dir);
     let target_stat = statvfs_free_and_fsid(&root);
     let separate_staging_disk = match (staging_stat, target_stat) {
@@ -1162,37 +1165,22 @@ where
         _ => policy.storage_kind == StorageKind::RemovableFlash
             && !policy.staging_dir.starts_with(&root),
     };
-
-    if policy.storage_kind == StorageKind::RemovableFlash && separate_staging_disk {
-        if let Some((ssd_free, _)) = staging_stat {
-            let peak = remaining_staging_bytes;
-            if ssd_free <= peak.saturating_add(ONE_GIB) {
-                return Err(format!(
-                    "内置 SSD 暂存空间不足：待下载补丁包总计 {}（需至少保留 1 GB 安全余量），当前内置缓存盘仅剩 {}。请前往「偏好设置 → 网络与更新」开启「SD 卡直接写入」后重试。",
-                    format_free_space_gb(peak),
-                    format_free_space_gb(ssd_free)
-                ));
-            } else if ssd_free <= peak.saturating_add(FIVE_GIB) {
-                on_progress(&format!(
-                    "提示: 内置 SSD 缓存剩余空间偏紧（下载暂存需 {}，当前可用 {}），建议关注空间或在「偏好设置 → 网络与更新」开启「SD 卡直接写入」。",
-                    format_free_space_gb(peak),
-                    format_free_space_gb(ssd_free)
-                ));
-            }
-        }
-    } else if let Some((disk_free, _)) = staging_stat.or(target_stat) {
-        let margin = if remaining_staging_bytes >= ONE_GIB {
-            ONE_GIB
-        } else {
-            64 * 1024 * 1024
-        };
-        if remaining_staging_bytes > 0 && disk_free < remaining_staging_bytes.saturating_add(margin) {
-            return Err(format!(
-                "目标磁盘剩余空间不足：下载补丁需 {}，当前仅剩 {}。",
-                format_free_space_gb(remaining_staging_bytes.saturating_add(margin)),
-                format_free_space_gb(disk_free)
-            ));
-        }
+    let (local_game_total_bytes, largest_local_dat_bytes) = scan_local_game_tree_footprint(&root);
+    let is_full_scale_client =
+        local_game_total_bytes >= 512 * 1024 * 1024 || total_plan_bytes >= 128 * 1024 * 1024;
+    let merge_workers = effective_merge_concurrency(policy);
+    if let Some(space_warning) = evaluate_dual_disk_update_space_precheck(
+        policy.storage_kind,
+        separate_staging_disk,
+        staging_stat.map(|(free, _)| free),
+        target_stat.map(|(free, _)| free),
+        remaining_staging_bytes,
+        total_plan_bytes,
+        largest_local_dat_bytes,
+        merge_workers,
+        is_full_scale_client,
+    )? {
+        on_progress(&space_warning);
     }
 
     // =========================================================================
@@ -1350,6 +1338,159 @@ where
     Ok(summaries)
 }
 
+/// Peak single `.dat` copy-on-write headroom reserved on full-scale CN client installations.
+pub const INCREMENTAL_DAT_PEAK_FLOOR_BYTES: u64 = 13 * 1024 * 1024 * 1024;
+/// Minimum target-disk safety margin above peak staging + net delta + copy-on-write `.dat` temp space.
+pub const INCREMENTAL_TARGET_SAFETY_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Computes target-disk free space required to complete an incremental patch safely without `ENOSPC`.
+pub fn compute_incremental_target_required_bytes(
+    same_disk_remaining_staging: u64,
+    estimated_net_delta_bytes: u64,
+    largest_local_dat_bytes: u64,
+    merge_concurrency: usize,
+    is_full_scale_client: bool,
+) -> u64 {
+    if is_full_scale_client {
+        let cow_peak = largest_local_dat_bytes.max(INCREMENTAL_DAT_PEAK_FLOOR_BYTES);
+        same_disk_remaining_staging
+            .saturating_add(estimated_net_delta_bytes)
+            .saturating_add(cow_peak)
+            .saturating_add(INCREMENTAL_TARGET_SAFETY_MARGIN_BYTES)
+    } else {
+        let cow_peak = largest_local_dat_bytes.saturating_mul(merge_concurrency.max(1) as u64);
+        same_disk_remaining_staging
+            .saturating_add(estimated_net_delta_bytes)
+            .saturating_add(cow_peak)
+            .saturating_add(64 * 1024 * 1024)
+    }
+}
+
+/// Evaluates both staging-disk and target-disk space constraints before downloading patch archives.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_dual_disk_update_space_precheck(
+    storage_kind: StorageKind,
+    separate_staging_disk: bool,
+    staging_free_bytes: Option<u64>,
+    target_free_bytes: Option<u64>,
+    remaining_staging_bytes: u64,
+    estimated_net_delta_bytes: u64,
+    largest_local_dat_bytes: u64,
+    merge_concurrency: usize,
+    is_full_scale_client: bool,
+) -> Result<Option<String>, String> {
+    const ONE_GIB: u64 = 1024 * 1024 * 1024;
+    const FIVE_GIB: u64 = 5 * ONE_GIB;
+
+    let mut warning = None;
+    if separate_staging_disk {
+        if let Some(staging_free) = staging_free_bytes {
+            let staging_margin = if is_full_scale_client || remaining_staging_bytes >= ONE_GIB {
+                ONE_GIB
+            } else {
+                64 * 1024 * 1024
+            };
+            if remaining_staging_bytes > 0
+                && staging_free <= remaining_staging_bytes.saturating_add(staging_margin)
+            {
+                if storage_kind == StorageKind::RemovableFlash {
+                    return Err(format!(
+                        "内置 SSD 暂存空间不足：待下载补丁包总计 {}（需至少保留 1 GB 安全余量），当前内置缓存盘仅剩 {}。请前往「偏好设置 → 网络与更新」开启「SD 卡直接写入」后重试。",
+                        format_free_space_gb(remaining_staging_bytes),
+                        format_free_space_gb(staging_free)
+                    ));
+                }
+                return Err(format!(
+                    "补丁暂存盘剩余空间不足：暂存下载需 {}，当前仅剩 {}。",
+                    format_free_space_gb(remaining_staging_bytes.saturating_add(staging_margin)),
+                    format_free_space_gb(staging_free)
+                ));
+            }
+            if storage_kind == StorageKind::RemovableFlash
+                && remaining_staging_bytes > 0
+                && staging_free <= remaining_staging_bytes.saturating_add(FIVE_GIB)
+            {
+                warning = Some(format!(
+                    "提示: 内置 SSD 缓存剩余空间偏紧（下载暂存需 {}，当前可用 {}），建议关注空间或在「偏好设置 → 网络与更新」开启「SD 卡直接写入」。",
+                    format_free_space_gb(remaining_staging_bytes),
+                    format_free_space_gb(staging_free)
+                ));
+            }
+        }
+    }
+
+    let same_disk_staging = if separate_staging_disk {
+        0
+    } else {
+        remaining_staging_bytes
+    };
+    let effective_target_free = if separate_staging_disk {
+        target_free_bytes
+    } else {
+        target_free_bytes.or(staging_free_bytes)
+    };
+    if let Some(target_free) = effective_target_free {
+        let target_required = compute_incremental_target_required_bytes(
+            same_disk_staging,
+            estimated_net_delta_bytes,
+            largest_local_dat_bytes,
+            merge_concurrency,
+            is_full_scale_client,
+        );
+        if (remaining_staging_bytes > 0 || estimated_net_delta_bytes > 0)
+            && target_free < target_required
+        {
+            return Err(format!(
+                "游戏目标磁盘剩余空间不足：补丁水合与原子写回至少需要 {}（含最大资源分卷双份写回缓冲），当前目标盘仅剩 {}。",
+                format_free_space_gb(target_required),
+                format_free_space_gb(target_free)
+            ));
+        }
+    }
+
+    Ok(warning)
+}
+
+fn scan_local_game_tree_footprint(client_root: &Path) -> (u64, u64) {
+    fn walk(dir: &Path, depth: usize, total: &mut u64, largest: &mut u64) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                walk(&path, depth + 1, total, largest);
+            } else if meta.file_type().is_file() {
+                let sz = meta.len();
+                *total = total.saturating_add(sz);
+                if sz > *largest {
+                    *largest = sz;
+                }
+            }
+        }
+    }
+
+    let mut total = 0u64;
+    let mut largest = 0u64;
+    let game_dir = client_root.join("game");
+    let scan_root = if let Ok(canon) = fs::canonicalize(&game_dir) {
+        canon
+    } else {
+        game_dir
+    };
+    walk(&scan_root, 0, &mut total, &mut largest);
+    (total, largest)
+}
+
 /// Maximum parallel hydration worker cap on NVMe/SSD (`<= 4` keeps peak RAM bounded to ~270 MiB
 /// while saturating handheld multi-core Deflate + VCDIFF + dual-MD5 pipelines; MicroSD stays `1`).
 const MAX_PARALLEL_HYDRATION_WORKERS: usize = 4;
@@ -1407,6 +1548,13 @@ fn parse_and_validate_patch_manifest_fail_closed(
             ));
         }
     }
+    for (delta_key, delta_hash) in &manifest.delta_md5 {
+        if !delta_hash.is_empty() && !is_valid_md5_hex(delta_hash) {
+            return Err(format!(
+                "patch_delta_direct.dat 包含无效的 DeltaMD5Info 校验值: {delta_key}"
+            ));
+        }
+    }
     Ok(manifest)
 }
 
@@ -1454,6 +1602,9 @@ impl DeltaMd5CheckedReader {
 
 impl Read for DeltaMd5CheckedReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let n = self.inner.read(buf)?;
         if n > 0 {
             if self.expected_md5_upper.is_some() {
@@ -1676,6 +1827,17 @@ where
     };
 
     for (zip_idx, (arch, manifest)) in opened_zips.iter().enumerate() {
+        // Queue obsolete deletions before Delta/New/Empty ops within the same archive so a path
+        // deleted and recreated in one manifest executes in deterministic Delete -> Write order.
+        for del_rel in &manifest.delete_files {
+            push_op(
+                &mut data_buckets,
+                &mut data_bucket_map,
+                del_rel,
+                HydrateFileOp::Delete,
+            );
+        }
+
         for (target_rel, zip_delta_entry) in &manifest.delta_files {
             let exp_orig = manifest.origin_md5.get(target_rel).cloned().unwrap_or_default();
             let exp_res = manifest.result_md5.get(target_rel).cloned().unwrap_or_default();
@@ -1725,15 +1887,6 @@ where
                 &mut data_bucket_map,
                 empty_rel,
                 HydrateFileOp::Empty,
-            );
-        }
-
-        for del_rel in &manifest.delete_files {
-            push_op(
-                &mut data_buckets,
-                &mut data_bucket_map,
-                del_rel,
-                HydrateFileOp::Delete,
             );
         }
     }
@@ -2176,11 +2329,28 @@ where
     )
 }
 
+fn validate_safe_version_token(label: &str, val: &str) -> Result<(), String> {
+    if val.trim().is_empty() || val.len() > 128 {
+        return Err(format!("invalid {label} length in LocalVersion3.xml commit"));
+    }
+    if val
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\\' | '<' | '>' | '&'))
+    {
+        return Err(format!(
+            "rejected unsafe XML/JSON characters in {label} for LocalVersion3.xml"
+        ));
+    }
+    Ok(())
+}
+
 pub fn commit_local_version3_xml(
     xml_path: &Path,
     new_v3_ver: &str,
     new_view: &str,
 ) -> Result<(), String> {
+    validate_safe_version_token("v3_version", new_v3_ver)?;
+    validate_safe_version_token("version_view", new_view)?;
     if let Some(parent) = xml_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
@@ -2188,22 +2358,23 @@ pub fn commit_local_version3_xml(
     let payload = format!(
         "<?xmlversion=\"1.0\"encoding=\"utf-8\"?><Root><{CN_GAME_ZONE_CODE}>{{\"product_name\":\"{CN_GAME_ZONE_CODE}\",\"version\":{{\"v\":\"{new_v3_ver}\",\"view\":\"{new_view}\"}}}}</{CN_GAME_ZONE_CODE}></Root>"
     );
-    let tmp = temp_patch_path_for(xml_path);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp)
+    let (mut f, tmp) = create_exclusive_patch_temp_file(xml_path)
         .map_err(|e| format!("failed creating temp LocalVersion3.xml: {e}"))?;
-    f.write_all(payload.as_bytes())
-        .map_err(|e| format!("failed writing temp LocalVersion3.xml: {e}"))?;
-    f.sync_all()
-        .map_err(|e| format!("failed syncing temp LocalVersion3.xml: {e}"))?;
-    drop(f);
-    fs::rename(&tmp, xml_path)
-        .map_err(|e| format!("failed committing LocalVersion3.xml: {e}"))?;
-    sync_parent_dir(xml_path);
-    Ok(())
+    let commit_res = (|| -> Result<(), String> {
+        f.write_all(payload.as_bytes())
+            .map_err(|e| format!("failed writing temp LocalVersion3.xml: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("failed syncing temp LocalVersion3.xml: {e}"))?;
+        drop(f);
+        fs::rename(&tmp, xml_path)
+            .map_err(|e| format!("failed committing LocalVersion3.xml: {e}"))?;
+        sync_parent_dir(xml_path);
+        Ok(())
+    })();
+    if commit_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    commit_res
 }
 
 /// Fetches `client_all_files_list.dat` and verifies the local client in `Fast` (`< 2s`) or `Deep` mode.
@@ -2298,9 +2469,7 @@ where
             &remote.v3_version,
             &entry.rel_path,
         );
-        let backup_url = raw_url
-            .replace("ff14.jijiagames.com", "ff14traffic1.jijiagames.com")
-            .replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
+        let backup_url = derive_cn_backup_cdn_url(&raw_url);
         let dest = root.join(&entry.rel_path);
         download_signed_file_resumable(
             agent,
@@ -2401,9 +2570,7 @@ where
             &remote.v3_version,
             &entry.rel_path,
         );
-        let backup_url = raw_url
-            .replace("ff14.jijiagames.com", "ff14traffic1.jijiagames.com")
-            .replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
+        let backup_url = derive_cn_backup_cdn_url(&raw_url);
 
         // `791000814/8821` apppc assets are typically accessible without auth; fall back to
         // `791000827` / `100001900` v3ctrl signers if the CDN requires a signature.
@@ -2610,9 +2777,7 @@ where
             &remote.v3_version,
             &entry.rel_path,
         );
-        let backup_url = raw_url
-            .replace("ff14.jijiagames.com", "ff14traffic1.jijiagames.com")
-            .replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
+        let backup_url = derive_cn_backup_cdn_url(&raw_url);
         let dest = root.join(&entry.rel_path);
 
         on_progress(&format!(
@@ -2680,9 +2845,7 @@ where
             &remote.v3_version,
             &entry.rel_path,
         );
-        let backup_url = raw_url
-            .replace("ff14.jijiagames.com", "ff14traffic1.jijiagames.com")
-            .replace("ff.autopatch.sdo.com", "fftraffic1.jijiagames.com");
+        let backup_url = derive_cn_backup_cdn_url(&raw_url);
         let dest = root.join(&entry.rel_path);
         let _ = download_file_resumable_with_control(
             agent,
@@ -2734,21 +2897,20 @@ fn is_verified_on_disk(
     verify_index: &mut VerifyIndex,
     chk_buf: &mut [u8],
 ) -> bool {
-    let Ok(meta) = fs::metadata(dest) else {
+    let Ok(meta) = fs::symlink_metadata(dest) else {
         return false;
     };
-    if !meta.is_file() || meta.len() != entry.size {
+    if !meta.file_type().is_file() || meta.len() != entry.size {
         return false;
     }
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
     if let Some(cached) = verify_index.entries.get(&entry.rel_path) {
-        if cached.size == entry.size
-            && cached.mtime_sec == mtime
+        if cached.dev == meta.dev()
+            && cached.ino == meta.ino()
+            && cached.size == entry.size
+            && cached.mtime_sec == meta.mtime()
+            && cached.mtime_nsec == meta.mtime_nsec()
+            && cached.ctime_sec == meta.ctime()
+            && cached.ctime_nsec == meta.ctime_nsec()
             && cached.md5_upper.eq_ignore_ascii_case(&entry.md5_upper)
         {
             return true;
@@ -2761,6 +2923,38 @@ fn is_verified_on_disk(
         }
     }
     false
+}
+
+/// Maps a primary Shengqu CDN URL strictly by host authority to its official traffic backup domain.
+pub(crate) fn derive_cn_backup_cdn_url(raw_url: &str) -> String {
+    let Some((scheme, after_scheme)) = raw_url.split_once("://") else {
+        return raw_url.to_string();
+    };
+    let (authority, path_and_rest) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    let mapped_host = match authority {
+        "ff14.jijiagames.com" => "ff14traffic1.jijiagames.com",
+        "ff.autopatch.sdo.com" => "fftraffic1.jijiagames.com",
+        "v3launcher.jijiagames.com" => "v3launchertraffic1.jijiagames.com",
+        _ => return raw_url.to_string(),
+    };
+    format!("{scheme}://{mapped_host}{path_and_rest}")
+}
+
+/// Deterministic sibling `.part` path used for resumable HTTP `Range` downloads and staging accounting.
+pub(crate) fn resumable_part_path_for(dest_path: &Path) -> PathBuf {
+    let mut name = OsString::from(".");
+    match dest_path.file_name() {
+        Some(f) => name.push(f),
+        None => name.push("payload"),
+    }
+    name.push(".sharlayan.part");
+    match dest_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
 }
 
 /// Computes Shengqu `ClientAllFilesCheck.dll`'s `apppc` single-file CDN URL:
@@ -2948,12 +3142,62 @@ where
             .map_err(|e| format!("failed creating dir {}: {e}", parent.display()))?;
     }
 
-    let part_path = temp_patch_path_for(dest_path);
-    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    let part_path = resumable_part_path_for(dest_path);
+    let mut existing_len = match fs::symlink_metadata(&part_path) {
+        Ok(m) if m.file_type().is_file() => m.len(),
+        Ok(_) => {
+            let _ = fs::remove_file(&part_path);
+            0
+        }
+        Err(_) => 0,
+    };
 
-    let try_url = |raw_u: &str, resume_from: u64| -> Result<(u16, Box<dyn Read + Send + Sync>), String> {
+    // Handle pre-existing `.part` files at or beyond `expected_size` before issuing any Range request
+    // (avoiding HTTP 416 when an earlier run crashed right after fsyncing 100% of `.part`!).
+    if let Some(exp_sz) = expected_size {
+        if existing_len > exp_sz {
+            let _ = fs::remove_file(&part_path);
+            existing_len = 0;
+        } else if existing_len == exp_sz && exp_sz > 0 {
+            let md5_ok = match expected_md5.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(exp_md5) => {
+                    let mut buf = vec![0u8; buf_cap];
+                    compute_file_md5_upper(&part_path, &mut buf)
+                        .map(|cur| cur.eq_ignore_ascii_case(exp_md5))
+                        .unwrap_or(false)
+                }
+                None => false,
+            };
+            if md5_ok {
+                fs::rename(&part_path, dest_path).map_err(|e| {
+                    format!(
+                        "failed committing completed part file {}: {e}",
+                        dest_path.display()
+                    )
+                })?;
+                sync_parent_dir(dest_path);
+                on_chunk(exp_sz, 0, total_paused);
+                return Ok(total_paused);
+            }
+            let _ = fs::remove_file(&part_path);
+            existing_len = 0;
+        }
+    }
+
+    struct RangeOpenResponse {
+        status: u16,
+        content_range: Option<String>,
+        reader: Box<dyn Read + Send + Sync>,
+    }
+
+    enum RangeCallError {
+        RangeNotSatisfiable,
+        Other(String),
+    }
+
+    let try_url = |raw_u: &str, resume_from: u64| -> Result<RangeOpenResponse, RangeCallError> {
         let mut req = if let Some(s) = signer {
-            let signed = s.sign_url_now(raw_u)?;
+            let signed = s.sign_url_now(raw_u).map_err(RangeCallError::Other)?;
             let mut r = agent.get(&signed.url);
             if let Some(ref referer) = signed.referer {
                 r = r.set("Referer", referer);
@@ -2965,20 +3209,76 @@ where
         if resume_from > 0 {
             req = req.set("Range", &format!("bytes={resume_from}-"));
         }
-        let resp = req
-            .call()
-            .map_err(|e| crate::auth::format_redacted_ureq_error("CDN file download failed", e))?;
-        Ok((resp.status(), resp.into_reader()))
+        let resp = req.call().map_err(|e| match e {
+            ureq::Error::Status(416, _) if resume_from > 0 => RangeCallError::RangeNotSatisfiable,
+            other => RangeCallError::Other(crate::auth::format_redacted_ureq_error(
+                "CDN file download failed",
+                other,
+            )),
+        })?;
+        let content_range = resp.header("Content-Range").map(str::to_owned);
+        Ok(RangeOpenResponse {
+            status: resp.status(),
+            content_range,
+            reader: resp.into_reader(),
+        })
     };
 
-    let (status, mut net_reader) = match try_url(primary_url, existing_len) {
-        Ok(pair) => pair,
+    let try_url_with_416_reset =
+        |raw_u: &str, cur_len: &mut u64| -> Result<RangeOpenResponse, String> {
+            match try_url(raw_u, *cur_len) {
+                Ok(opened) => Ok(opened),
+                Err(RangeCallError::RangeNotSatisfiable) => {
+                    let _ = fs::remove_file(&part_path);
+                    *cur_len = 0;
+                    try_url(raw_u, 0).map_err(|e| match e {
+                        RangeCallError::RangeNotSatisfiable => {
+                            "CDN file download failed: HTTP 416".to_string()
+                        }
+                        RangeCallError::Other(msg) => msg,
+                    })
+                }
+                Err(RangeCallError::Other(msg)) => Err(msg),
+            }
+        };
+
+    let RangeOpenResponse {
+        status,
+        content_range,
+        reader: mut net_reader,
+    } = match try_url_with_416_reset(primary_url, &mut existing_len) {
+        Ok(opened) => opened,
         Err(e1) if !backup_url.is_empty() && backup_url != primary_url => {
-            try_url(backup_url, existing_len)
+            try_url_with_416_reset(backup_url, &mut existing_len)
                 .map_err(|e2| format!("primary download failed ({e1}); backup failed ({e2})"))?
         }
         Err(e1) => return Err(e1),
     };
+
+    if status != 200 && status != 206 {
+        return Err(format!(
+            "unexpected HTTP status {status} downloading {}",
+            dest_path.display()
+        ));
+    }
+    if status == 206 {
+        if existing_len == 0 {
+            return Err(format!(
+                "unexpected HTTP 206 Partial Content without Range request on {}",
+                dest_path.display()
+            ));
+        }
+        if let Some(ref cr) = content_range {
+            let expected_prefix = format!("bytes {existing_len}-");
+            if !cr.trim().to_ascii_lowercase().starts_with(&expected_prefix) {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!(
+                    "mismatched Content-Range `{cr}` (expected `{expected_prefix}*`) on {}",
+                    dest_path.display()
+                ));
+            }
+        }
+    }
 
     let append_mode = existing_len > 0 && status == 206;
     let mut cur_file_bytes = if append_mode { existing_len } else { 0 };
@@ -3037,7 +3337,11 @@ where
     if let Some(exp_sz) = expected_size {
         let actual_sz = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         if actual_sz != exp_sz {
-            let _ = fs::remove_file(&part_path);
+            // Only discard `.part` if it overflowed `exp_sz`; preserve truncated `.part` (`actual_sz < exp_sz`)
+            // from premature TCP FIN so the next retry resumes via HTTP 206 Range!
+            if actual_sz > exp_sz {
+                let _ = fs::remove_file(&part_path);
+            }
             return Err(format!(
                 "downloaded size mismatch on {}: expected {exp_sz}, got {actual_sz}",
                 dest_path.display()
@@ -3267,14 +3571,19 @@ mod tests {
             "0.0.0.31",
             "Launcher3Update/LauncherSkin3.0/images/m_def.jpg",
         );
-        assert!(
-            m_def_url.starts_with(
-                "https://ff.autopatch.sdo.com/v3launcher/build/791000814/8821/apppc/1208/Launcher3Update/LauncherSkin3.0/images/"
-            )
+        assert_eq!(
+            m_def_url,
+            "https://ff.autopatch.sdo.com/v3launcher/build/791000814/8821/apppc/1208/Launcher3Update/LauncherSkin3.0/images/469CA645BB9684A80E89DFBAE0A1EBC5"
         );
-        let hashed_leaf = m_def_url.rsplit('/').next().unwrap();
-        assert_eq!(hashed_leaf.len(), 32);
-        assert!(hashed_leaf.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+        assert_eq!(
+            derive_cn_backup_cdn_url(&m_def_url),
+            "https://fftraffic1.jijiagames.com/v3launcher/build/791000814/8821/apppc/1208/Launcher3Update/LauncherSkin3.0/images/469CA645BB9684A80E89DFBAE0A1EBC5"
+        );
+        // Host-scoped mapping must never rewrite substrings appearing in URL paths!
+        assert_eq!(
+            derive_cn_backup_cdn_url("https://example.invalid/mirror/ff.autopatch.sdo.com/file.dat"),
+            "https://example.invalid/mirror/ff.autopatch.sdo.com/file.dat"
+        );
     }
 
     #[test]
@@ -3902,5 +4211,271 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumable_downloader_handles_full_part_direct_commit_http_416_reset_and_premature_fin_retention() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "sharlayan-resumable-416-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"SHARLAYAN_RESUMABLE_RANGE_416_AND_TRUNCATION_PAYLOAD_0123456789".to_vec();
+        let exp_md5 = Md5Hasher::digest_upper_hex(&payload);
+        let agent = build_patch_http_agent();
+        let ctl = DownloadControl::unlimited();
+
+        // 1. Pre-existing 100%-complete `.part` file with matching MD5 commits with ZERO network calls!
+        let dest_zero_net = dir.join("zero_net.bin");
+        let part_zero_net = resumable_part_path_for(&dest_zero_net);
+        fs::write(&part_zero_net, &payload).unwrap();
+        download_file_resumable_with_control(
+            &agent,
+            None,
+            "http://127.0.0.1:9/unreachable",
+            "",
+            &dest_zero_net,
+            Some(payload.len() as u64),
+            Some(&exp_md5),
+            64 * 1024,
+            &ctl,
+            |_, _, _| {},
+        )
+        .expect("complete MD5-verified .part must commit without network");
+        assert_eq!(fs::read(&dest_zero_net).unwrap(), payload);
+        assert!(!part_zero_net.exists());
+
+        // 2. HTTP 416 recovery + HTTP/1.0 premature FIN `.part` retention -> HTTP 206 resume
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_bg = Arc::clone(&step);
+        let payload_srv = payload.clone();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = s.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                match step_bg.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        // First call had stale `.part` -> sends Range -> server returns 416!
+                        assert!(req.to_ascii_lowercase().contains("range: bytes="));
+                        let _ = s.write_all(
+                            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    1 => {
+                        // Immediate retry after 416 must NOT send Range!
+                        assert!(!req.to_ascii_lowercase().contains("range:"));
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&payload_srv);
+                    }
+                    2 => {
+                        // Premature FIN without Content-Length (ureq returns Ok(0) at half length!)
+                        let half = payload_srv.len() / 2;
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                        let _ = s.write_all(&payload_srv[..half]);
+                    }
+                    _ => {
+                        // Retry must find retained `.part` and resume via 206!
+                        let half = payload_srv.len() / 2;
+                        assert!(
+                            req.to_ascii_lowercase()
+                                .contains(&format!("range: bytes={half}-"))
+                        );
+                        let tail = &payload_srv[half..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            half,
+                            payload_srv.len() - 1,
+                            payload_srv.len(),
+                            tail.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(tail);
+                    }
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/patch.bin");
+
+        // 2a. Stale corrupt `.part` triggers 416 -> auto-wipes `.part` and succeeds from offset 0!
+        let dest_416 = dir.join("recover_416.bin");
+        let part_416 = resumable_part_path_for(&dest_416);
+        fs::write(&part_416, b"STALE_PARTIAL_BYTES").unwrap();
+        download_file_resumable_with_control(
+            &agent,
+            None,
+            &url,
+            "",
+            &dest_416,
+            Some(payload.len() as u64),
+            Some(&exp_md5),
+            64 * 1024,
+            &ctl,
+            |_, _, _| {},
+        )
+        .expect("HTTP 416 must automatically reset .part and succeed");
+        assert_eq!(fs::read(&dest_416).unwrap(), payload);
+
+        // 2b. Premature FIN without Content-Length keeps `.part` intact -> next call resumes via 206!
+        let dest_fin = dir.join("premature_fin.bin");
+        let part_fin = resumable_part_path_for(&dest_fin);
+        let fin_err = download_file_resumable_with_control(
+            &agent,
+            None,
+            &url,
+            "",
+            &dest_fin,
+            Some(payload.len() as u64),
+            Some(&exp_md5),
+            64 * 1024,
+            &ctl,
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(fin_err.contains("downloaded size mismatch"));
+        assert_eq!(
+            fs::metadata(&part_fin).unwrap().len(),
+            (payload.len() / 2) as u64,
+            "truncated .part must be preserved on premature TCP FIN"
+        );
+
+        download_file_resumable_with_control(
+            &agent,
+            None,
+            &url,
+            "",
+            &dest_fin,
+            Some(payload.len() as u64),
+            Some(&exp_md5),
+            64 * 1024,
+            &ctl,
+            |_, _, _| {},
+        )
+        .expect("second call must resume retained .part via HTTP 206");
+        assert_eq!(fs::read(&dest_fin).unwrap(), payload);
+        assert!(!part_fin.exists());
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_disk_space_precheck_and_local_version3_xml_injection_guards_hold() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        // 1. Same-disk full-scale NVMe: 2 GiB staging + 2 GiB net delta + max(2 GiB, 13 GiB) + 1 GiB = 18 GiB
+        let req_same = compute_incremental_target_required_bytes(2 * GIB, 2 * GIB, 2 * GIB, 4, true);
+        assert_eq!(req_same, 18 * GIB);
+        assert!(evaluate_dual_disk_update_space_precheck(
+            StorageKind::NvmeSsd,
+            false,
+            Some(17 * GIB),
+            Some(17 * GIB),
+            2 * GIB,
+            2 * GIB,
+            2 * GIB,
+            4,
+            true,
+        )
+        .is_err());
+
+        // 2. Separate-disk MicroSD: internal SSD has plenty of space (40 GiB), BUT MicroSD target only has 10 GiB (< 16 GiB required)!
+        let sd_target_err = evaluate_dual_disk_update_space_precheck(
+            StorageKind::RemovableFlash,
+            true,
+            Some(40 * GIB),
+            Some(10 * GIB),
+            2 * GIB,
+            2 * GIB,
+            2 * GIB,
+            1,
+            true,
+        )
+        .expect_err("must reject full MicroSD target disk even when internal SSD staging has 40 GiB free");
+        assert!(sd_target_err.contains("游戏目标磁盘剩余空间不足"));
+
+        // 3. `commit_local_version3_xml` blocks XML/JSON injection characters fail-closed
+        let tmp_xml = std::env::temp_dir().join(format!(
+            "sharlayan-xml-inject-{}.xml",
+            std::process::id()
+        ));
+        assert!(commit_local_version3_xml(&tmp_xml, "0.0.0.31\",\"evil\":\"1", "7.58").is_err());
+        assert!(commit_local_version3_xml(&tmp_xml, "0.0.0.31", "7.58</Root><Inject>").is_err());
+        assert!(!tmp_xml.exists());
+
+        // 4. Write-ahead step commit journal (`game/.sharlayan-step-tx.json`) crash injection:
+        //    Even if power failed AFTER both `ffxivgame.ver` AND `LocalVersion3.xml` reached `0.0.0.30`
+        //    before `clear_pending_step_commit_journal` executed (or mid-way with `ffxivgame.ver` at
+        //    `0.0.0.30` and `LocalVersion3.xml` missing/at `0.0.0.29`), reconciliation MUST roll back
+        //    to `from_v3 = 0.0.0.29` so idempotent replay verifies the step end-to-end.
+        let crash_root = std::env::temp_dir().join(format!(
+            "sharlayan-journal-crash-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&crash_root);
+        fs::create_dir_all(crash_root.join("game")).unwrap();
+        let edge = PatchEdge {
+            name: "0.0.0.29-0.0.0.30".to_string(),
+            from: "0.0.0.29".to_string(),
+            to: "0.0.0.30".to_string(),
+            version_view: "2026.10.06.0000.0000_7.57".to_string(),
+            file_list_url: "/diff/FileList.dat".to_string(),
+            md5: "0123456789ABCDEF0123456789ABCDEF".to_string(),
+        };
+        let jpath = write_pending_step_commit_journal(
+            &crash_root,
+            "2026.09.10.0000.0000_7.56",
+            &edge,
+        )
+        .unwrap();
+        assert!(jpath.exists());
+        let loaded_tx = read_pending_step_commit_journal(&crash_root).expect("read journal");
+        let mut mapping = HashMap::new();
+        mapping.insert(
+            "2026.10.06.0000.0000".to_string(),
+            RawV2V3Entry {
+                v: "0.0.0.30".to_string(),
+                view: "2026.10.06.0000.0000_7.57".to_string(),
+            },
+        );
+        // Case A: `ffxivgame.ver` advanced to `0.0.0.30`, `LocalVersion3.xml` still at `0.0.0.29`
+        let rolled_a = reconcile_conservative_local_v3(
+            Some(("0.0.0.29".to_string(), "2026.09.10.0000.0000_7.56".to_string())),
+            Some("2026.10.06.0000.0000"),
+            Some(&mapping),
+            Some(&loaded_tx),
+        );
+        assert_eq!(
+            rolled_a,
+            Some(("0.0.0.29".to_string(), "2026.09.10.0000.0000_7.56".to_string()))
+        );
+        // Case B: both `ffxivgame.ver` and `LocalVersion3.xml` reached `0.0.0.30`, journal still uncommitted
+        let rolled_b = reconcile_conservative_local_v3(
+            Some(("0.0.0.30".to_string(), "2026.10.06.0000.0000_7.57".to_string())),
+            Some("2026.10.06.0000.0000"),
+            Some(&mapping),
+            Some(&loaded_tx),
+        );
+        assert_eq!(
+            rolled_b,
+            Some(("0.0.0.29".to_string(), "2026.09.10.0000.0000_7.56".to_string()))
+        );
+        clear_pending_step_commit_journal(&crash_root).unwrap();
+        assert!(read_pending_step_commit_journal(&crash_root).is_none());
+        let _ = fs::remove_dir_all(&crash_root);
     }
 }

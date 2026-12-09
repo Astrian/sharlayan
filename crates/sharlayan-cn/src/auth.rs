@@ -4,7 +4,7 @@
 //! 1. Official Daoyu App QR Code scan (`getCodeKey.json` + `codeKeyLogin.json`)
 //! 2. Session persistence & per-DataCenter ticket exchange (`ssoLogin.json` / `autoLogin.json`)
 //! 3. Companion mobile input modes:
-//!    - Daoyu 8-digit dynamic OTP (`dynamicLogin.json`)
+//!    - Daoyu 6-character alphanumeric dynamic password (`staticLogin.json` / `dynamicLogin.json`)
 //!    - Account + static password (`staticLogin.json`)
 //!    - Daoyu 1-tap push notification (`sendPushMessage.json` + `pushMessageLogin.json`)
 //!
@@ -388,6 +388,10 @@ struct CasEnvelope {
     #[serde(default)]
     error_type: i64,
     #[serde(default)]
+    return_message: Option<String>,
+    #[serde(rename = "returnMessage", default)]
+    return_message_camel: Option<String>,
+    #[serde(default)]
     data: serde_json::Value,
 }
 
@@ -411,6 +415,7 @@ impl SdoCasClient {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(15))
+            .redirects(0)
             .user_agent(SDO_USER_AGENT)
             .build();
         let normalized = base_url.into().trim_end_matches('/').to_string();
@@ -573,34 +578,50 @@ impl SdoCasClient {
             return Err("叨鱼动态密码不能为空".to_string());
         }
 
-        let guid = self.fetch_guid(area_id)?;
-        let res = if let Some(acc) = account_opt.map(str::trim).filter(|s| !s.is_empty()) {
-            let static_url = format!(
-                "{}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
-                self.base_url,
-                urlencoding::encode(acc),
-                urlencoding::encode(&normalized_code),
-                urlencoding::encode(&guid),
-                urlencoding::encode(SDO_SERVICE_URL),
-                Self::common_query(area_id)
-            );
-            let (env, castgc) = self.get_cas_json_with_cookie_capture(&static_url, None)?;
-            if env.return_code == 0 {
-                let next_action = env
-                    .data
-                    .get("nextAction")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                if next_action == 0 {
-                    self.finalize_login_success(&env.data, castgc, &guid, area_id, Some(acc))
-                } else {
-                    self.submit_secondary_dynamic_code(&guid, &normalized_code, area_id, Some(acc))
-                }
-            } else {
-                Err(extract_cas_error(&env))
+        let Some(acc) = account_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            normalized_code.zeroize();
+            return Err("登录账号不能为空".to_string());
+        };
+
+        let guid = match self.fetch_guid(area_id) {
+            Ok(g) => g,
+            Err(e) => {
+                normalized_code.zeroize();
+                return Err(e);
             }
-        } else {
-            self.submit_secondary_dynamic_code(&guid, &normalized_code, area_id, None)
+        };
+        let static_url = format!(
+            "{}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
+            self.base_url,
+            urlencoding::encode(acc),
+            urlencoding::encode(&normalized_code),
+            urlencoding::encode(&guid),
+            urlencoding::encode(SDO_SERVICE_URL),
+            Self::common_query(area_id)
+        );
+        let res = match self.get_cas_json_with_cookie_capture(&static_url, None) {
+            Ok((env, castgc)) => {
+                if env.return_code == 0 {
+                    let next_action = env
+                        .data
+                        .get("nextAction")
+                        .and_then(json_opt_i64)
+                        .unwrap_or(0);
+                    if next_action == 0 {
+                        self.finalize_login_success(&env.data, castgc, &guid, area_id, Some(acc))
+                    } else {
+                        self.submit_secondary_dynamic_code(
+                            &guid,
+                            &normalized_code,
+                            area_id,
+                            Some(acc),
+                        )
+                    }
+                } else {
+                    Err(extract_cas_error(&env))
+                }
+            }
+            Err(e) => Err(e),
         };
         normalized_code.zeroize();
         res
@@ -630,7 +651,11 @@ impl SdoCasClient {
         if env.return_code != 0 {
             return Err(extract_cas_error(&env));
         }
-        let next_action = env.data.get("nextAction").and_then(|v| v.as_i64()).unwrap_or(0);
+        let next_action = env
+            .data
+            .get("nextAction")
+            .and_then(json_opt_i64)
+            .unwrap_or(0);
         if next_action != 0 {
             return Err(format!(
                 "叨鱼动态码需额外安全校验 (nextAction={next_action}): {}",
@@ -755,11 +780,15 @@ impl SdoCasClient {
         account: &str,
         area_id: &str,
     ) -> Result<PushLoginChallenge, String> {
+        let trimmed = account.trim();
+        if trimmed.is_empty() {
+            return Err("登录账号不能为空".to_string());
+        }
         let guid = self.fetch_guid(area_id)?;
         let url = format!(
             "{}/authen/sendPushMessage.json?inputUserId={}&{}",
             self.base_url,
-            urlencoding::encode(account.trim()),
+            urlencoding::encode(trimmed),
             Self::common_query(area_id)
         );
         let env = self.get_cas_json(&url, None)?;
@@ -824,23 +853,47 @@ impl SdoCasClient {
         let next_action = env
             .data
             .get("nextAction")
-            .and_then(|v| v.as_i64())
+            .and_then(json_opt_i64)
             .unwrap_or(0);
         let is_scanned = env
             .data
             .get("isScanned")
-            .and_then(|v| v.as_i64())
+            .and_then(json_opt_i64)
             .unwrap_or(0);
 
         if env.return_code == 0 {
-            if next_action == 210 || is_scanned == 1 && env.data.get("ticket").is_none() && env.data.get("tgt").is_none() {
-                return Ok(LoginPollOutcome::ScannedPendingConfirm);
-            }
-            if next_action == 0 {
+            let has_nonempty_ticket = env
+                .data
+                .get("ticket")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+                && !json_string_or_int(env.data.get("sndaId")).trim().is_empty();
+            let has_nonempty_tgt = env
+                .data
+                .get("tgt")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_castgc = castgc.as_ref().is_some_and(|c| !c.trim().is_empty());
+            let has_terminal_creds = has_nonempty_ticket || has_nonempty_tgt || has_castgc;
+
+            // Never discard a single-use ticket or CASTGC cookie if CAS returns it alongside `nextAction == 0` or `210`.
+            if has_terminal_creds && (next_action == 0 || next_action == 210) {
                 let (ticket, session) =
                     self.finalize_login_success(&env.data, castgc, guid, area_id, account_hint)?;
                 return Ok(LoginPollOutcome::Authenticated { ticket, session });
             }
+            if next_action == 210 || (next_action == 0 && is_scanned == 1) {
+                return Ok(LoginPollOutcome::ScannedPendingConfirm);
+            }
+            if next_action != 0 {
+                return Err(format!(
+                    "扫码或推送登录需额外安全校验 (nextAction={next_action}): {}",
+                    extract_cas_error(&env)
+                ));
+            }
+            let (ticket, session) =
+                self.finalize_login_success(&env.data, castgc, guid, area_id, account_hint)?;
+            return Ok(LoginPollOutcome::Authenticated { ticket, session });
         }
 
         let fail_reason = env
@@ -1025,13 +1078,29 @@ impl SdoCasClient {
             }
         }
 
-        let mut raw = resp
-            .into_string()
+        const MAX_CAS_JSON_BYTES: u64 = 512 * 1024;
+        let mut raw_bytes = Vec::with_capacity(4 * 1024);
+        resp.into_reader()
+            .take(MAX_CAS_JSON_BYTES + 1)
+            .read_to_end(&mut raw_bytes)
             .map_err(|e| sanitize_http_error_secrets(&format!("读取 CAS 响应失败: {e}")))?;
+        if raw_bytes.len() as u64 > MAX_CAS_JSON_BYTES {
+            raw_bytes.zeroize();
+            return Err("CAS 响应超过 512 KiB 安全上限".to_string());
+        }
+        let mut raw = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let mut b = e.into_bytes();
+                b.zeroize();
+                return Err("CAS 响应包含无效 UTF-8".to_string());
+            }
+        };
         let json_slice = strip_jsonp(&raw);
-        let parsed: CasEnvelope = serde_json::from_str(json_slice)
-            .map_err(|e| format!("解析 CAS 响应 JSON 失败: {e}"))?;
+        let parsed_res: Result<CasEnvelope, String> = serde_json::from_str(json_slice)
+            .map_err(|e| format!("解析 CAS 响应 JSON 失败: {e}"));
         raw.zeroize();
+        let parsed = parsed_res?;
         Ok((parsed, castgc))
     }
 }
@@ -1072,14 +1141,67 @@ fn json_opt_i64(val: &serde_json::Value) -> Option<i64> {
         .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
+fn redact_inline_pii_tokens(input: &str) -> String {
+    let scrubbed = sanitize_http_error_secrets(input);
+    let mut out = String::with_capacity(scrubbed.len());
+    for (idx, tok) in scrubbed.split_inclusive(char::is_whitespace).enumerate() {
+        let _ = idx;
+        let trimmed = tok.trim_end();
+        let ws = &tok[trimmed.len()..];
+        let core = trimmed.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | ':' | '：' | '，'
+            )
+        });
+        let is_cn_phone = core.len() == 11
+            && core.starts_with('1')
+            && core.as_bytes().get(1).is_some_and(|b| (b'3'..=b'9').contains(b))
+            && core.bytes().all(|b| b.is_ascii_digit());
+        let is_email = core.contains('@')
+            && !core.starts_with('@')
+            && !core.ends_with('@')
+            && core.split('@').count() == 2;
+        if (is_cn_phone || is_email) && !core.is_empty() {
+            let masked = mask_account(core);
+            out.push_str(&trimmed.replacen(core, &masked, 1));
+            out.push_str(ws);
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
 fn extract_cas_error(env: &CasEnvelope) -> String {
-    let reason = env
+    let raw_reason = env
         .data
         .get("failReason")
+        .or_else(|| env.data.get("return_message"))
+        .or_else(|| env.data.get("returnMessage"))
+        .or_else(|| env.data.get("message"))
+        .or_else(|| env.data.get("errorMsg"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env.return_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            env.return_message_camel
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("未知认证错误");
-    format!("{reason} (code={}, type={})", env.return_code, env.error_type)
+    let safe_reason = redact_inline_pii_tokens(raw_reason);
+    format!(
+        "{safe_reason} (code={}, type={})",
+        env.return_code, env.error_type
+    )
 }
 
 #[cfg(test)]
@@ -1211,5 +1333,222 @@ mod tests {
         }
 
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn mock_cas_covers_qr_polling_210_edge_cases_push_lifecycle_session_resume_and_pii_redaction() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let mut qr_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut qr_png, 28, 28);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::One);
+            let mut writer = enc.write_header().unwrap();
+            let mut data = vec![0xFFu8; 4 * 28];
+            for y in 0..4 {
+                data[y * 4] = 0x00;
+                data[y * 4 + 1] = 0x00;
+                data[y * 4 + 2] = 0x00;
+                data[y * 4 + 3] = 0x0F;
+            }
+            writer.write_image_data(&data).unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let qr_poll_step = Arc::new(AtomicUsize::new(0));
+        let qr_poll_step_bg = Arc::clone(&qr_poll_step);
+        let cancel_hits = Arc::new(AtomicUsize::new(0));
+        let cancel_hits_bg = Arc::clone(&cancel_hits);
+
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+
+                let write_json = |s: &mut std::net::TcpStream, body: &str, extra_hdr: &str| {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                };
+
+                if first_line.contains("getGuid.json") {
+                    write_json(
+                        &mut stream,
+                        r#"{"return_code":0,"data":{"guid":"guid_qa_777"}}"#,
+                        "",
+                    );
+                } else if first_line.contains("getCodeKey.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nSet-Cookie: CODEKEY=ck_mock_123; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        qr_png.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&qr_png);
+                } else if first_line.contains("codeKeyLogin.json") {
+                    match qr_poll_step_bg.fetch_add(1, Ordering::SeqCst) {
+                        0 => write_json(
+                            &mut stream,
+                            r#"{"return_code":-10515805,"data":{"failReason":"二维码未扫描"}}"#,
+                            "",
+                        ),
+                        1 => write_json(
+                            &mut stream,
+                            r#"{"return_code":0,"data":{"isScanned":"1","nextAction":"0","ticket":"","tgt":""}}"#,
+                            "",
+                        ),
+                        2 => write_json(
+                            &mut stream,
+                            r#"{"return_code":0,"data":{"isScanned":1,"nextAction":"210"}}"#,
+                            "",
+                        ),
+                        _ => write_json(
+                            &mut stream,
+                            r#"{"return_code":0,"data":{"isScanned":1,"nextAction":210,"autoLoginSessionKey":"auto_qr_1","mobileMask":"13812345678"}}"#,
+                            "Set-Cookie: CASTGC=tgt_from_210; Path=/\r\n",
+                        ),
+                    }
+                } else if first_line.contains("ssoLogin.json") {
+                    if first_line.contains("tgt=tgt_from_210") {
+                        write_json(
+                            &mut stream,
+                            r#"{"return_code":0,"data":{"ticket":"ST-QR-210-OK","sndaId":10008888}}"#,
+                            "",
+                        );
+                    } else {
+                        write_json(
+                            &mut stream,
+                            r#"{"return_code":-10515001,"return_message":"TGT expired for 13812345678"}"#,
+                            "",
+                        );
+                    }
+                } else if first_line.contains("autoLogin.json") {
+                    write_json(
+                        &mut stream,
+                        r#"{"return_code":0,"data":{"ticket":"ST-AUTO-RESUMED","sndaId":"10008888","tgt":"tgt_refreshed_2","autoLoginSessionKey":"auto_qr_2"}}"#,
+                        "",
+                    );
+                } else if first_line.contains("getPushMessageStatus.json") {
+                    write_json(
+                        &mut stream,
+                        r#"{"return_code":0,"data":{"blackListStatus":"0","appInstallStatus":"1","pushMessageSwitchStatus":"1"}}"#,
+                        "",
+                    );
+                } else if first_line.contains("sendPushMessage.json") {
+                    write_json(
+                        &mut stream,
+                        r#"{"return_code":0,"data":{"pushMsgSessionKey":"psk_999","pushMsgSerialNum":"86"}}"#,
+                        "",
+                    );
+                } else if first_line.contains("pushMessageLogin.json") {
+                    write_json(
+                        &mut stream,
+                        r#"{"return_code":0,"data":{"nextAction":0,"ticket":"ST-PUSH-OK","sndaId":"10009999","tgt":"tgt_push_1"}}"#,
+                        "",
+                    );
+                } else if first_line.contains("cancelPushMessage.json") {
+                    cancel_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    write_json(&mut stream, r#"{"return_code":0,"data":{}}"#, "");
+                } else if first_line.contains("staticLogin.json") {
+                    write_json(
+                        &mut stream,
+                        r#"{"return_code":-1024,"error_type":3,"returnMessage":"账号 13987654321 或 alice@example.com 密码错误"}"#,
+                        "",
+                    );
+                }
+            }
+        });
+
+        let cas = SdoCasClient::with_base_url(format!("http://{addr}"));
+
+        // 0. Dynamic code without account fails closed locally without network hit
+        assert!(cas
+            .login_with_daoyu_dynamic_code(None, "BSTFMV", "1")
+            .is_err());
+        assert!(cas
+            .login_with_daoyu_dynamic_code(Some("   "), "BSTFMV", "1")
+            .is_err());
+
+        // 1. Full QR login state machine (including empty-string ticket + 210 carrying CASTGC)
+        let qr = cas.request_qr_login("1").unwrap();
+        assert!(format!("{qr:?}").contains("[REDACTED]"));
+        assert!(matches!(
+            cas.poll_qr_login(&qr, "1").unwrap(),
+            LoginPollOutcome::WaitingScan
+        ));
+        assert!(matches!(
+            cas.poll_qr_login(&qr, "1").unwrap(),
+            LoginPollOutcome::ScannedPendingConfirm
+        ));
+        assert!(matches!(
+            cas.poll_qr_login(&qr, "1").unwrap(),
+            LoginPollOutcome::ScannedPendingConfirm
+        ));
+        match cas.poll_qr_login(&qr, "1").unwrap() {
+            LoginPollOutcome::Authenticated { ticket, session } => {
+                assert_eq!(ticket.ticket(), "ST-QR-210-OK");
+                assert_eq!(ticket.snda_id(), "10008888");
+                assert_eq!(session.account_masked, "138****678");
+            }
+            other => panic!("expected Authenticated on 210+CASTGC, got {other:?}"),
+        }
+
+        // 2. Saved session resume falls back from expired TGT (`ssoLogin`) -> `autoLogin.json`
+        let stale_sess = SavedAuthSession {
+            tgt: "tgt_stale_expired".to_string(),
+            auto_login_session_key: "auto_valid_key".to_string(),
+            guid: "guid_qa_777".to_string(),
+            account_masked: "138****678".to_string(),
+            updated_unix_sec: 100,
+        };
+        let (resumed_tk, resumed_sess) = cas.resume_saved_session(&stale_sess, "6").unwrap();
+        assert_eq!(resumed_tk.ticket(), "ST-AUTO-RESUMED");
+        assert_eq!(resumed_sess.tgt, "tgt_refreshed_2");
+
+        // 3. Daoyu 1-tap Push status + request + poll + cancel
+        let push_st = cas.get_push_message_status("13812345678", "1").unwrap();
+        assert!(push_st.can_push);
+        let push_ch = cas.request_daoyu_push("13812345678", "1").unwrap();
+        assert_eq!(push_ch.serial_num, "86");
+        assert!(format!("{push_ch:?}").contains("[REDACTED]"));
+        match cas.poll_daoyu_push(&push_ch, "1").unwrap() {
+            LoginPollOutcome::Authenticated { ticket, .. } => {
+                assert_eq!(ticket.ticket(), "ST-PUSH-OK");
+            }
+            other => panic!("expected push Authenticated, got {other:?}"),
+        }
+        cas.cancel_daoyu_push(&push_ch, "1");
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Error extraction redacts echoed phone numbers and email addresses
+        let err_msg = cas
+            .submit_primary_password_step("13987654321", "wrong_pw", "1")
+            .unwrap_err();
+        assert!(!err_msg.contains("13987654321"), "leaked phone in `{err_msg}`");
+        assert!(
+            !err_msg.contains("alice@example.com"),
+            "leaked email in `{err_msg}`"
+        );
+        assert!(err_msg.contains("139****321"));
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }

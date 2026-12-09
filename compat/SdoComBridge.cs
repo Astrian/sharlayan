@@ -348,6 +348,43 @@ internal static class SdoComBridge
         }
     }
 
+    private static void ShredAndDeleteFile(string path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+        try
+        {
+            if (File.Exists(path))
+            {
+                try
+                {
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        long len = fs.Length;
+                        if (len > 0 && len <= 65536)
+                        {
+                            byte[] zeros = new byte[(int)len];
+                            fs.Position = 0;
+                            fs.Write(zeros, 0, zeros.Length);
+                            fs.Flush(true);
+                        }
+                    }
+                }
+                catch
+                {
+                    // Best-effort zero overwrite before unlink.
+                }
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Ignore unlink errors if host side already removed the file.
+        }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -383,7 +420,7 @@ internal static class SdoComBridge
         try
         {
             string[] lines = File.ReadAllLines(handoffPath, Encoding.UTF8);
-            File.Delete(handoffPath);
+            ShredAndDeleteFile(handoffPath);
             if (lines.Length < 2 || string.IsNullOrEmpty(lines[0]) || string.IsNullOrEmpty(lines[1]))
             {
                 WriteStatus("error invalid_handoff");
@@ -394,7 +431,7 @@ internal static class SdoComBridge
         }
         catch (Exception ex)
         {
-            try { if (File.Exists(handoffPath)) File.Delete(handoffPath); } catch { }
+            ShredAndDeleteFile(handoffPath);
             WriteStatus("error handoff_io:" + ex.GetType().Name);
             return 4;
         }

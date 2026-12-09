@@ -104,15 +104,26 @@ impl CdnAuthSigner {
         let mut raw_bytes = Vec::with_capacity(16384);
         use std::io::Read as _;
         resp.into_reader()
-            .take(512 * 1024)
+            .take(512 * 1024 + 1)
             .read_to_end(&mut raw_bytes)
             .map_err(|e| format!("failed reading v3ctrl.xml body: {e}"))?;
+        if raw_bytes.len() > 512 * 1024 {
+            return Err("v3ctrl.xml exceeded 512 KiB safety limit".to_string());
+        }
         Ok(String::from_utf8_lossy(&raw_bytes).into_owned())
     }
 
     /// Parses `v3ctrl.xml` (tolerating GBK XML prolog) and extracts signing parameters for `game_id`.
     pub fn from_v3ctrl_xml(xml: &str, game_id: &str) -> Result<Self, String> {
-        let modulus = extract_rsa1024_modulus_from_spki(V3CTRL_PUBLIC_SPKI_B64)?;
+        Self::from_v3ctrl_xml_with_spki(xml, game_id, V3CTRL_PUBLIC_SPKI_B64)
+    }
+
+    fn from_v3ctrl_xml_with_spki(
+        xml: &str,
+        game_id: &str,
+        spki_b64: &str,
+    ) -> Result<Self, String> {
+        let modulus = extract_rsa1024_modulus_from_spki(spki_b64)?;
         let game_block = extract_game_block(xml, game_id)
             .ok_or_else(|| format!("missing <game gameid=\"{game_id}\"> in v3ctrl.xml"))?;
 
@@ -127,25 +138,28 @@ impl CdnAuthSigner {
         let referer_hex = extract_nested_tag_text(game_block, "referer", "value2")
             .unwrap_or("");
 
-        let mut client_plain = rsa1024_pkcs1_type1_open(&modulus, client_hex)?;
-        let mut server_plain = rsa1024_pkcs1_type1_open(&modulus, server_hex)?;
+        let client_plain = zeroize::Zeroizing::new(rsa1024_pkcs1_type1_open(&modulus, client_hex)?);
+        let server_plain = zeroize::Zeroizing::new(rsa1024_pkcs1_type1_open(&modulus, server_hex)?);
         let referer = if referer_hex.trim().is_empty() {
             String::new()
         } else {
-            rsa1024_pkcs1_type1_open(&modulus, referer_hex)?
+            let r = rsa1024_pkcs1_type1_open(&modulus, referer_hex)?;
+            if r.contains('\r') || r.contains('\n') {
+                return Err("decrypted v3ctrl referer contains invalid CR/LF characters".to_string());
+            }
+            r
         };
 
+        if !client_plain.is_ascii() || !server_plain.is_ascii() {
+            return Err("decrypted v3ctrl md5key contains non-ASCII characters".to_string());
+        }
         if client_plain.len() < 16 || server_plain.len() < 16 {
-            client_plain.zeroize();
-            server_plain.zeroize();
             return Err("decrypted v3ctrl md5key shorter than 16 bytes".to_string());
         }
 
         let mut cdn_key = String::with_capacity(32);
         cdn_key.push_str(&client_plain[..16]);
         cdn_key.push_str(&server_plain[server_plain.len() - 16..]);
-        client_plain.zeroize();
-        server_plain.zeroize();
 
         Ok(Self {
             auth_type,
@@ -163,7 +177,7 @@ impl CdnAuthSigner {
     }
 
     pub fn sign_url_at(&self, raw_url: &str, unix_secs: u64) -> Result<SignedCdnRequest, String> {
-        let (origin, url_path) = split_origin_and_path(raw_url)?;
+        let (origin, url_path, query_suffix) = split_origin_path_and_query(raw_url)?;
         let referer_opt = (!self.referer.is_empty()).then(|| self.referer.clone());
 
         let signed_url = match self.auth_type {
@@ -176,7 +190,7 @@ impl CdnAuthSigner {
                 preimage.push_str(&hex_ts);
                 let sig = Md5Hasher::digest_lower_hex(preimage.as_bytes());
                 preimage.zeroize();
-                format!("{origin}/{sig}/{hex_ts}{url_path}")
+                format!("{origin}/{sig}/{hex_ts}{url_path}{query_suffix}")
             }
             1 => {
                 let ym_ts = format_utc8_ymdhm(unix_secs);
@@ -187,7 +201,7 @@ impl CdnAuthSigner {
                 preimage.push_str(url_path);
                 let sig = Md5Hasher::digest_lower_hex(preimage.as_bytes());
                 preimage.zeroize();
-                format!("{origin}/{ym_ts}/{sig}{url_path}")
+                format!("{origin}/{ym_ts}/{sig}{url_path}{query_suffix}")
             }
             _ => raw_url.to_string(),
         };
@@ -199,32 +213,81 @@ impl CdnAuthSigner {
     }
 }
 
-fn split_origin_and_path(raw_url: &str) -> Result<(&str, &str), String> {
+fn split_origin_path_and_query(raw_url: &str) -> Result<(&str, &str, &str), String> {
     let trimmed = raw_url.trim();
-    let scheme_end = trimmed
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let scheme_end = without_frag
         .find("://")
-        .ok_or_else(|| format!("URL missing scheme: {trimmed}"))?
+        .ok_or_else(|| {
+            crate::auth::sanitize_http_error_secrets(&format!("URL missing scheme: {trimmed}"))
+        })?
         + 3;
-    let rel_slash = trimmed[scheme_end..]
-        .find('/')
-        .ok_or_else(|| format!("URL missing path component: {trimmed}"))?;
+    let rel_slash = without_frag[scheme_end..].find('/').ok_or_else(|| {
+        crate::auth::sanitize_http_error_secrets(&format!(
+            "URL missing path component: {trimmed}"
+        ))
+    })?;
     let split_idx = scheme_end + rel_slash;
-    Ok((&trimmed[..split_idx], &trimmed[split_idx..]))
+    let path_and_query = &without_frag[split_idx..];
+    let (url_path, query_suffix) = match path_and_query.find('?') {
+        Some(q_pos) => (&path_and_query[..q_pos], &path_and_query[q_pos..]),
+        None => (path_and_query, ""),
+    };
+    Ok((&without_frag[..split_idx], url_path, query_suffix))
+}
+
+fn is_xml_tag_boundary(after_tag_name: &str) -> bool {
+    matches!(
+        after_tag_name.as_bytes().first(),
+        Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+    )
+}
+
+fn extract_attr_from_open_tag<'a>(open_tag_attrs: &'a str, attr_name: &str) -> Option<&'a str> {
+    let mut scan = open_tag_attrs;
+    let mut offset = 0usize;
+    while let Some(rel) = scan.find(attr_name) {
+        let abs = offset + rel;
+        let preceded_by_boundary = abs == 0
+            || open_tag_attrs.as_bytes()[abs - 1].is_ascii_whitespace();
+        let after_name = &open_tag_attrs[abs + attr_name.len()..];
+        let after_ws = after_name.trim_start();
+        if preceded_by_boundary {
+            if let Some(after_eq) = after_ws.strip_prefix('=') {
+                let after_eq_ws = after_eq.trim_start();
+                if let Some(quote) = after_eq_ws.chars().next().filter(|&c| c == '"' || c == '\'') {
+                    let val_start = &after_eq_ws[quote.len_utf8()..];
+                    if let Some(end_q) = val_start.find(quote) {
+                        return Some(&val_start[..end_q]);
+                    }
+                }
+            }
+        }
+        let step = rel + attr_name.len();
+        offset += step;
+        scan = &scan[step..];
+    }
+    None
 }
 
 fn extract_game_block<'a>(xml: &'a str, game_id: &str) -> Option<&'a str> {
     let mut rest = xml;
-    let needle = format!("gameid=\"{game_id}\"");
     while let Some(pos) = rest.find("<game") {
         let after_game = &rest[pos..];
+        if !is_xml_tag_boundary(&after_game["<game".len()..]) {
+            rest = &after_game["<game".len()..];
+            continue;
+        }
         let tag_close = after_game.find('>')?;
-        let open_tag = &after_game[..=tag_close];
+        let open_tag_attrs = &after_game["<game".len()..tag_close];
         let body_after = &after_game[tag_close + 1..];
         let end_game = body_after.find("</game>")?;
-        if open_tag.contains(&needle) {
+        if extract_attr_from_open_tag(open_tag_attrs, "gameid")
+            .is_some_and(|id| id.trim() == game_id)
+        {
             return Some(&body_after[..end_game]);
         }
-        rest = &body_after[end_game + 7..];
+        rest = &body_after[end_game + "</game>".len()..];
     }
     None
 }
@@ -232,30 +295,44 @@ fn extract_game_block<'a>(xml: &'a str, game_id: &str) -> Option<&'a str> {
 fn extract_nested_tag_text<'a>(block: &'a str, outer: &str, inner: &str) -> Option<&'a str> {
     let o_open = format!("<{outer}");
     let o_close = format!("</{outer}>");
-    let s1 = block.find(&o_open)?;
-    let s1_body = &block[s1 + o_open.len()..];
-    let gt1 = s1_body.find('>')?;
-    let inner_region = &s1_body[gt1 + 1..];
-    let e1 = inner_region.find(&o_close)?;
-    let scoped = &inner_region[..e1];
+    let mut search = block;
+    while let Some(s1) = search.find(&o_open) {
+        let s1_body = &search[s1 + o_open.len()..];
+        if !is_xml_tag_boundary(s1_body) {
+            search = s1_body;
+            continue;
+        }
+        let gt1 = s1_body.find('>')?;
+        let inner_region = &s1_body[gt1 + 1..];
+        let e1 = inner_region.find(&o_close)?;
+        let scoped = &inner_region[..e1];
 
-    let i_open = format!("<{inner}>");
-    let i_close = format!("</{inner}>");
-    let is = scoped.find(&i_open)? + i_open.len();
-    let ie = scoped[is..].find(&i_close)? + is;
-    Some(scoped[is..ie].trim())
+        let i_open = format!("<{inner}>");
+        let i_close = format!("</{inner}>");
+        let is = scoped.find(&i_open)? + i_open.len();
+        let ie = scoped[is..].find(&i_close)? + is;
+        return Some(scoped[is..ie].trim());
+    }
+    None
 }
 
 fn extract_tag_attr<'a>(block: &'a str, tag: &str, attr: &str) -> Option<&'a str> {
     let t_open = format!("<{tag}");
-    let s = block.find(&t_open)?;
-    let after = &block[s + t_open.len()..];
-    let gt = after.find('>')?;
-    let attrs = &after[..gt];
-    let pat = format!("{attr}=\"");
-    let a_start = attrs.find(&pat)? + pat.len();
-    let a_end = attrs[a_start..].find('"')? + a_start;
-    Some(&attrs[a_start..a_end])
+    let mut search = block;
+    while let Some(s) = search.find(&t_open) {
+        let after = &search[s + t_open.len()..];
+        if !is_xml_tag_boundary(after) {
+            search = after;
+            continue;
+        }
+        let gt = after.find('>')?;
+        let attrs = &after[..gt];
+        if let Some(val) = extract_attr_from_open_tag(attrs, attr) {
+            return Some(val);
+        }
+        search = &after[gt + 1..];
+    }
+    None
 }
 
 // ============================================================================
@@ -294,6 +371,10 @@ fn rsa1024_pkcs1_type1_open(modulus: &[u8; 128], hex_cipher: &str) -> Result<Str
         c[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16)
             .map_err(|_| "invalid hex in v3ctrl RSA ciphertext".to_string())?;
     }
+    if c.as_slice() >= modulus.as_slice() {
+        c.zeroize();
+        return Err("RSA-1024 ciphertext out of range (c >= modulus)".to_string());
+    }
 
     // e = 65537 = 2^16 + 1 => 16 modular squarings + 1 modular multiplication
     let mut acc = c;
@@ -301,6 +382,8 @@ fn rsa1024_pkcs1_type1_open(modulus: &[u8; 128], hex_cipher: &str) -> Result<Str
         acc = mod_mul_1024(&acc, &acc, modulus);
     }
     let mut m = mod_mul_1024(&acc, &c, modulus);
+    acc.zeroize();
+    c.zeroize();
 
     let res = (|| -> Result<String, String> {
         if m[0] != 0x00 || m[1] != 0x01 {
@@ -456,5 +539,44 @@ mod tests {
             req_t1.url,
             "https://ff14.jijiagames.com/202611301600/fc8e1dba10169bb116eeab56781ea64a/v3client/build/100001900/8847/diff/test.dat"
         );
+    }
+
+    #[test]
+    fn unseals_rsa1024_v3ctrl_xml_rejects_gameid_prefix_collision_and_non_ascii_without_panic() {
+        const TEST_SPKI: &str = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCO/NL9VRsf52xOLp2gxoiitKEGBktUlfbdzgHOP+K0PxS/cECVp6a33lXoagwc7Pnlu6GgMe52SnCnY9HkgpR0lrNVfqJlnGhai3N5/+eK9hKWKeYaB9MXT3CfiM2cD0lbhST9MZ/FMED++iF5QvYZ+wIxjrbNdaJblga1TZgu+QIDAQAB";
+        const CLIENT_OK: &str = "5478b0cb90555ef92db83beca502faec737ed00e4e4293de5ce03c86f7a765c54b79b3d096821e7b39274db0f4842e0c0ebd360a00486735d79d2ff2066fd09c2f8a9440f3ab425b45f56ff17445d097923dffb6ac5e98d50d243ad90d0e6ac4713fa546a060d6d1755c0687f635f81279feae92776d1fe667f560296d0def59";
+        const SERVER_OK: &str = "8b890cdd8e73747223ac2ea8a60279842af3f51eb17487f572db978c75c0c9883e9f394441f3e97446c0e3ac494e34caaae8e8e172a3e608f1b0ae53b4a60698315caa036ffd4fc3855752b6a33c67389865eac7fba19c51211ec793afcb6a208a811078fca81d2573b991afd21730bdbee0931ad5ae6c83b11d2d4cf0568014";
+        const REFERER_OK: &str = "66d2546145bf67c64e0c094cf765fa7f75f38f312f2fe4376e0de9f1bfd3faba3e2be36471ce3f7b31a483761bd2f23803ebae19cdf7c332c201cf3a5b8aaada8b71c186b2789a49d3effe2f49cf9db217f88c25e41024e3ecab8249f69250248cef025b738b78825ecdb7d1505b6303435e080eccd08a3d31bfbc1d18af0a0a";
+        const NON_ASCII: &str = "80f3920244388bfdf49354af56209dc978a4dc4de98be7cbf5cd4db14f82d45631521fee5f8d7beea39d1185c29257aa9d9b971ac21754c03a4377e27a3a0229244411eab5a230b0382ebe9188598ac48b39117e4a4b885fd8bead84ac0dd0a6348ebec70cd8ff7856fdfd939c301ce265930ba65e304833ebfe0d40a5dc047c";
+
+        // Prefix decoys (`gameid="1000019002"` and `<gameinfo gameid="100001900">`) must be skipped!
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"gb2312\"?>\
+             <root>\
+               <gameinfo gameid=\"100001900\"><client><md5key>{NON_ASCII}</md5key></client></gameinfo>\
+               <game gameid=\"1000019002\"><iplist type=\"1\"/><client><md5key>{NON_ASCII}</md5key></client><server-let><md5key>{NON_ASCII}</md5key></server-let></game>\
+               <game other_gameid=\"999\" gameid=\"100001900\">\
+                 <iplist sub_type=\"1\" type=\"2\"/>\
+                 <client><md5key>{CLIENT_OK}</md5key></client>\
+                 <server-let><md5key>{SERVER_OK}</md5key></server-let>\
+                 <referer><value2>{REFERER_OK}</value2></referer>\
+               </game>\
+             </root>"
+        );
+        let signer = CdnAuthSigner::from_v3ctrl_xml_with_spki(&xml, "100001900", TEST_SPKI).unwrap();
+        assert_eq!(signer.auth_type, 2);
+        assert_eq!(signer.cdn_key, "CLIENTKEY_PREFIXSERVER_SUFFIX_16");
+        assert_eq!(signer.referer, "http://test.sdo.com/launcher");
+
+        // Multi-byte UTF-8 md5key crossing byte 16 must return Err cleanly (never panic!)
+        let bad_xml = format!(
+            "<root><game gameid=\"100001900\">\
+               <client><md5key>{NON_ASCII}</md5key></client>\
+               <server-let><md5key>{SERVER_OK}</md5key></server-let>\
+             </game></root>"
+        );
+        let err = CdnAuthSigner::from_v3ctrl_xml_with_spki(&bad_xml, "100001900", TEST_SPKI)
+            .unwrap_err();
+        assert!(err.contains("non-ASCII"), "unexpected error: {err}");
     }
 }
