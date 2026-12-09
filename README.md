@@ -1,12 +1,14 @@
-# Sharlayan (萨雷安)
+<div>
 
-> *「知识不求人」 (Knowledge seeks no man)*
+<p align="center"><img src="./repo_assets/banner.png" alt="Sharlayan repo marketing banner" style="margin-bottom: 1rem;" /></p>
 
-**Sharlayan** 是一款专为 **Bazzite** 及通用 **Linux 掌机**（如 ROG Ally X、Steam Deck、Legion Go）从零设计的《最终幻想 XIV》原生第三方启动器。
+<p align="center"><i>「知识不求人」 (Knowledge seeks no man)</i></p>
 
----
+<p align="center"><b>Sharlayan</b> 是一款专为 <b>Bazzite</b> 及通用 <b>Linux 掌机</b>（如 ROG Ally X、Steam Deck、Legion Go）从零设计的《最终幻想 XIV》原生第三方启动器。</p>
 
-## 核心理念
+</div>
+
+## 特性
 
 1. **「不干涉主义」**
    - **不包含任何插件系统**（无 Dalamud / 卫月加载器，无第三方插件市场）。
@@ -23,7 +25,7 @@
 
 4. **介质感知的高性能更新与资产校验引擎**
    - 原生对接国服盛趣 V3 `NewVersionCenter`（`ver2.dat` + `XDelta3` 差分合并 + `MD5` 校验），预留国际服 `ZiPatch` 扩展接口。
-   - **流式「一读三算」管道**：单次顺序读取旧文件同步完成旧文件哈希校验、差分合并与新文件落盘前内存哈希计算，砍掉官方启动器 66% 的冗余磁盘回读。
+   - **深度优化的游戏资源更新算法**：单次顺序读取旧文件同步完成旧文件哈希校验、差分合并与新文件落盘前内存哈希计算，砍掉官方启动器 66% 的冗余磁盘回读。
    - **NVMe / MicroSD 自动感知调度**：自动解析 `/proc/mounts`（含空格转义）与 `/sys/class/block`（穿透 LUKS `dm-*`，区分外置 MicroSD / USB 闪存与内置焊接 eMMC），在半双工闪存上默认启用内置 SSD 持久化缓存暂存（`~/.cache/sharlayan/staging`）与大缓冲单流顺序写入防止并发掉速，在内置 NVMe SSD 上启用按文件分桶的多核并行水合（`<= 4` 并发）与多核哈希校验（`<= 8` 并发）吃满带宽。
    - **2 秒快速元数据校验（含 `ctime` 防篡改指纹）**与**多核全量深度校验**双模式。
 
