@@ -103,7 +103,7 @@ pub enum FocusId {
     NewsProgressBento,
 
     // --- Main Dashboard Tab 2 (`pref` 2-column Preferences `165:5006`) ---
-    /// Left `180 × 456` categories list (`游戏与环境` / `网络与更新` / `个性化` / `信息`).
+    /// Left `180 × 456` categories list (`游戏与环境` / `网络与更新` / `个性化` / `关于`).
     PrefSidebar(PrefCategory),
     /// `4 × 2` wallpaper grid (`0..8`) at the top of `Preference / Personalization` (`180:6471`).
     PrefWallpaper(usize),

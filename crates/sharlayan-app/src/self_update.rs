@@ -28,14 +28,29 @@ use sha2::{Digest, Sha256};
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Astrian/sharlayan/releases/latest";
 pub const GITHUB_RELEASES_HTML_URL: &str = "https://github.com/Astrian/sharlayan/releases/latest";
+pub const TRUSTED_RELEASE_HTML_PREFIX: &str = "https://github.com/Astrian/sharlayan/releases/";
 pub const TRUSTED_RELEASE_DOWNLOAD_PREFIX: &str =
     "https://github.com/Astrian/sharlayan/releases/download/";
 
+const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
+const MAX_RELEASE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TAR_METADATA_HEADER_BYTES: u64 = 64 * 1024;
+const MAX_TAR_EXTRACTED_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_TAR_ENTRY_COUNT: usize = 2048;
+const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Optional 32-byte (64-hex) Ed25519 release signing public key compiled into official CI builds
-/// via `SHARLAYAN_RELEASE_ED25519_PUBKEY`. When present, `SHA256SUMS.txt.sig` is mandatory and
-/// verified fail-closed before any `SHA256SUMS.txt` digest is trusted.
+/// via `SHARLAYAN_RELEASE_ED25519_PUBKEY`. Automatic in-place self-update is fail-closed unless
+/// this public key is embedded and `SHA256SUMS.txt.sig` verifies cleanly.
 pub const EMBEDDED_RELEASE_ED25519_PUBKEY_HEX: Option<&str> =
     option_env!("SHARLAYAN_RELEASE_ED25519_PUBKEY");
+
+/// Returns `true` when this binary was compiled with an official Ed25519 release verification key.
+pub fn has_embedded_release_signing_pubkey() -> bool {
+    EMBEDDED_RELEASE_ED25519_PUBKEY_HEX
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
 
 /// Detected runtime packaging & filesystem mutability mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,13 +204,16 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-/// Parses `"v0.2.1"` or `"0.2.1"` into `(0, 2, 1)`. Rejects pre-release suffixes (`-rc1`, `-beta`).
+/// Parses `"v0.2.1"` or `"0.2.1"` into `(0, 2, 1)`. Rejects pre-release or build suffixes (`-rc1`, `+meta`).
 pub fn parse_stable_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    if trimmed.is_empty() || trimmed.contains('-') {
+    let trimmed = raw.trim();
+    if !is_safe_release_tag(trimmed) {
         return None;
     }
-    let core = trimmed.split('+').next().unwrap_or(trimmed);
+    let core = trimmed.trim_start_matches(['v', 'V']);
+    if core.is_empty() || core.contains('-') || core.contains('+') {
+        return None;
+    }
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
@@ -204,6 +222,15 @@ pub fn parse_stable_semver(raw: &str) -> Option<(u64, u64, u64)> {
         return None;
     }
     Some((major, minor, patch))
+}
+
+fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 pub fn is_newer_version(current_ver: &str, candidate_tag: &str) -> bool {
@@ -258,22 +285,17 @@ pub fn check_for_launcher_update_with_endpoint(
         });
     }
 
-    let want_appimage = matches!(install_mode, InstallMode::AppImage { .. });
-    let selected_asset = if want_appimage {
-        dto.assets.iter().find(|a| {
+    let selected_asset = match &install_mode {
+        InstallMode::AppImage { .. } => dto.assets.iter().find(|a| {
             let low = a.name.to_ascii_lowercase();
             low.ends_with("x86_64.appimage") || low.ends_with(".appimage")
-        })
-    } else {
-        dto.assets.iter().find(|a| {
+        }),
+        InstallMode::StandaloneDir { .. } => dto.assets.iter().find(|a| {
             let low = a.name.to_ascii_lowercase();
             low.ends_with("x86_64-linux.tar.gz") || low.ends_with("linux.tar.gz")
-        })
-    }
-    .or_else(|| {
-        // Fallback for ReadOnly mode so user can still see the new version & open HTML URL
-        dto.assets.first()
-    });
+        }),
+        InstallMode::ManagedReadOnly { .. } => None,
+    };
 
     let sums_url = dto
         .assets
@@ -289,11 +311,22 @@ pub fn check_for_launcher_update_with_endpoint(
         .map(|a| a.browser_download_url.clone())
         .unwrap_or_default();
 
-    let clean_ver = dto.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
-    let html_url = if dto.html_url.trim().is_empty() {
-        GITHUB_RELEASES_HTML_URL.to_string()
+    let clean_tag = dto.tag_name.trim().to_string();
+    let clean_ver = clean_tag.trim_start_matches(['v', 'V']).to_string();
+    let raw_html = dto.html_url.trim();
+    let html_url = if api_url == GITHUB_LATEST_RELEASE_API {
+        if raw_html.starts_with(TRUSTED_RELEASE_HTML_PREFIX) {
+            raw_html.to_string()
+        } else {
+            GITHUB_RELEASES_HTML_URL.to_string()
+        }
+    } else if raw_html.starts_with("https://")
+        || raw_html.starts_with("http://127.0.0.1:")
+        || raw_html.starts_with("http://[::1]:")
+    {
+        raw_html.to_string()
     } else {
-        dto.html_url
+        GITHUB_RELEASES_HTML_URL.to_string()
     };
 
     let (asset_name, asset_download_url, asset_size_bytes) = match selected_asset {
@@ -304,7 +337,7 @@ pub fn check_for_launcher_update_with_endpoint(
     // Enforce strict origin + tag prefix pinning when querying the official GitHub Releases API
     // so a poisoned JSON response cannot redirect binary/sums downloads to an arbitrary origin.
     if api_url == GITHUB_LATEST_RELEASE_API {
-        let expected_prefix = format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}{}/", dto.tag_name.trim());
+        let expected_prefix = format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}{clean_tag}/");
         for url in [&asset_download_url, &sums_url, &sums_sig_url] {
             if !url.is_empty() && !url.starts_with(&expected_prefix) {
                 return Err(
@@ -317,7 +350,7 @@ pub fn check_for_launcher_update_with_endpoint(
     Ok(UpdateCheckOutcome::UpdateAvailable(
         ReleaseUpdateCandidate {
             version: clean_ver,
-            tag_name: dto.tag_name,
+            tag_name: clean_tag,
             html_url,
             asset_name,
             asset_download_url,
@@ -332,19 +365,23 @@ pub fn check_for_launcher_update_with_endpoint(
 /// Parses `SHA256SUMS.txt` lines (`<64-hex>  <filename>` or `<64-hex> *<filename>`) and returns
 /// the expected lowercase 64-character SHA-256 hex digest for `target_filename`.
 pub fn find_expected_sha256(sums_text: &str, target_filename: &str) -> Option<String> {
+    if target_filename.is_empty() || target_filename.contains('/') || target_filename.contains('\\')
+    {
+        return None;
+    }
     for line in sums_text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let raw_name = parts.next()?;
-        let clean_name = raw_name
-            .trim_start_matches('*')
-            .rsplit('/')
-            .next()
-            .unwrap_or(raw_name);
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        let clean_name = raw_name.trim_start_matches('*').trim_start_matches("./");
         if clean_name == target_filename
             && hash.len() == 64
             && hash.chars().all(|c| c.is_ascii_hexdigit())
@@ -437,23 +474,95 @@ fn smoke_test_staged_executable(staged_bin: &Path, is_appimage: bool) -> Result<
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let status = cmd.status().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         format!(
             "新版本可执行文件冒烟启动失败 ({})，已保留当前版本: {e}",
             staged_bin.display()
         )
     })?;
-    if !status.success() {
-        return Err(format!(
-            "新版本可执行文件冒烟自检 (--help) 退出异常 ({status})，已保留当前版本并中止更新"
-        ));
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!(
+                        "新版本可执行文件冒烟自检 (--help) 退出异常 ({status})，已保留当前版本并中止更新"
+                    ));
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                if started.elapsed() >= SMOKE_TEST_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "新版本可执行文件冒烟自检超时 ({}s)，已保留当前版本并中止更新",
+                        SMOKE_TEST_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "等待新版本冒烟自检结果失败 ({})，已保留当前版本: {e}",
+                    staged_bin.display()
+                ));
+            }
+        }
+    }
+}
+
+fn validate_official_github_candidate_urls(candidate: &ReleaseUpdateCandidate) -> Result<(), String> {
+    let clean_tag = candidate.tag_name.trim();
+    if !is_safe_release_tag(clean_tag) {
+        return Err("发布版本标签格式异常，已拒绝自动更新".to_string());
+    }
+    let expected_prefix = format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}{clean_tag}/");
+    for url in [
+        &candidate.asset_download_url,
+        &candidate.sha256sums_url,
+        &candidate.sha256sums_sig_url,
+    ] {
+        if !url.is_empty() && !url.starts_with(&expected_prefix) {
+            return Err(
+                "检测到不受信任的版本下载源域名或标签路径不匹配，已拒绝自动更新".to_string(),
+            );
+        }
     }
     Ok(())
 }
 
-/// Downloads `candidate`, verifies detached Ed25519 signature (when a release public key is
-/// configured), verifies `SHA-256` against `SHA256SUMS.txt`, runs a `--help` startup smoke test,
-/// preserves `<exe>.old`, and atomically replaces the local binary.
+fn validate_candidate_url_safety(candidate: &ReleaseUpdateCandidate) -> Result<(), String> {
+    let clean_tag = candidate.tag_name.trim();
+    if !is_safe_release_tag(clean_tag) {
+        return Err("发布版本标签格式异常，已拒绝自动更新".to_string());
+    }
+    let expected_gh_prefix = format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}{clean_tag}/");
+    let is_allowed_url = |u: &str| -> bool {
+        u.starts_with(&expected_gh_prefix)
+            || u.starts_with("http://127.0.0.1:")
+            || u.starts_with("http://[::1]:")
+    };
+    for url in [
+        &candidate.asset_download_url,
+        &candidate.sha256sums_url,
+        &candidate.sha256sums_sig_url,
+    ] {
+        if !url.is_empty() && !is_allowed_url(url) {
+            return Err(
+                "检测到不受信任的版本下载源域名或协议，已拒绝自动更新".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Downloads `candidate`, strictly verifies detached Ed25519 signature (`SHA256SUMS.txt.sig`)
+/// against the embedded release public key (fail-closed when the binary has no embedded key!),
+/// verifies `SHA-256` against `SHA256SUMS.txt`, runs a `--help` startup smoke test, preserves
+/// `<exe>.old`, and atomically replaces the local binary.
 ///
 /// Returns the executable path to `execv` for an in-place Supervisor hot-restart.
 pub fn download_and_apply_self_update<F>(
@@ -463,9 +572,38 @@ pub fn download_and_apply_self_update<F>(
 where
     F: FnMut(u64, u64, f64),
 {
+    let Some(pinned_pk) = EMBEDDED_RELEASE_ED25519_PUBKEY_HEX
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(
+            "当前构建未内嵌官方 Ed25519 发布签名公钥 (SHARLAYAN_RELEASE_ED25519_PUBKEY)，已禁用自动覆盖更新；请前往 GitHub Releases 页面手动下载校验，或在 CLI 显式传入 --allow-unsigned-self-update"
+                .to_string(),
+        );
+    };
+    validate_official_github_candidate_urls(candidate)?;
+    download_and_apply_self_update_with_pubkey(candidate, Some(pinned_pk), on_progress)
+}
+
+/// CLI opt-in escape hatch (`sharlayan self-update --allow-unsigned-self-update`) for custom
+/// local builds without an embedded Ed25519 public key. Still enforces official GitHub Releases
+/// URL pinning, `SHA256SUMS.txt` digest verification, and loud stderr warnings.
+pub fn download_and_apply_self_update_allowing_unsigned<F>(
+    candidate: &ReleaseUpdateCandidate,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, u64, f64),
+{
+    validate_official_github_candidate_urls(candidate)?;
     let pinned_pk = EMBEDDED_RELEASE_ED25519_PUBKEY_HEX
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if pinned_pk.is_none() {
+        eprintln!(
+            "警告: 当前构建未内嵌 Ed25519 发布签名公钥，正在按 --allow-unsigned-self-update 仅依赖同源 SHA256SUMS.txt 更新！"
+        );
+    }
     download_and_apply_self_update_with_pubkey(candidate, pinned_pk, on_progress)
 }
 
@@ -486,6 +624,8 @@ where
     if candidate.sha256sums_url.is_empty() {
         return Err("版本发布缺少 SHA256SUMS.txt 校验文件，已拒绝自动更新".to_string());
     }
+    validate_candidate_url_safety(candidate)?;
+
     let clean_tag = candidate.tag_name.trim();
     if !clean_tag.is_empty()
         && !candidate
@@ -502,13 +642,29 @@ where
     let agent = build_update_http_agent();
     on_progress(0, candidate.asset_size_bytes, 0.0);
 
-    // 1. Fetch `SHA256SUMS.txt` (and verify detached Ed25519 signature `SHA256SUMS.txt.sig` when pinned!)
-    let sums_text = agent
+    // 1. Fetch `SHA256SUMS.txt` (bounded) and verify detached Ed25519 signature `SHA256SUMS.txt.sig`
+    let mut sums_reader = agent
         .get(&candidate.sha256sums_url)
         .call()
         .map_err(|e| sharlayan_cn::auth::format_redacted_ureq_error("拉取 SHA256SUMS.txt 失败", e))?
-        .into_string()
+        .into_reader()
+        .take((MAX_SHA256SUMS_BYTES + 1) as u64);
+    let mut sums_bytes = Vec::with_capacity(1024);
+    sums_reader
+        .read_to_end(&mut sums_bytes)
         .map_err(|e| format!("读取 SHA256SUMS.txt 失败: {e}"))?;
+    if sums_bytes.len() > MAX_SHA256SUMS_BYTES {
+        return Err("SHA256SUMS.txt 体积超出安全上限 (64 KiB)，已拒绝自动更新".to_string());
+    }
+    let sums_text = String::from_utf8(sums_bytes)
+        .map_err(|_| "SHA256SUMS.txt 不是有效的 UTF-8 文本".to_string())?;
+
+    if candidate.sha256sums_sig_url.is_empty() {
+        eprintln!(
+            "警告: 版本发布 ({}) 缺少 SHA256SUMS.txt.sig 数字签名文件！",
+            candidate.tag_name
+        );
+    }
 
     if let Some(pk_hex) = pinned_pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
         if candidate.sha256sums_sig_url.is_empty() {
@@ -587,11 +743,16 @@ where
             if n == 0 {
                 break;
             }
+            downloaded = downloaded
+                .checked_add(n as u64)
+                .ok_or_else(|| "更新包体积溢出".to_string())?;
+            if downloaded > MAX_RELEASE_ARCHIVE_BYTES {
+                return Err("更新包体积超出安全上限 (256 MiB)，已中止下载".to_string());
+            }
             hasher.update(&buf[..n]);
             out_file
                 .write_all(&buf[..n])
                 .map_err(|e| format!("写入临时更新包失败: {e}"))?;
-            downloaded += n as u64;
             if last_emit.elapsed() >= Duration::from_millis(80) {
                 let bps = downloaded as f64 / started.elapsed().as_secs_f64().max(0.001);
                 on_progress(downloaded, total.max(downloaded), bps);
@@ -719,7 +880,8 @@ fn extract_and_commit_tarball(
         let old_web = install_dir.join(".lan-auth-dist.old.tmp");
         let _ = fs::remove_dir_all(&old_web);
         if dest_web.exists() {
-            let _ = fs::rename(&dest_web, &old_web);
+            fs::rename(&dest_web, &old_web)
+                .map_err(|e| format!("备份旧版局域网登录前端资源失败: {e}"))?;
         }
         if let Err(e) = fs::rename(&staged_web, &dest_web) {
             // Rollback old web assets if rename failed
@@ -757,6 +919,8 @@ fn extract_and_commit_tarball(
 fn unpack_ustar_stream<R: Read>(reader: &mut R, dest_root: &Path) -> Result<(), String> {
     let mut header = [0u8; 512];
     let mut pending_long_path: Option<String> = None;
+    let mut entry_count = 0usize;
+    let mut total_extracted_bytes = 0u64;
 
     loop {
         if !read_exact_or_eof(reader, &mut header)? {
@@ -767,31 +931,26 @@ fn unpack_ustar_stream<R: Read>(reader: &mut R, dest_root: &Path) -> Result<(), 
             break;
         }
 
+        entry_count += 1;
+        if entry_count > MAX_TAR_ENTRY_COUNT {
+            return Err("更新压缩包文件条目数超出安全上限".to_string());
+        }
+
         let size = parse_tar_octal(&header[124..136])?;
         let typeflag = header[156];
 
-        let raw_path = if let Some(override_p) = pending_long_path.take() {
-            override_p
-        } else {
-            let name = trim_nul_bytes(&header[0..100]);
-            let prefix = if &header[257..262] == b"ustar" {
-                trim_nul_bytes(&header[345..500])
-            } else {
-                ""
-            };
-            if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{prefix}/{name}")
-            }
-        };
-
-        let padded_blocks_bytes = size.div_ceil(512) * 512;
-        let pad_tail = (padded_blocks_bytes - size) as usize;
+        let rem = size % 512;
+        let pad_tail = if rem == 0 { 0u64 } else { 512 - rem };
+        let padded_blocks_bytes = size
+            .checked_add(pad_tail)
+            .ok_or_else(|| "tar 条目长度溢出".to_string())?;
 
         match typeflag {
             b'L' => {
                 // GNU LongLink path payload
+                if size > MAX_TAR_METADATA_HEADER_BYTES {
+                    return Err("tar LongLink 头部长度超出安全上限".to_string());
+                }
                 let mut buf = vec![0u8; size as usize];
                 reader
                     .read_exact(&mut buf)
@@ -801,6 +960,9 @@ fn unpack_ustar_stream<R: Read>(reader: &mut R, dest_root: &Path) -> Result<(), 
             }
             b'x' | b'g' => {
                 // PAX extended header (`<len> path=<value>\n`)
+                if size > MAX_TAR_METADATA_HEADER_BYTES {
+                    return Err("tar PAX 头部长度超出安全上限".to_string());
+                }
                 let mut buf = vec![0u8; size as usize];
                 reader
                     .read_exact(&mut buf)
@@ -813,17 +975,28 @@ fn unpack_ustar_stream<R: Read>(reader: &mut R, dest_root: &Path) -> Result<(), 
                 }
             }
             b'5' => {
+                let raw_path = take_or_parse_tar_header_path(&header, &mut pending_long_path);
                 let safe_rel = sanitize_tar_rel_path(&raw_path)?;
                 if !safe_rel.as_os_str().is_empty() {
                     fs::create_dir_all(dest_root.join(safe_rel))
                         .map_err(|e| format!("创建解压目录失败: {e}"))?;
                 }
-                skip_bytes(reader, padded_blocks_bytes as usize)?;
+                skip_bytes(reader, padded_blocks_bytes)?;
             }
             b'0' | 0 => {
+                if size > MAX_RELEASE_ARCHIVE_BYTES {
+                    return Err("tar 单文件大小超出安全上限 (256 MiB)".to_string());
+                }
+                total_extracted_bytes = total_extracted_bytes
+                    .checked_add(size)
+                    .ok_or_else(|| "tar 解压总大小溢出".to_string())?;
+                if total_extracted_bytes > MAX_TAR_EXTRACTED_TOTAL_BYTES {
+                    return Err("tar 解压总大小超出安全上限 (512 MiB)".to_string());
+                }
+                let raw_path = take_or_parse_tar_header_path(&header, &mut pending_long_path);
                 let safe_rel = sanitize_tar_rel_path(&raw_path)?;
                 if safe_rel.as_os_str().is_empty() {
-                    skip_bytes(reader, padded_blocks_bytes as usize)?;
+                    skip_bytes(reader, padded_blocks_bytes)?;
                     continue;
                 }
                 let out_path = dest_root.join(safe_rel);
@@ -832,8 +1005,7 @@ fn unpack_ustar_stream<R: Read>(reader: &mut R, dest_root: &Path) -> Result<(), 
                         .map_err(|e| format!("创建解压父目录失败: {e}"))?;
                 }
                 let mut out_f = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
+                    .create_new(true)
                     .write(true)
                     .open(&out_path)
                     .map_err(|e| format!("创建解压文件 {} 失败: {e}", out_path.display()))?;
@@ -844,16 +1016,37 @@ fn unpack_ustar_stream<R: Read>(reader: &mut R, dest_root: &Path) -> Result<(), 
                 skip_bytes(reader, pad_tail)?;
             }
             _ => {
+                let _ = pending_long_path.take();
                 // Skip symlinks/special entries inside update tarballs for safety
-                skip_bytes(reader, padded_blocks_bytes as usize)?;
+                skip_bytes(reader, padded_blocks_bytes)?;
             }
         }
     }
     Ok(())
 }
 
+fn take_or_parse_tar_header_path(header: &[u8; 512], pending_long_path: &mut Option<String>) -> String {
+    if let Some(override_p) = pending_long_path.take() {
+        return override_p;
+    }
+    let name = trim_nul_bytes(&header[0..100]);
+    let prefix = if &header[257..262] == b"ustar" {
+        trim_nul_bytes(&header[345..500])
+    } else {
+        ""
+    };
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
 fn sanitize_tar_rel_path(raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim_matches('/');
+    if raw.starts_with('/') || raw.contains('\\') {
+        return Err(format!("拒绝绝对路径或反斜杠压缩包条目: {raw}"));
+    }
+    let trimmed = raw.trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "." {
         return Ok(PathBuf::new());
     }
@@ -919,7 +1112,7 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, String>
 fn copy_exact_bytes<R: Read, W: Write>(r: &mut R, w: &mut W, mut rem: u64) -> Result<(), String> {
     let mut buf = [0u8; 64 * 1024];
     while rem > 0 {
-        let want = (rem as usize).min(buf.len());
+        let want = rem.min(buf.len() as u64) as usize;
         r.read_exact(&mut buf[..want])
             .map_err(|e| format!("解压读取文件数据失败: {e}"))?;
         w.write_all(&buf[..want])
@@ -929,13 +1122,13 @@ fn copy_exact_bytes<R: Read, W: Write>(r: &mut R, w: &mut W, mut rem: u64) -> Re
     Ok(())
 }
 
-fn skip_bytes<R: Read>(r: &mut R, mut rem: usize) -> Result<(), String> {
+fn skip_bytes<R: Read>(r: &mut R, mut rem: u64) -> Result<(), String> {
     let mut scratch = [0u8; 4096];
     while rem > 0 {
-        let want = rem.min(scratch.len());
+        let want = rem.min(scratch.len() as u64) as usize;
         r.read_exact(&mut scratch[..want])
             .map_err(|e| format!("跳过 tar 填充块失败: {e}"))?;
-        rem -= want;
+        rem -= want as u64;
     }
     Ok(())
 }
@@ -992,8 +1185,12 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.1.0", "v0.2.0-beta.1"));
+        assert!(!is_newer_version("0.1.0", "v0.2.0+../../evil"));
 
         let sums = "\
+            malformed_single_token_line_must_not_abort_search\n\
+            deadbeef  too_short_hash.tar.gz\n\
+            0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  subdir/Sharlayan-v0.2.0-x86_64.AppImage\n\
             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  sharlayan-v0.2.0-x86_64-linux.tar.gz\n\
             0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *Sharlayan-v0.2.0-x86_64.AppImage\n";
         assert_eq!(
@@ -1004,6 +1201,63 @@ mod tests {
             find_expected_sha256(sums, "Sharlayan-v0.2.0-x86_64.AppImage").as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+        assert!(find_expected_sha256(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  subdir/only.tar.gz\n",
+            "only.tar.gz"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn rejects_tar_path_traversal_oversized_headers_and_fail_closed_without_pubkey() {
+        assert!(sanitize_tar_rel_path("../outside").is_err());
+        assert!(sanitize_tar_rel_path("sharlayan/../../outside").is_err());
+        assert!(sanitize_tar_rel_path("/etc/passwd").is_err());
+        assert!(sanitize_tar_rel_path("sharlayan\\evil").is_err());
+
+        let stage = PathBuf::from(format!(
+            "/tmp/sharlayan-tar-sec-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(&stage).unwrap();
+
+        let bad_tar_gz = build_synthetic_tar_gz(&[("sharlayan/../../escape.txt", b"nope")]);
+        let mut gz = GzDecoder::new(bad_tar_gz.as_slice());
+        assert!(unpack_ustar_stream(&mut gz, &stage).is_err());
+
+        // Craft oversized GNU LongLink ('L') header claiming 1 GiB without allocating 1 GiB
+        let mut huge_hdr = [0u8; 512];
+        huge_hdr[..13].copy_from_slice(b"././@LongLink");
+        huge_hdr[124..135].copy_from_slice(b"01000000000"); // 128 MiB > 64 KiB cap
+        huge_hdr[156] = b'L';
+        let mut cursor = std::io::Cursor::new(huge_hdr.to_vec());
+        let err = unpack_ustar_stream(&mut cursor, &stage).unwrap_err();
+        assert!(err.contains("LongLink"), "unexpected err: {err}");
+
+        if !has_embedded_release_signing_pubkey() {
+            let dummy_cand = ReleaseUpdateCandidate {
+                version: "0.2.0".into(),
+                tag_name: "v0.2.0".into(),
+                html_url: GITHUB_RELEASES_HTML_URL.into(),
+                asset_name: "sharlayan-v0.2.0-x86_64-linux.tar.gz".into(),
+                asset_download_url: format!(
+                    "{TRUSTED_RELEASE_DOWNLOAD_PREFIX}v0.2.0/sharlayan-v0.2.0-x86_64-linux.tar.gz"
+                ),
+                asset_size_bytes: 123,
+                sha256sums_url: format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}v0.2.0/SHA256SUMS.txt"),
+                sha256sums_sig_url: String::new(),
+                install_mode: InstallMode::StandaloneDir {
+                    exe_path: stage.join("sharlayan"),
+                    install_dir: stage.clone(),
+                },
+            };
+            let res = download_and_apply_self_update(&dummy_cand, |_, _, _| {});
+            assert!(res.is_err());
+            assert!(res.unwrap_err().contains("SHARLAYAN_RELEASE_ED25519_PUBKEY"));
+        }
+
+        let _ = fs::remove_dir_all(&stage);
     }
 
     #[test]

@@ -4,7 +4,7 @@ mod ui;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,8 @@ use sharlayan_cn::lan_bridge::CnLanAuthBackend;
 use sharlayan_cn::updater::{
     bootstrap_sdo_runtime_components, build_patch_http_agent, check_cn_update_plan,
     default_verify_index_path, discover_cn_client_root, execute_cn_update_plan,
-    is_valid_cn_client_root, repair_cn_damaged_files, resolve_client_root, verify_cn_client,
+    expand_compat_data_client_candidates, is_valid_cn_client_root, repair_cn_damaged_files,
+    resolve_client_root, verify_cn_client,
 };
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::browser::is_gamescope_compositor;
@@ -203,6 +204,8 @@ fn secure_runtime_handoff_path(seq: u64) -> Result<PathBuf, String> {
         }
     };
 
+    sweep_stale_orphan_handoff_files(&base_dir);
+
     let mut nonce_bytes = [0u8; 16];
     use rand::RngCore as _;
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
@@ -212,6 +215,56 @@ fn secure_runtime_handoff_path(seq: u64) -> Result<PathBuf, String> {
         "sharlayan-handoff-{}-{seq}-{nonce}.json",
         std::process::id()
     )))
+}
+
+fn sweep_stale_orphan_handoff_files(base_dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let euid = unsafe { libc::geteuid() };
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("sharlayan-handoff-") || !name_str.ends_with(".json") {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != euid {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > Duration::from_secs(300));
+        if is_stale {
+            shred_and_unlink_file(&p, meta.len());
+        }
+    }
+}
+
+fn shred_and_unlink_file(path: &Path, len_hint: u64) {
+    if len_hint > 0 && len_hint <= 64 * 1024 {
+        if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+            let zeros = vec![0u8; len_hint as usize];
+            let _ = f.write_all(&zeros);
+            let _ = f.sync_all();
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+fn compat_data_has_valid_cn_client(cd: &Path) -> Option<PathBuf> {
+    expand_compat_data_client_candidates(cd)
+        .into_iter()
+        .find(|p| is_valid_cn_client_root(p))
 }
 
 fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
@@ -227,7 +280,7 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("--compat-data 缺少路径参数")?,
                 ));
             }
-            "--game-dir" => {
+            "--game-dir" | "--game-root" => {
                 i += 1;
                 flags.game_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--game-dir 缺少路径参数")?,
@@ -274,12 +327,10 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
         }
     } else if cfg.compat_data_path.is_none() {
         if let Some(cd) = env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from) {
-            if let Some(found) = discover_cn_client_root(None, None, None, None, Some(&cd)) {
-                if is_valid_cn_client_root(&found) {
-                    cfg.compat_data_path = Some(cd);
-                    cfg.game_root_path = Some(found);
-                    cfg_dirty = true;
-                }
+            if let Some(found) = compat_data_has_valid_cn_client(&cd) {
+                cfg.compat_data_path = Some(cd);
+                cfg.game_root_path = Some(found);
+                cfg_dirty = true;
             }
         }
     }
@@ -341,6 +392,11 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
             SupervisorNextAction::RestartUpdatedLauncher { exec_path } => {
                 // Replace the running Supervisor process image in place via POSIX `execv`
                 // so our PID stays identical under Steam Gaming Mode (`gamescope`)!
+                if env::var_os("SHARLAYAN_LAN_WEB_DIST")
+                    .is_some_and(|v| v.to_string_lossy().starts_with("/tmp/.mount_"))
+                {
+                    env::remove_var("SHARLAYAN_LAN_WEB_DIST");
+                }
                 let orig_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
                 let err = Command::new(&exec_path).args(&orig_args).exec();
                 // If `exec()` returned, `execv` failed — attempt automatic `.old` rollback!
@@ -382,11 +438,24 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
 }
 
 fn read_and_shred_handoff(path: &Path) -> Result<Option<SupervisorNextAction>, String> {
-    if !path.exists() {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(None);
+    };
+    let euid = unsafe { libc::geteuid() };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.uid() != euid
+        || (meta.mode() & 0o077) != 0
+        || meta.len() > 64 * 1024
+    {
+        let _ = fs::remove_file(path);
+        return Err("拒绝读取权限或类型异常的 GUI 交接文件".to_string());
     }
+
     let mut raw_bytes = fs::read(path).unwrap_or_default();
-    let _ = fs::remove_file(path);
+    shred_and_unlink_file(path, meta.len());
     if raw_bytes.is_empty() {
         return Ok(None);
     }
@@ -399,6 +468,9 @@ fn read_and_shred_handoff(path: &Path) -> Result<Option<SupervisorNextAction>, S
         return Ok(Some(SupervisorNextAction::RestartUpdatedLauncher {
             exec_path: exec_path.clone(),
         }));
+    }
+    if payload.ticket.trim().is_empty() || payload.snda_id.trim().is_empty() {
+        return Err("GUI 启动交接凭据不完整 (缺少单次 ticket 或 snda_id)".to_string());
     }
     let area_id = payload.area_id.clone();
     let ticket = SensitiveTicket::new(
@@ -436,7 +508,7 @@ fn supervisor_launch_game_blocking(
 
     let prefix_ff14_root = ensure_sdo_runtime_and_symlinks(&compat_data, &game_dir)?;
     prepare_prefix_compat(&proton, &compat_data, &prefix_ff14_root)?;
-    let _outcome = launch_cn_game(
+    let outcome = launch_cn_game(
         &proton,
         &compat_data,
         &prefix_ff14_root,
@@ -444,6 +516,12 @@ fn supervisor_launch_game_blocking(
         ticket,
         true,
     )?;
+    if !outcome.handoff_confirmed {
+        eprintln!(
+            "[sharlayan] warning: game exited without confirmed COM credential delivery (bridge={})",
+            outcome.bridge_final_status
+        );
+    }
     Ok(())
 }
 
@@ -485,7 +563,7 @@ fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("--compat-data 缺少路径参数")?,
                 ));
             }
-            "--game-dir" => {
+            "--game-dir" | "--game-root" => {
                 i += 1;
                 game_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--game-dir 缺少路径参数")?,
@@ -530,19 +608,27 @@ fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
             serde_json::to_vec(&payload).map_err(|_| "序列化交接数据失败".to_string())?;
         drop(payload);
 
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&handoff_path)
-            .map_err(|e| format!("创建 0600 独占交接文件失败: {e}"))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("锁定交接文件 0600 权限失败: {e}"))?;
-        let write_res = file.write_all(&serialized);
+        let write_handoff_res = (|| -> Result<(), String> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&handoff_path)
+                .map_err(|e| format!("创建 0600 独占交接文件失败: {e}"))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("锁定交接文件 0600 权限失败: {e}"))?;
+            file.write_all(&serialized)
+                .map_err(|e| format!("写入交接数据失败: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("同步交接文件落盘失败: {e}"))?;
+            Ok(())
+        })();
+        let len_hint = serialized.len() as u64;
         serialized.zeroize();
-        write_res.map_err(|e| format!("写入交接数据失败: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("同步交接文件落盘失败: {e}"))?;
+        if let Err(err) = write_handoff_res {
+            shred_and_unlink_file(&handoff_path, len_hint);
+            return Err(err);
+        }
         sharlayan_core::patch::sync_parent_dir(&handoff_path);
     }
 
@@ -585,11 +671,29 @@ fn cmd_add_to_steam(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_self_update(args: &[String]) -> Result<(), String> {
-    let check_only = args.iter().any(|a| a == "--check-only");
+    let mut check_only = false;
+    let mut allow_unsigned = false;
+    for arg in args {
+        match arg.as_str() {
+            "--check-only" => check_only = true,
+            "--allow-unsigned-self-update" => allow_unsigned = true,
+            other => {
+                return Err(format!(
+                    "未知 self-update 选项 `{other}` (可选: --check-only, --allow-unsigned-self-update)"
+                ));
+            }
+        }
+    }
+
     println!(
         "正在检查 Sharlayan 最新版本 (当前 v{})...",
         env!("CARGO_PKG_VERSION")
     );
+    if !self_update::has_embedded_release_signing_pubkey() {
+        eprintln!(
+            "提示: 当前构建未内嵌官方 Ed25519 发布签名公钥 (SHARLAYAN_RELEASE_ED25519_PUBKEY)，默认已禁用自动覆盖更新。"
+        );
+    }
     match self_update::check_for_launcher_update()? {
         self_update::UpdateCheckOutcome::UpToDate { current_version } => {
             println!("✓ 当前已是最新版本 (v{current_version})");
@@ -597,6 +701,12 @@ fn cmd_self_update(args: &[String]) -> Result<(), String> {
         }
         self_update::UpdateCheckOutcome::UpdateAvailable(cand) => {
             println!("发现新版本: {} ({})", cand.tag_name, cand.html_url);
+            if cand.sha256sums_sig_url.is_empty() {
+                eprintln!(
+                    "警告: 目标版本 ({}) 未附带 SHA256SUMS.txt.sig 数字签名！",
+                    cand.tag_name
+                );
+            }
             if check_only {
                 return Ok(());
             }
@@ -607,12 +717,22 @@ fn cmd_self_update(args: &[String]) -> Result<(), String> {
                 ));
             }
             println!("正在下载并校验 {} ...", cand.asset_name);
-            let exec_path = self_update::download_and_apply_self_update(&cand, |dl, tot, _bps| {
+            let on_prog = |dl: u64, tot: u64, _bps: f64| {
                 if tot > 0 {
-                    print!("\r  已下载 {:.1}% ({} / {} bytes)   ", (dl as f64 / tot as f64) * 100.0, dl, tot);
+                    print!(
+                        "\r  已下载 {:.1}% ({} / {} bytes)   ",
+                        (dl as f64 / tot as f64) * 100.0,
+                        dl,
+                        tot
+                    );
                     let _ = io::stdout().flush();
                 }
-            })?;
+            };
+            let exec_path = if allow_unsigned {
+                self_update::download_and_apply_self_update_allowing_unsigned(&cand, on_prog)?
+            } else {
+                self_update::download_and_apply_self_update(&cand, on_prog)?
+            };
             println!("\n✓ 已完成原子更新: {}", exec_path.display());
             Ok(())
         }
@@ -752,7 +872,7 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("--compat-data 缺少路径参数")?,
                 ));
             }
-            "--game-dir" => {
+            "--game-dir" | "--game-root" => {
                 i += 1;
                 game_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--game-dir 缺少路径参数")?,
@@ -858,7 +978,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("--compat-data 缺少路径参数")?,
                 ));
             }
-            "--game-dir" => {
+            "--game-dir" | "--game-root" => {
                 i += 1;
                 game_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--game-dir 缺少路径参数")?,
@@ -977,7 +1097,7 @@ fn parse_launch_flags(args: &[String]) -> Result<LaunchFlags, String> {
                     args.get(i).ok_or("--compat-data 缺少路径参数")?,
                 ));
             }
-            "--game-dir" => {
+            "--game-dir" | "--game-root" => {
                 i += 1;
                 flags.game_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--game-dir 缺少路径参数")?,
@@ -1011,29 +1131,59 @@ fn parse_launch_flags(args: &[String]) -> Result<LaunchFlags, String> {
     Ok(flags)
 }
 
-fn resolve_environment(
+fn resolve_paths_and_persist_guards(
     flags: &LaunchFlags,
     cfg: &mut LauncherConfig,
-) -> Result<(ProtonInstallation, PathBuf, PathBuf), String> {
-    let env_cd = env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from);
+    env_cd: Option<PathBuf>,
+) -> (PathBuf, PathBuf) {
+    let validated_env_cd = env_cd.filter(|cd| compat_data_has_valid_cn_client(cd).is_some());
     let compat_data = flags
         .compat_data
         .clone()
         .or_else(|| cfg.compat_data_path.clone())
-        .or_else(|| env_cd.clone())
+        .or_else(|| validated_env_cd.clone())
         .unwrap_or_else(default_sharlayan_prefix_dir);
 
     let game_dir = discover_cn_client_root(
         flags.game_dir.as_deref(),
         flags.compat_data.as_deref(),
         cfg.game_root_path.as_deref(),
-        Some(&compat_data),
-        env_cd.as_deref(),
+        cfg.compat_data_path.as_deref(),
+        validated_env_cd.as_deref(),
     )
     .unwrap_or_else(default_sharlayan_game_bin_dir);
 
+    // DEVELOPMENT §5.6 Redline: NEVER overwrite `config.json` with an unvalidated
+    // `STEAM_COMPAT_DATA_PATH` injected by a blank Steam custom shortcut, and never clobber
+    // `game_root_path` with an unvalidated fallback directory.
+    if let Some(ref explicit_cd) = flags.compat_data {
+        cfg.compat_data_path = Some(explicit_cd.clone());
+    } else if cfg.compat_data_path.is_none() {
+        if let Some(ref valid_cd) = validated_env_cd {
+            cfg.compat_data_path = Some(valid_cd.clone());
+        }
+    }
+
+    if flags.game_dir.is_some() || flags.compat_data.is_some() || is_valid_cn_client_root(&game_dir)
+    {
+        cfg.game_root_path = Some(game_dir.clone());
+    }
+    if flags.steam_root.is_some() {
+        cfg.steam_root_path = flags.steam_root.clone();
+    }
+    (compat_data, game_dir)
+}
+
+fn resolve_environment(
+    flags: &LaunchFlags,
+    cfg: &mut LauncherConfig,
+) -> Result<(ProtonInstallation, PathBuf, PathBuf), String> {
+    let env_cd = env::var_os("STEAM_COMPAT_DATA_PATH").map(PathBuf::from);
+    let mut staged_cfg = cfg.clone();
+    let (compat_data, game_dir) = resolve_paths_and_persist_guards(flags, &mut staged_cfg, env_cd);
+
     let proton =
-        if let Some(ref sr) = flags.steam_root.clone().or_else(|| cfg.steam_root_path.clone()) {
+        if let Some(ref sr) = flags.steam_root.clone().or_else(|| staged_cfg.steam_root_path.clone()) {
             discover_proton(sr).ok_or_else(|| {
                 format!(
                     "在 {} 下未找到可用的 Proton 与 SteamLinuxRuntime",
@@ -1041,15 +1191,11 @@ fn resolve_environment(
                 )
             })?
         } else {
-            discover_proton_with_preference(cfg.preferred_proton_name.as_deref())
+            discover_proton_with_preference(staged_cfg.preferred_proton_name.as_deref())
                 .ok_or_else(|| "未能在默认 Steam 路径探测到 Proton 与 SteamLinuxRuntime".to_string())?
         };
 
-    cfg.compat_data_path = Some(compat_data.clone());
-    cfg.game_root_path = Some(game_dir.clone());
-    if flags.steam_root.is_some() {
-        cfg.steam_root_path = flags.steam_root.clone();
-    }
+    *cfg = staged_cfg;
     Ok((proton, compat_data, game_dir))
 }
 
@@ -1215,10 +1361,17 @@ fn cmd_launch(args: &[String]) -> Result<(), String> {
         !flags.no_wait,
     )?;
 
-    println!(
-        "✓ COM 凭据交接已完成 (桥接状态: {})",
-        outcome.bridge_final_status
-    );
+    if outcome.handoff_confirmed {
+        println!(
+            "✓ COM 凭据交接已完成 (桥接状态: {})",
+            outcome.bridge_final_status
+        );
+    } else {
+        eprintln!(
+            "警告: 60s COM 凭据交接观察窗口已结束，尚未收到 SDOLGetModule 确认 (当前桥接状态: {})；桥接进程将继续在后台等待至超时。",
+            outcome.bridge_final_status
+        );
+    }
     if let Some(code) = outcome.game_exit_code {
         println!("游戏进程已退出 (退出码: {code})");
     }
@@ -1325,15 +1478,18 @@ fn run_lan_companion_flow(
     area_id: &str,
 ) -> Result<(SensitiveTicket, SavedAuthSession), String> {
     let lan_ip = match lan_ip_override {
-        Some(s) => s.to_string(),
+        Some(s) => s.trim().to_string(),
         None => detect_lan_ipv4()
             .map(|ip| ip.to_string())
             .ok_or_else(|| "无法自动探测局域网 IPv4，请使用 --lan-ip 指定".to_string())?,
     };
+    let bind_ip: IpAddr = lan_ip
+        .parse()
+        .map_err(|_| format!("无效的局域网 IP 地址 `{lan_ip}`"))?;
 
     let backend = CnLanAuthBackend::new(area_id.to_string());
     let session = EphemeralLanAuthV2Session::start(
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        bind_ip,
         &lan_ip,
         DEFAULT_PAIRING_TIMEOUT,
         backend,
@@ -1368,7 +1524,7 @@ fn run_lan_companion_flow(
                 println!("↻ 账号 {account_masked} 已切换至密码/动态密码输入 ({reason})");
             }
             LanUiEvent::NeedSecondaryOtp { account_masked } => {
-                println!("! 账号 {account_masked} 触发登录保护，等待手机端输入叨鱼 6 位动态密码...");
+                println!("! 账号 {account_masked} 触发额外安全验证风控，已引导手机端改用 6 位叨鱼动态密码...");
             }
             LanUiEvent::Authenticated { account_masked } => {
                 println!("✓ 手机端已完成账号 {account_masked} 登录，临时端口已立即销毁！");
@@ -1417,4 +1573,116 @@ fn run_local_otp_flow(
     account.zeroize();
     otp.zeroize();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn cli_path_guard_never_persists_unvalidated_steam_compat_data_path() {
+        let base = env::temp_dir().join(format!(
+            "sharlayan-cli-d4-guard-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let empty_steam_compat = base.join("empty_shortcut_compatdata");
+        let valid_steam_compat = base.join("valid_compatdata");
+        let valid_client = valid_steam_compat.join("pfx/drive_c/FF14");
+        fs::create_dir_all(&empty_steam_compat).unwrap();
+        fs::create_dir_all(valid_client.join("game")).unwrap();
+        fs::write(valid_client.join("game/ffxiv_dx11.exe"), b"MZ_STUB").unwrap();
+        fs::write(valid_client.join("game/ffxivgame.ver"), b"2026.12.01.0000.0000").unwrap();
+
+        // 1. Blank `STEAM_COMPAT_DATA_PATH` injected by Steam shortcut MUST NOT pollute `cfg.compat_data_path`!
+        let mut cfg = LauncherConfig::default();
+        let flags = LaunchFlags::default();
+        let (resolved_cd, _resolved_gd) =
+            resolve_paths_and_persist_guards(&flags, &mut cfg, Some(empty_steam_compat.clone()));
+        assert_ne!(
+            resolved_cd, empty_steam_compat,
+            "blank Steam shortcut compatdata must not hijack runtime prefix"
+        );
+        assert!(
+            cfg.compat_data_path.is_none(),
+            "blank STEAM_COMPAT_DATA_PATH must NEVER be persisted to LauncherConfig"
+        );
+
+        // 2. Even if `cfg.game_root_path` points to an existing valid external client, a blank
+        //    `STEAM_COMPAT_DATA_PATH` must still NOT overwrite `cfg.compat_data_path`!
+        let mut cfg_with_game = LauncherConfig {
+            game_root_path: Some(valid_client.clone()),
+            ..LauncherConfig::default()
+        };
+        let (resolved_cd2, resolved_gd2) = resolve_paths_and_persist_guards(
+            &flags,
+            &mut cfg_with_game,
+            Some(empty_steam_compat),
+        );
+        assert_eq!(resolved_cd2, default_sharlayan_prefix_dir());
+        assert_eq!(resolved_gd2, valid_client);
+        assert!(cfg_with_game.compat_data_path.is_none());
+
+        // 3. A `STEAM_COMPAT_DATA_PATH` that genuinely houses a valid CN client IS adopted cleanly.
+        let mut cfg_valid_env = LauncherConfig::default();
+        let (resolved_cd3, resolved_gd3) = resolve_paths_and_persist_guards(
+            &flags,
+            &mut cfg_valid_env,
+            Some(valid_steam_compat.clone()),
+        );
+        assert_eq!(resolved_cd3, valid_steam_compat);
+        assert_eq!(resolved_gd3, valid_client);
+        assert_eq!(cfg_valid_env.compat_data_path, Some(valid_steam_compat));
+        assert_eq!(cfg_valid_env.game_root_path, Some(valid_client));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn handoff_reader_enforces_0600_shreds_and_unlinks_immediately() {
+        let dir = env::temp_dir().join(format!(
+            "sharlayan-handoff-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. World-readable (0644) handoff file must be rejected & deleted
+        let insecure = dir.join("handoff-insecure.json");
+        fs::write(
+            &insecure,
+            r#"{"area_id":"8","ticket":"SENTINEL_TICKET","snda_id":"SENTINEL_SNDA","account_masked":"13***00"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&insecure, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_and_shred_handoff(&insecure).is_err());
+        assert!(!insecure.exists());
+
+        // 2. Proper 0600 handoff file is parsed, shredded, and unlinked immediately
+        let secure = dir.join("handoff-secure.json");
+        fs::write(
+            &secure,
+            r#"{"area_id":"8","ticket":"SENTINEL_TICKET","snda_id":"SENTINEL_SNDA","account_masked":"13***00"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&secure, fs::Permissions::from_mode(0o600)).unwrap();
+        let action = read_and_shred_handoff(&secure).unwrap();
+        assert!(!secure.exists(), "handoff file must be unlinked immediately");
+        match action {
+            Some(SupervisorNextAction::LaunchGame { area_id, ticket }) => {
+                assert_eq!(area_id, "8");
+                assert_eq!(ticket.ticket(), "SENTINEL_TICKET");
+                assert_eq!(ticket.snda_id(), "SENTINEL_SNDA");
+            }
+            _ => panic!("expected LaunchGame"),
+        }
+
+        // 3. CLI arg validation rejects unknown flags
+        assert!(run_cli(&["unknown-subcmd".to_string()]).is_err());
+        assert!(cmd_self_update(&["--bogus-flag".to_string()]).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

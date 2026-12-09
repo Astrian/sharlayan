@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -75,8 +75,8 @@ use sharlayan_lan_auth::{
 use zeroize::Zeroize;
 
 use crate::self_update::{
-    check_for_launcher_update, download_and_apply_self_update, ReleaseUpdateCandidate,
-    UpdateCheckOutcome,
+    check_for_launcher_update, download_and_apply_self_update, has_embedded_release_signing_pubkey,
+    ReleaseUpdateCandidate, UpdateCheckOutcome,
 };
 use crate::ui::focus::{
     bottom_bar_trigger_jump, entry_focus_for_upper_tab, next_dashboard_focus, next_login_focus,
@@ -205,10 +205,31 @@ const NOTO_SERIF_SC_BOLD_SUBSET: &[u8] =
     include_bytes!("../../assets/fonts/NotoSerifSC-Bold-Subset.ttf");
 const SHARLAYAN_SANS_ITALIC_SUBSET: &[u8] =
     include_bytes!("../../assets/fonts/SharlayanSans-Italic-Subset.ttf");
-const UNFOCUS_SENTINEL_ID: &str = "sharlayan-unfocus-sentinel";
+struct UnfocusAllOperation;
+
+impl<T> iced::advanced::widget::Operation<T> for UnfocusAllOperation {
+    fn focusable(
+        &mut self,
+        state: &mut dyn iced::advanced::widget::operation::Focusable,
+        _id: Option<&iced::advanced::widget::Id>,
+    ) {
+        if state.is_focused() {
+            state.unfocus();
+        }
+    }
+
+    fn container(
+        &mut self,
+        _id: Option<&iced::advanced::widget::Id>,
+        _bounds: iced::Rectangle,
+        operate_on_children: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<T>),
+    ) {
+        operate_on_children(self);
+    }
+}
 
 fn unfocus_all_text_inputs() -> Task<UiMessage> {
-    text_input::focus(text_input::Id::new(UNFOCUS_SENTINEL_ID))
+    iced::advanced::widget::operate(UnfocusAllOperation)
 }
 
 fn focus_wizard_text_input() -> Task<UiMessage> {
@@ -358,6 +379,7 @@ struct SharlayanGuiApp {
     m_def_bg_image: Option<image::Handle>,
     mica_wallpaper_src: Option<MicaWallpaperSource>,
     mica_dashboard_set: Option<DashboardMicaSet>,
+    mica_bake_gen: u64,
 
     screen: ScreenMode,
     focus: FocusId,
@@ -384,6 +406,7 @@ struct SharlayanGuiApp {
     daoyu_started_at: Option<Instant>,
     daoyu_last_poll: Instant,
     daoyu_poll_inflight: bool,
+    daoyu_qr_gen: u64,
 
     lan_handle: Option<ActiveLanGuiHandle>,
     lan_qr_image: Option<image::Handle>,
@@ -401,6 +424,7 @@ struct SharlayanGuiApp {
     local_push_started_at: Option<Instant>,
     local_push_last_poll: Instant,
     local_push_poll_inflight: bool,
+    local_push_gen: u64,
     local_submitting: bool,
     local_error: String,
 
@@ -582,6 +606,7 @@ impl SharlayanGuiApp {
             m_def_bg_image: None,
             mica_wallpaper_src: None,
             mica_dashboard_set: None,
+            mica_bake_gen: 0,
 
             screen,
             focus: initial_focus,
@@ -605,6 +630,7 @@ impl SharlayanGuiApp {
             daoyu_started_at: None,
             daoyu_last_poll: Instant::now(),
             daoyu_poll_inflight: false,
+            daoyu_qr_gen: 0,
 
             lan_handle: None,
             lan_qr_image: None,
@@ -622,6 +648,7 @@ impl SharlayanGuiApp {
             local_push_started_at: None,
             local_push_last_poll: Instant::now(),
             local_push_poll_inflight: false,
+            local_push_gen: 0,
             local_submitting: false,
             local_error: String::new(),
 
@@ -679,11 +706,13 @@ impl SharlayanGuiApp {
         app.refresh_steam_shortcut_telemetry();
 
         let auto_check_on_boot = app.launcher_cfg.auto_check_launcher_update;
+        let initial_viewport = app.logical_viewport;
         let mut tasks = vec![
             spawn_m_def_bg_task(
                 client_root.clone(),
                 compat_for_bg.clone(),
                 wallpaper_key_for_bg.clone(),
+                initial_viewport,
             ),
             spawn_bootstrap_task(client_root.filter(|p| is_valid_cn_client_root(p))),
         ];
@@ -836,7 +865,9 @@ impl SharlayanGuiApp {
             return ("检查启动器更新".to_string(), "正在检查".to_string(), true);
         }
         if let Some(ref cand) = self.available_self_update {
-            if cand.install_mode.can_self_update_in_place() {
+            if cand.install_mode.can_self_update_in_place()
+                && has_embedded_release_signing_pubkey()
+            {
                 if !self.can_apply_self_update_now() {
                     return (
                         format!("更新至 v{}", cand.version),
@@ -850,11 +881,12 @@ impl SharlayanGuiApp {
                     false,
                 );
             }
-            return (
-                format!("发现新版本 v{}", cand.version),
-                "前往下载".to_string(),
-                false,
-            );
+            let title = if !has_embedded_release_signing_pubkey() {
+                format!("发现新版本 v{}（本地未签名构建）", cand.version)
+            } else {
+                format!("发现新版本 v{}", cand.version)
+            };
+            return (title, "前往下载".to_string(), false);
         }
         let right = if self.self_update_checked_once {
             "已是最新".to_string()
@@ -1051,6 +1083,7 @@ impl SharlayanGuiApp {
     }
 
     fn cancel_local_push_if_any(&mut self) {
+        self.local_push_gen = self.local_push_gen.wrapping_add(1);
         if let Some(ch) = self.local_push_challenge.take() {
             let area = self.selected_area_id.clone();
             thread::spawn(move || {
@@ -1060,6 +1093,31 @@ impl SharlayanGuiApp {
         }
         self.local_push_started_at = None;
         self.local_push_poll_inflight = false;
+    }
+
+    fn restore_idle_action_state_from_plan(&mut self) {
+        if !self
+            .client_root
+            .as_deref()
+            .is_some_and(is_valid_cn_client_root)
+        {
+            self.action_state = BottomActionState::AwaitInstall;
+            self.progress_bento = ProgressBentoState::AwaitDownload;
+        } else if let Some(plan) = self.pending_update_plan.as_ref().filter(|p| !p.is_up_to_date()) {
+            let target_ver = plan
+                .steps
+                .last()
+                .map(|s| s.version_view.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| plan.target_v3_version.clone());
+            self.action_state = BottomActionState::AwaitPatch;
+            self.progress_bento = ProgressBentoState::AwaitPatch {
+                target_version: target_ver,
+            };
+        } else {
+            self.action_state = BottomActionState::Ready;
+            self.progress_bento = ProgressBentoState::Hidden;
+        }
     }
 
     fn stop_lan_session(&mut self) {
@@ -1088,12 +1146,21 @@ impl SharlayanGuiApp {
             }
         };
 
+        let bind_ip: IpAddr = match lan_ip.parse() {
+            Ok(ip) => ip,
+            Err(_) => {
+                self.lan_error_or_expired = true;
+                self.lan_stage_text = format!("无效的局域网 IP 地址 ({lan_ip})");
+                return;
+            }
+        };
+
         let (tx, rx) = mpsc::channel::<LanGuiBridgeEvent>();
         let tx_events = tx.clone();
         let backend = CnLanAuthBackend::new(self.selected_area_id.clone());
 
         match EphemeralLanAuthV2Session::start(
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            bind_ip,
             &lan_ip,
             DEFAULT_PAIRING_TIMEOUT,
             backend,
@@ -1178,6 +1245,8 @@ impl SharlayanGuiApp {
     fn complete_login_and_enter_dashboard(&mut self, session: SavedAuthSession) -> Task<UiMessage> {
         self.stop_lan_session();
         self.cancel_local_push_if_any();
+        self.daoyu_qr_gen = self.daoyu_qr_gen.wrapping_add(1);
+        self.daoyu_poll_inflight = false;
         self.daoyu_challenge = None;
         self.daoyu_qr_image = None;
         self.daoyu_scanned_pending_confirm = false;
@@ -1812,6 +1881,11 @@ impl SharlayanGuiApp {
     }
 
     fn execute_reinstall_reset(&mut self) -> Task<UiMessage> {
+        if self.patch_rx.is_some() || self.has_critical_background_task() {
+            self.verify_banner =
+                "当前有正在进行的下载或维护任务，请等待完成后再执行重新安装。".to_string();
+            return Task::none();
+        }
         let target = self.effective_storage_path();
         // Safety guard: only delete files if `target` is Sharlayan's own managed `.sharlayan/game_bin`
         // directory, NEVER an external launcher's shared game folder (`~/.xlcore_cn` etc.)!
@@ -1865,7 +1939,30 @@ impl SharlayanGuiApp {
 
     fn update(&mut self, msg: UiMessage) -> Task<UiMessage> {
         match msg {
-            UiMessage::Tick250ms => self.on_tick_250ms(),
+            UiMessage::Tick80ms => self.on_tick_80ms(),
+            UiMessage::SwallowModalClick => Task::none(),
+            UiMessage::BackgroundWorkerAborted(reason) => {
+                self.self_update_checking = false;
+                self.steam_shortcut_busy = false;
+                self.proton_repairing = false;
+                self.verify_running = false;
+                self.local_submitting = false;
+                self.daoyu_poll_inflight = false;
+                self.local_push_poll_inflight = false;
+                if matches!(
+                    self.action_state,
+                    BottomActionState::Verifying | BottomActionState::Launching
+                ) {
+                    self.restore_idle_action_state_from_plan();
+                }
+                if self.screen == ScreenMode::Login {
+                    self.local_error = reason;
+                } else {
+                    self.verify_banner = reason;
+                }
+                self.sanitize_dashboard_focus();
+                Task::none()
+            }
             UiMessage::WindowOpened(id) => {
                 self.scale_sync_ticks_remaining = 16;
                 let metrics_task = query_window_metrics_task(id);
@@ -1895,16 +1992,28 @@ impl SharlayanGuiApp {
                     let lw = ((os_logical_size.width as f64) / app_scale) as f32;
                     let lh = ((os_logical_size.height as f64) / app_scale) as f32;
                     self.logical_viewport = Size::new(lw, lh);
+                    set_svg_raster_scale(effective_phys_scale);
                     if let (Some(src), Some(cur_set)) =
                         (&self.mica_wallpaper_src, &self.mica_dashboard_set)
                     {
                         if (cur_set.viewport_w as f32 - lw).abs() > 2.0
                             || (cur_set.viewport_h as f32 - lh).abs() > 2.0
                         {
-                            self.mica_dashboard_set = Some(src.bake_dashboard_set(lw, lh));
+                            self.mica_bake_gen = self.mica_bake_gen.wrapping_add(1);
+                            let bake_gen = self.mica_bake_gen;
+                            let src_clone = src.clone();
+                            return perform_blocking(
+                                move || Box::new(src_clone.bake_dashboard_set(lw, lh)),
+                                move |set| UiMessage::MicaViewportRebaked { bake_gen, set },
+                            );
                         }
                     }
-                    set_svg_raster_scale(effective_phys_scale);
+                }
+                Task::none()
+            }
+            UiMessage::MicaViewportRebaked { bake_gen, set } => {
+                if bake_gen == self.mica_bake_gen {
+                    self.mica_dashboard_set = Some(*set);
                 }
                 Task::none()
             }
@@ -1944,6 +2053,7 @@ impl SharlayanGuiApp {
             }
 
             // --- Login Actions ---
+            UiMessage::OpenLoginScreen => self.enter_login_screen(),
             UiMessage::SelectLoginRail(item) => {
                 self.focus = FocusId::LoginRail(item);
                 let rail_task = self.activate_login_rail(item);
@@ -1952,6 +2062,8 @@ impl SharlayanGuiApp {
             UiMessage::SkipLoginForNow => {
                 self.stop_lan_session();
                 self.cancel_local_push_if_any();
+                self.daoyu_qr_gen = self.daoyu_qr_gen.wrapping_add(1);
+                self.daoyu_poll_inflight = false;
                 self.input_editing = false;
                 self.consecutive_input_lefts = 0;
                 self.screen = ScreenMode::Dashboard;
@@ -1963,6 +2075,8 @@ impl SharlayanGuiApp {
                 unfocus_all_text_inputs()
             }
             UiMessage::RefreshDaoyuQr => {
+                self.daoyu_qr_gen = self.daoyu_qr_gen.wrapping_add(1);
+                self.daoyu_poll_inflight = false;
                 self.daoyu_scanned_pending_confirm = false;
                 self.daoyu_expired = false;
                 self.daoyu_challenge = None;
@@ -2313,6 +2427,7 @@ impl SharlayanGuiApp {
                 if self.storage_migrating && matches!(kind, PrefContextMenuKind::StorageLocation) {
                     return Task::none();
                 }
+                self.quit_hold_started_at = None;
                 self.speed_limit_editing = false;
                 self.pref_context_menu = Some(self.build_pref_context_menu(kind));
                 unfocus_all_text_inputs()
@@ -2374,6 +2489,7 @@ impl SharlayanGuiApp {
             UiMessage::SelectWallpaperSlot(slot) => {
                 let clamped = slot.min(7);
                 self.focus = FocusId::PrefWallpaper(clamped);
+                let viewport = self.logical_viewport;
                 if clamped == 0 {
                     self.selected_wallpaper_slot = 0;
                     self.launcher_cfg.wallpaper_key = None;
@@ -2382,6 +2498,7 @@ impl SharlayanGuiApp {
                         self.client_root.clone(),
                         self.launcher_cfg.compat_data_path.clone(),
                         None,
+                        viewport,
                     );
                 }
                 if let Some(item) = self.wallpaper_items.get(clamped - 1).cloned() {
@@ -2392,7 +2509,11 @@ impl SharlayanGuiApp {
                     return perform_blocking(
                         move || {
                             let bytes = load_or_fetch_wallpaper_item_bytes(&item).ok()?;
-                            Some(Box::new(LoadedWallpaperMicaBundle::build(bytes)))
+                            Some(Box::new(LoadedWallpaperMicaBundle::build_for_viewport(
+                                bytes,
+                                viewport.width,
+                                viewport.height,
+                            )))
                         },
                         UiMessage::MDefBackgroundLoaded,
                     );
@@ -2402,25 +2523,27 @@ impl SharlayanGuiApp {
             UiMessage::RepairProtonPrefixPressed => self.start_proton_prefix_repair_task(),
             UiMessage::StartVerify { deep_and_repair } => self.start_verify_task(deep_and_repair),
             UiMessage::OpenReinstallConfirmModal => {
+                if self.patch_rx.is_some() || self.has_critical_background_task() {
+                    self.verify_banner =
+                        "当前有正在进行的下载或维护任务，请先暂停或等待完成后再执行重新安装。"
+                            .to_string();
+                    return Task::none();
+                }
                 let mut rng = rand::thread_rng();
                 let seq = std::array::from_fn(|_| {
                     let idx = rng.gen_range(0..ReinstallChallengeKey::ALL.len());
                     ReinstallChallengeKey::ALL[idx]
                 });
+                self.quit_hold_started_at = None;
                 self.pref_context_menu = None;
                 self.reinstall_modal = Some((seq, 0));
                 Task::none()
             }
             UiMessage::ReinstallKeyPressed(key) => {
                 if let Some((seq, ref mut matched_len)) = self.reinstall_modal {
-                    if seq.get(*matched_len) == Some(&key) {
-                        *matched_len += 1;
-                        if *matched_len >= 5 {
-                            self.reinstall_modal = None;
-                            return self.execute_reinstall_reset();
-                        }
-                    } else {
-                        *matched_len = 0;
+                    if advance_reinstall_challenge_step(&seq, matched_len, key) {
+                        self.reinstall_modal = None;
+                        return self.execute_reinstall_reset();
                     }
                 }
                 Task::none()
@@ -2477,10 +2600,19 @@ impl SharlayanGuiApp {
                     Ok(UpdateCheckOutcome::UpdateAvailable(cand)) => {
                         self.self_update_checked_once = true;
                         let ver = cand.version.clone();
+                        let can_in_place = cand.install_mode.can_self_update_in_place()
+                            && has_embedded_release_signing_pubkey();
                         self.available_self_update = Some(cand);
                         if manual {
-                            self.verify_banner =
-                                format!("发现新版本 v{ver}，再次点击即可开始自动更新。");
+                            self.verify_banner = if can_in_place {
+                                format!("发现新版本 v{ver}，再次点击即可校验签名并自动更新。")
+                            } else if !has_embedded_release_signing_pubkey() {
+                                format!(
+                                    "发现新版本 v{ver}；当前为未内嵌发布签名公钥的本地构建，再次点击可前往发布页手动下载。"
+                                )
+                            } else {
+                                format!("发现新版本 v{ver}，再次点击可前往发布页下载更新。")
+                            };
                         }
                     }
                     Err(err) => {
@@ -2525,14 +2657,23 @@ impl SharlayanGuiApp {
                     self.m_def_bg_image = Some(image::Handle::from_bytes(bundle.raw_bytes));
                     let lw = self.logical_viewport.width;
                     let lh = self.logical_viewport.height;
-                    let rebaked =
-                        if (lw - LOGICAL_WIDTH).abs() > 2.0 || (lh - LOGICAL_HEIGHT).abs() > 2.0 {
-                            bundle.source.as_ref().map(|s| s.bake_dashboard_set(lw, lh))
-                        } else {
-                            bundle.initial_set
-                        };
+                    let needs_async_rebake = bundle.initial_set.as_ref().is_some_and(|set| {
+                        (set.viewport_w as f32 - lw).abs() > 2.0
+                            || (set.viewport_h as f32 - lh).abs() > 2.0
+                    });
+                    self.mica_bake_gen = self.mica_bake_gen.wrapping_add(1);
                     self.mica_wallpaper_src = bundle.source;
-                    self.mica_dashboard_set = rebaked;
+                    self.mica_dashboard_set = bundle.initial_set;
+                    if needs_async_rebake {
+                        if let Some(ref src) = self.mica_wallpaper_src {
+                            let bake_gen = self.mica_bake_gen;
+                            let src_clone = src.clone();
+                            return perform_blocking(
+                                move || Box::new(src_clone.bake_dashboard_set(lw, lh)),
+                                move |set| UiMessage::MicaViewportRebaked { bake_gen, set },
+                            );
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -2555,6 +2696,7 @@ impl SharlayanGuiApp {
                     || (CommandProbe::no_desktop_dialog())
                 {
                     let initial = self.effective_storage_path().to_string_lossy().to_string();
+                    self.quit_hold_started_at = None;
                     self.custom_path_modal = Some(initial);
                     open_steam_onscreen_keyboard();
                     return focus_custom_path_text_input();
@@ -2568,15 +2710,7 @@ impl SharlayanGuiApp {
                     Err(err) => format!("兼容层修复失败: {err}"),
                 };
                 if matches!(self.action_state, BottomActionState::Verifying) {
-                    self.action_state = if self
-                        .client_root
-                        .as_deref()
-                        .is_some_and(is_valid_cn_client_root)
-                    {
-                        BottomActionState::Ready
-                    } else {
-                        BottomActionState::AwaitInstall
-                    };
+                    self.restore_idle_action_state_from_plan();
                 }
                 self.sanitize_dashboard_focus();
                 Task::none()
@@ -2592,7 +2726,7 @@ impl SharlayanGuiApp {
                     }
                     Err(err) => {
                         self.verify_banner = format!("迁移文件失败: {err}");
-                        self.action_state = BottomActionState::Ready;
+                        self.restore_idle_action_state_from_plan();
                         self.sanitize_dashboard_focus();
                         Task::none()
                     }
@@ -2725,6 +2859,7 @@ impl SharlayanGuiApp {
                 Task::none()
             }
             UiMessage::DaoyuQrReady(res) => {
+                self.daoyu_qr_gen = self.daoyu_qr_gen.wrapping_add(1);
                 match res {
                     Ok(challenge) => {
                         self.daoyu_qr_image = Some(render_daoyu_qr_handle(&challenge.bitmap));
@@ -2745,7 +2880,13 @@ impl SharlayanGuiApp {
                 }
                 Task::none()
             }
-            UiMessage::DaoyuQrPolled(res) => {
+            UiMessage::DaoyuQrPolled { poll_gen, res } => {
+                if poll_gen != self.daoyu_qr_gen
+                    || self.screen != ScreenMode::Login
+                    || self.active_rail != LoginRailItem::DaoyuQr
+                {
+                    return Task::none();
+                }
                 self.daoyu_poll_inflight = false;
                 match res {
                     Ok(LoginPollOutcome::WaitingScan) => Task::none(),
@@ -2771,6 +2912,7 @@ impl SharlayanGuiApp {
                 self.local_submitting = false;
                 match res {
                     Ok(LocalAccountStepOutcome::PushSent(challenge)) => {
+                        self.local_push_gen = self.local_push_gen.wrapping_add(1);
                         self.local_push_challenge = Some(challenge);
                         self.local_push_started_at = Some(Instant::now());
                         self.local_push_last_poll = Instant::now();
@@ -2798,7 +2940,14 @@ impl SharlayanGuiApp {
                     }
                 }
             }
-            UiMessage::LocalPushPolled(res) => {
+            UiMessage::LocalPushPolled { poll_gen, res } => {
+                if poll_gen != self.local_push_gen
+                    || self.screen != ScreenMode::Login
+                    || self.active_rail != LoginRailItem::LocalHandheld
+                    || self.wizard_step != LocalWizardStep::DaoyuPushConfirm
+                {
+                    return Task::none();
+                }
                 self.local_push_poll_inflight = false;
                 match res {
                     Ok(LoginPollOutcome::WaitingScan | LoginPollOutcome::ScannedPendingConfirm) => {
@@ -2986,14 +3135,12 @@ impl SharlayanGuiApp {
                 match res {
                     Ok(summary) => {
                         self.verify_banner = summary;
-                        self.action_state = BottomActionState::Ready;
-                        self.progress_bento = ProgressBentoState::Hidden;
                     }
                     Err(err) => {
                         self.verify_banner = format!("校验提示: {err}");
-                        self.action_state = BottomActionState::Ready;
                     }
                 }
+                self.restore_idle_action_state_from_plan();
                 self.sanitize_dashboard_focus();
                 Task::none()
             }
@@ -3044,23 +3191,27 @@ impl SharlayanGuiApp {
         }
     }
 
-    fn on_tick_250ms(&mut self) -> Task<UiMessage> {
+    fn on_tick_80ms(&mut self) -> Task<UiMessage> {
         let mut tasks = Vec::new();
         let now = Instant::now();
 
-        // 0. Check press-and-hold Quit Launcher timer (`900ms`), strictly locked during critical tasks
-        if self.has_critical_background_task() {
-            self.quit_hold_started_at = None;
-        } else if let Some(hold_t0) = self.quit_hold_started_at {
-            if now.duration_since(hold_t0) >= QUIT_HOLD_DURATION {
-                self.quit_hold_started_at = None;
-                self.stop_lan_session();
-                self.cancel_local_push_if_any();
-                if let Ok(mut guard) = self.decision_sink.lock() {
-                    *guard = GuiExitDecision::QuitLauncher;
-                }
-                return iced::exit();
+        // 0. Check press-and-hold Quit Launcher timer (`900ms`), strictly locked during critical tasks & overlays
+        let on_dashboard = self.screen == ScreenMode::Dashboard;
+        let has_overlay = self.has_active_pref_overlay();
+        let has_critical = self.has_critical_background_task();
+        if should_complete_quit_hold(
+            &mut self.quit_hold_started_at,
+            now,
+            on_dashboard,
+            has_overlay,
+            has_critical,
+        ) {
+            self.stop_lan_session();
+            self.cancel_local_push_if_any();
+            if let Ok(mut guard) = self.decision_sink.lock() {
+                *guard = GuiExitDecision::QuitLauncher;
             }
+            return iced::exit();
         }
 
         if self.has_blocking_task_modal() {
@@ -3170,6 +3321,7 @@ impl SharlayanGuiApp {
                     if now.duration_since(self.daoyu_last_poll) >= Duration::from_secs(2) {
                         self.daoyu_last_poll = now;
                         self.daoyu_poll_inflight = true;
+                        let poll_gen = self.daoyu_qr_gen;
                         let ch_clone = challenge.clone();
                         let area = self.selected_area_id.clone();
                         tasks.push(perform_blocking(
@@ -3177,7 +3329,7 @@ impl SharlayanGuiApp {
                                 let cas = SdoCasClient::new();
                                 cas.poll_qr_login(&ch_clone, &area)
                             },
-                            UiMessage::DaoyuQrPolled,
+                            move |res| UiMessage::DaoyuQrPolled { poll_gen, res },
                         ));
                     }
                 }
@@ -3198,6 +3350,7 @@ impl SharlayanGuiApp {
                     if now.duration_since(self.local_push_last_poll) >= Duration::from_secs(2) {
                         self.local_push_last_poll = now;
                         self.local_push_poll_inflight = true;
+                        let poll_gen = self.local_push_gen;
                         let ch_clone = ch.clone();
                         let area = self.selected_area_id.clone();
                         tasks.push(perform_blocking(
@@ -3205,7 +3358,7 @@ impl SharlayanGuiApp {
                                 let cas = SdoCasClient::new();
                                 cas.poll_daoyu_push(&ch_clone, &area)
                             },
-                            UiMessage::LocalPushPolled,
+                            move |res| UiMessage::LocalPushPolled { poll_gen, res },
                         ));
                     }
                 }
@@ -3870,7 +4023,9 @@ impl SharlayanGuiApp {
             return Task::none();
         }
         if let Some(cand) = self.available_self_update.clone() {
-            if !cand.install_mode.can_self_update_in_place() {
+            if !cand.install_mode.can_self_update_in_place()
+                || !has_embedded_release_signing_pubkey()
+            {
                 return self.update(UiMessage::OpenExternalUrl(cand.html_url));
             }
             return self.start_self_update_apply_task(cand);
@@ -4164,16 +4319,6 @@ impl SharlayanGuiApp {
                     Some(self.verify_banner.as_str())
                 };
 
-                // Hidden sentinel `text_input` so `unfocus_all_text_inputs()` always clears active OSK focus
-                let hidden_sentinel = container(
-                    text_input("", "")
-                        .id(text_input::Id::new(UNFOCUS_SENTINEL_ID))
-                        .width(Length::Fixed(0.0))
-                        .padding(0.0),
-                )
-                .width(Length::Fixed(0.0))
-                .height(Length::Fixed(0.0));
-
                 let steam_shortcut_label = self.steam_shortcut_right_label();
                 let (upd_row_title, upd_right_label, upd_busy) = self.launcher_update_row_labels();
                 let upper_panel_size = self
@@ -4193,7 +4338,6 @@ impl SharlayanGuiApp {
                     });
 
                 let foreground = column![
-                    hidden_sentinel,
                     view_upper_content(DashboardUpperProps {
                         palette: p,
                         controller_style,
@@ -4838,11 +4982,48 @@ fn map_runtime_event_login_nav(
     }
 }
 
+fn should_complete_quit_hold(
+    quit_hold_started_at: &mut Option<Instant>,
+    now: Instant,
+    on_dashboard: bool,
+    has_overlay: bool,
+    has_critical_task: bool,
+) -> bool {
+    if !on_dashboard || has_overlay || has_critical_task {
+        *quit_hold_started_at = None;
+        return false;
+    }
+    if let Some(hold_t0) = *quit_hold_started_at {
+        if now.saturating_duration_since(hold_t0) >= QUIT_HOLD_DURATION {
+            *quit_hold_started_at = None;
+            return true;
+        }
+    }
+    false
+}
+
+fn advance_reinstall_challenge_step(
+    seq: &[ReinstallChallengeKey; 5],
+    matched_len: &mut usize,
+    key: ReinstallChallengeKey,
+) -> bool {
+    if seq.get(*matched_len) == Some(&key) {
+        *matched_len += 1;
+        *matched_len >= 5
+    } else {
+        *matched_len = 0;
+        false
+    }
+}
+
 fn map_runtime_event_dashboard_nav(
     event: Event,
     status: event::Status,
     _window: window::Id,
 ) -> Option<UiMessage> {
+    if matches!(event, Event::Window(window::Event::Unfocused)) {
+        return Some(UiMessage::QuitHoldReleased);
+    }
     if let Event::Keyboard(keyboard::Event::KeyReleased {
         key: Key::Named(Named::Enter | Named::Space),
         ..
@@ -4922,7 +5103,7 @@ fn gamepad_and_tick_stream() -> impl iced::futures::Stream<Item = UiMessage> {
                 let now = Instant::now();
                 if now.duration_since(last_tick) >= Duration::from_millis(80) {
                     last_tick = now;
-                    if let Err(e) = output.try_send(UiMessage::Tick250ms) {
+                    if let Err(e) = output.try_send(UiMessage::Tick80ms) {
                         if e.is_disconnected() {
                             break;
                         }
@@ -4936,22 +5117,25 @@ fn gamepad_and_tick_stream() -> impl iced::futures::Stream<Item = UiMessage> {
     })
 }
 
-/// Runs blocking I/O (`ureq` / disk verification) on a dedicated OS thread and delivers its result
-/// asynchronously via a non-blocking `oneshot` channel so `iced`'s executor never stalls.
+/// Runs blocking I/O (`ureq` / disk verification / Mica baking) on a dedicated OS thread with panic
+/// isolation so worker panics or dropped channels always clear in-flight state instead of hanging.
 fn perform_blocking<T, F, M>(work: F, map: M) -> Task<UiMessage>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
     M: Fn(T) -> UiMessage + Send + Sync + 'static,
 {
-    let (tx, rx) = iced::futures::channel::oneshot::channel::<T>();
+    let (tx, rx) = iced::futures::channel::oneshot::channel::<Result<T, ()>>();
     thread::spawn(move || {
-        let _ = tx.send(work());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| ());
+        let _ = tx.send(outcome);
     });
     Task::future(async move {
         match rx.await {
-            Ok(val) => map(val),
-            Err(_) => UiMessage::Tick250ms,
+            Ok(Ok(val)) => map(val),
+            Ok(Err(())) | Err(_) => UiMessage::BackgroundWorkerAborted(
+                "后台工作线程意外中断，已安全恢复界面状态。".to_string(),
+            ),
         }
     })
 }
@@ -4960,6 +5144,7 @@ fn spawn_m_def_bg_task(
     client_root: Option<PathBuf>,
     compat_data: Option<PathBuf>,
     wallpaper_key: Option<String>,
+    viewport: Size,
 ) -> Task<UiMessage> {
     perform_blocking(
         move || {
@@ -4968,7 +5153,11 @@ fn spawn_m_def_bg_task(
                 compat_data.as_deref(),
                 wallpaper_key.as_deref(),
             )?;
-            Some(Box::new(LoadedWallpaperMicaBundle::build(bytes)))
+            Some(Box::new(LoadedWallpaperMicaBundle::build_for_viewport(
+                bytes,
+                viewport.width,
+                viewport.height,
+            )))
         },
         UiMessage::MDefBackgroundLoaded,
     )
@@ -5392,5 +5581,109 @@ mod tests {
         // 2. Open DC (`server.json` `open = 1`) with 0 running worlds MUST be forced to `维护中`!
         assert!(!routes[1].is_open);
         assert_eq!(routes[1].status_label, "维护中");
+    }
+
+    #[test]
+    fn hold_to_quit_5key_reinstall_challenge_and_ui_convention_constants_hold() {
+        use crate::ui::mica::compute_upper_panel_dimensions;
+        use crate::ui::theme::{
+            BOTTOM_BAR_HEIGHT, BOTTOM_BAR_MARGIN, BOTTOM_BAR_WIDTH, FOCUS_OUTLINE_BLEED,
+            LOGICAL_HEIGHT, LOGICAL_WIDTH, START_BTN_WIDTH,
+        };
+
+        // 1. Hold-to-Quit 900ms state machine + overlay / critical-task / window-unfocus cancellation
+        let t0 = Instant::now();
+        let mut hold = Some(t0);
+        assert!(!should_complete_quit_hold(
+            &mut hold,
+            t0 + Duration::from_millis(500),
+            true,
+            false,
+            false
+        ));
+        assert!(hold.is_some());
+
+        // Overlay opening immediately cancels hold timer
+        assert!(!should_complete_quit_hold(
+            &mut hold,
+            t0 + Duration::from_millis(950),
+            true,
+            true,
+            false
+        ));
+        assert!(hold.is_none());
+
+        // Window unfocus maps to `QuitHoldReleased`
+        let win = window::Id::unique();
+        assert!(matches!(
+            map_runtime_event_dashboard_nav(
+                Event::Window(window::Event::Unfocused),
+                event::Status::Ignored,
+                win
+            ),
+            Some(UiMessage::QuitHoldReleased)
+        ));
+
+        // Uninterrupted 900ms hold completes cleanly and resets timer
+        let mut hold_ok = Some(t0);
+        assert!(should_complete_quit_hold(
+            &mut hold_ok,
+            t0 + QUIT_HOLD_DURATION,
+            true,
+            false,
+            false
+        ));
+        assert!(hold_ok.is_none());
+
+        // 2. 5-key random reinstall confirmation sequence resets on mismatch and completes on 5th match
+        let seq = [
+            ReinstallChallengeKey::A,
+            ReinstallChallengeKey::DpadUp,
+            ReinstallChallengeKey::X,
+            ReinstallChallengeKey::DpadLeft,
+            ReinstallChallengeKey::Y,
+        ];
+        let mut matched = 0usize;
+        assert!(!advance_reinstall_challenge_step(
+            &seq,
+            &mut matched,
+            ReinstallChallengeKey::A
+        ));
+        assert_eq!(matched, 1);
+        assert!(!advance_reinstall_challenge_step(
+            &seq,
+            &mut matched,
+            ReinstallChallengeKey::DpadUp
+        ));
+        assert_eq!(matched, 2);
+        // Wrong key resets progress back to 0!
+        assert!(!advance_reinstall_challenge_step(
+            &seq,
+            &mut matched,
+            ReinstallChallengeKey::B
+        ));
+        assert_eq!(matched, 0);
+        // Full 5-key sequence completes ONLY on index 4
+        for &k in &seq[..4] {
+            assert!(!advance_reinstall_challenge_step(&seq, &mut matched, k));
+        }
+        assert_eq!(matched, 4);
+        assert!(advance_reinstall_challenge_step(
+            &seq,
+            &mut matched,
+            seq[4]
+        ));
+        assert_eq!(matched, 5);
+
+        // 3. Figma UI convention layout constants (`960x540` 16:9 & `960x600` 16:10)
+        assert_eq!(LOGICAL_WIDTH, 960.0);
+        assert_eq!(LOGICAL_HEIGHT, 540.0);
+        assert_eq!(BOTTOM_BAR_WIDTH, 944.0);
+        assert_eq!(BOTTOM_BAR_HEIGHT, 60.0);
+        assert_eq!(BOTTOM_BAR_MARGIN, 8.0);
+        assert_eq!(START_BTN_WIDTH, 174.0);
+        assert_eq!(FOCUS_OUTLINE_BLEED, 4.0);
+        assert_eq!(compute_upper_panel_dimensions(960.0, 540.0), (944.0, 456.0));
+        assert_eq!(compute_upper_panel_dimensions(960.0, 600.0), (944.0, 516.0));
     }
 }

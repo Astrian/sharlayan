@@ -293,12 +293,18 @@ impl ProgressBentoState {
 #[derive(Debug, Clone)]
 pub enum UiMessage {
     // --- Timer, Window & Input ---
-    Tick250ms,
+    Tick80ms,
+    SwallowModalClick,
+    BackgroundWorkerAborted(String),
     WindowOpened(iced::window::Id),
     QueryWindowScale(iced::window::Id),
     WindowMetricsDetected {
         os_logical_size: iced::Size,
         os_scale: f32,
+    },
+    MicaViewportRebaked {
+        bake_gen: u64,
+        set: Box<crate::ui::mica::DashboardMicaSet>,
     },
     ToggleFullscreen,
     Gamepad(GamepadAction),
@@ -307,6 +313,7 @@ pub enum UiMessage {
     AcceptDisclaimer,
 
     // --- Login Screen ---
+    OpenLoginScreen,
     SelectLoginRail(LoginRailItem),
     SkipLoginForNow,
     RefreshDaoyuQr,
@@ -396,9 +403,15 @@ pub enum UiMessage {
         bytes: Result<Vec<u8>, String>,
     },
     DaoyuQrReady(Result<sharlayan_cn::auth::QrLoginChallenge, String>),
-    DaoyuQrPolled(Result<sharlayan_cn::auth::LoginPollOutcome, String>),
+    DaoyuQrPolled {
+        poll_gen: u64,
+        res: Result<sharlayan_cn::auth::LoginPollOutcome, String>,
+    },
     LocalAccountStepFinished(Result<LocalAccountStepOutcome, String>),
-    LocalPushPolled(Result<sharlayan_cn::auth::LoginPollOutcome, String>),
+    LocalPushPolled {
+        poll_gen: u64,
+        res: Result<sharlayan_cn::auth::LoginPollOutcome, String>,
+    },
     LocalPasswordStepFinished(Result<LocalPasswordStepOutcome, String>),
     AutoPatchStage(sharlayan_cn::updater::PatchStageProgress),
     AutoPatchFinished(Result<(String, String), String>),
@@ -520,6 +533,91 @@ pub enum SvgIcon {
 }
 
 impl SvgIcon {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 81] = [
+        Self::PhoneLockLine,
+        Self::QrScanLine,
+        Self::KeyboardBoxLine,
+        Self::DaoyuConfirmPhone,
+        Self::LanAwaitHourglass,
+        Self::ShutDownLine,
+        Self::LogoutBoxRLine,
+        Self::FileList3Line,
+        Self::PulseLine,
+        Self::Settings3Line,
+        Self::GlobalLine,
+        Self::Wallet3Line,
+        Self::Store2Line,
+        Self::CustomerService2Line,
+        Self::PlantLine,
+        Self::MedalLine,
+        Self::PauseLine,
+        Self::DownloadLine,
+        Self::PlayLine,
+        Self::RefreshLine,
+        Self::UserSharedLine,
+        Self::UserReceivedLine,
+        Self::UserAddLine,
+        Self::AppsLine,
+        Self::PaintBrushLine,
+        Self::ArrowRightLine,
+        Self::Information2Line,
+        Self::CheckLine,
+        Self::BgSelectedCorner,
+        Self::ControllerAOutline,
+        Self::ControllerBOutline,
+        Self::ControllerXOutline,
+        Self::ControllerYOutline,
+        Self::ControllerOptionsOutline,
+        Self::ControllerDpadUpOutline,
+        Self::ControllerDpadDownOutline,
+        Self::ControllerDpadLeftOutline,
+        Self::ControllerDpadRightOutline,
+        Self::ControllerDpadVerticalOutline,
+        Self::ControllerL1Outline,
+        Self::ControllerR1Outline,
+        Self::ControllerStickRHorizontal,
+        Self::ControllerAFilled,
+        Self::ControllerBFilled,
+        Self::ControllerXFilled,
+        Self::ControllerYFilled,
+        Self::ControllerDpadUpFilled,
+        Self::ControllerDpadDownFilled,
+        Self::ControllerDpadLeftFilled,
+        Self::ControllerDpadRightFilled,
+        Self::XboxAOutline,
+        Self::XboxBOutline,
+        Self::XboxXOutline,
+        Self::XboxYOutline,
+        Self::XboxMenuOutline,
+        Self::XboxDpadUpOutline,
+        Self::XboxDpadDownOutline,
+        Self::XboxDpadLeftOutline,
+        Self::XboxDpadRightOutline,
+        Self::XboxDpadVerticalOutline,
+        Self::XboxLbOutline,
+        Self::XboxRbOutline,
+        Self::XboxStickRHorizontal,
+        Self::XboxAFilled,
+        Self::XboxBFilled,
+        Self::XboxXFilled,
+        Self::XboxYFilled,
+        Self::XboxDpadUpFilled,
+        Self::XboxDpadDownFilled,
+        Self::XboxDpadLeftFilled,
+        Self::XboxDpadRightFilled,
+        Self::RightStickHoverTag,
+        Self::NewsNewBadge,
+        Self::TagMaint,
+        Self::TagIssue,
+        Self::TagFix,
+        Self::TagImp,
+        Self::TagMaintImp,
+        Self::TagIssueImp,
+        Self::TagFixImp,
+        Self::PageDiamond,
+    ];
+
     pub fn bytes(self) -> &'static [u8] {
         match self {
             Self::PhoneLockLine => include_bytes!("../../../assets/icons/phone_lock_line.svg"),
@@ -673,6 +771,7 @@ impl SvgIcon {
 }
 
 static SVG_RASTER_SCALE_MILLI: AtomicU32 = AtomicU32::new(2000);
+const MAX_SVG_RASTER_CACHE_ENTRIES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SvgRasterCacheKey {
@@ -684,14 +783,16 @@ struct SvgRasterCacheKey {
 
 fn svg_raster_cache() -> &'static Mutex<HashMap<SvgRasterCacheKey, image::Handle>> {
     static CACHE: OnceLock<Mutex<HashMap<SvgRasterCacheKey, image::Handle>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
+    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(128)))
 }
 
 /// Updates the effective physical pixel scale (`os_scale_factor * app_scale_factor`) used to
-/// supersample [`SvgIcon`] assets to crisp `1:1` display resolution.
+/// supersample [`SvgIcon`] assets to crisp `1:1` display resolution (quantized to `0.05x` steps
+/// so live window drag-resizing never floods the raster cache with transient intermediate sizes).
 pub fn set_svg_raster_scale(effective_scale: f32) {
-    let milli = (effective_scale.clamp(1.0, 4.0) * 1000.0).round() as u32;
-    SVG_RASTER_SCALE_MILLI.store(milli.max(1000), Ordering::Relaxed);
+    let raw_milli = (effective_scale.clamp(1.0, 4.0) * 1000.0).round() as u32;
+    let quantized = (((raw_milli + 25) / 50) * 50).clamp(1000, 4000);
+    SVG_RASTER_SCALE_MILLI.store(quantized, Ordering::Relaxed);
 }
 
 /// Rasterizes an [`SvgIcon`] at `4×` supersampled resolution (`16` subpixels per physical pixel)
@@ -799,15 +900,26 @@ pub fn svg_icon<'a>(
         tint_rgba,
     };
 
-    let cached_handle = svg_raster_cache().lock().ok().and_then(|mut map| {
-        if let Some(existing) = map.get(&key) {
-            return Some(existing.clone());
+    let cached_hit = svg_raster_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned());
+    let cached_handle = match cached_hit {
+        Some(existing) => Some(existing),
+        None => {
+            // Perform 4x supersampled resvg rasterization OUTSIDE the global cache mutex!
+            rasterize_supersampled_svg_rgba(icon, phys_w, phys_h, tint_rgba).map(|rgba| {
+                let handle = image::Handle::from_rgba(phys_w, phys_h, rgba);
+                if let Ok(mut map) = svg_raster_cache().lock() {
+                    if map.len() >= MAX_SVG_RASTER_CACHE_ENTRIES {
+                        map.clear();
+                    }
+                    map.insert(key, handle.clone());
+                }
+                handle
+            })
         }
-        let rgba = rasterize_supersampled_svg_rgba(icon, phys_w, phys_h, tint_rgba)?;
-        let handle = image::Handle::from_rgba(phys_w, phys_h, rgba);
-        map.insert(key, handle.clone());
-        Some(handle)
-    });
+    };
 
     if let Some(handle) = cached_handle {
         image(handle)
@@ -867,91 +979,8 @@ mod tests {
 
     #[test]
     fn supersampled_svg_rasterizer_renders_all_embedded_icons_cleanly() {
-        let all_icons = [
-            SvgIcon::PhoneLockLine,
-            SvgIcon::QrScanLine,
-            SvgIcon::KeyboardBoxLine,
-            SvgIcon::DaoyuConfirmPhone,
-            SvgIcon::LanAwaitHourglass,
-            SvgIcon::ShutDownLine,
-            SvgIcon::LogoutBoxRLine,
-            SvgIcon::FileList3Line,
-            SvgIcon::PulseLine,
-            SvgIcon::Settings3Line,
-            SvgIcon::GlobalLine,
-            SvgIcon::Wallet3Line,
-            SvgIcon::Store2Line,
-            SvgIcon::CustomerService2Line,
-            SvgIcon::PlantLine,
-            SvgIcon::MedalLine,
-            SvgIcon::PauseLine,
-            SvgIcon::DownloadLine,
-            SvgIcon::PlayLine,
-            SvgIcon::UserSharedLine,
-            SvgIcon::UserReceivedLine,
-            SvgIcon::UserAddLine,
-            SvgIcon::AppsLine,
-            SvgIcon::PaintBrushLine,
-            SvgIcon::ArrowRightLine,
-            SvgIcon::Information2Line,
-            SvgIcon::CheckLine,
-            SvgIcon::BgSelectedCorner,
-            SvgIcon::ControllerAOutline,
-            SvgIcon::ControllerBOutline,
-            SvgIcon::ControllerXOutline,
-            SvgIcon::ControllerYOutline,
-            SvgIcon::ControllerOptionsOutline,
-            SvgIcon::ControllerDpadUpOutline,
-            SvgIcon::ControllerDpadDownOutline,
-            SvgIcon::ControllerDpadLeftOutline,
-            SvgIcon::ControllerDpadRightOutline,
-            SvgIcon::ControllerDpadVerticalOutline,
-            SvgIcon::ControllerL1Outline,
-            SvgIcon::ControllerR1Outline,
-            SvgIcon::ControllerStickRHorizontal,
-            SvgIcon::ControllerAFilled,
-            SvgIcon::ControllerBFilled,
-            SvgIcon::ControllerXFilled,
-            SvgIcon::ControllerYFilled,
-            SvgIcon::ControllerDpadUpFilled,
-            SvgIcon::ControllerDpadDownFilled,
-            SvgIcon::ControllerDpadLeftFilled,
-            SvgIcon::ControllerDpadRightFilled,
-            SvgIcon::XboxAOutline,
-            SvgIcon::XboxBOutline,
-            SvgIcon::XboxXOutline,
-            SvgIcon::XboxYOutline,
-            SvgIcon::XboxMenuOutline,
-            SvgIcon::XboxDpadUpOutline,
-            SvgIcon::XboxDpadDownOutline,
-            SvgIcon::XboxDpadLeftOutline,
-            SvgIcon::XboxDpadRightOutline,
-            SvgIcon::XboxDpadVerticalOutline,
-            SvgIcon::XboxLbOutline,
-            SvgIcon::XboxRbOutline,
-            SvgIcon::XboxStickRHorizontal,
-            SvgIcon::XboxAFilled,
-            SvgIcon::XboxBFilled,
-            SvgIcon::XboxXFilled,
-            SvgIcon::XboxYFilled,
-            SvgIcon::XboxDpadUpFilled,
-            SvgIcon::XboxDpadDownFilled,
-            SvgIcon::XboxDpadLeftFilled,
-            SvgIcon::XboxDpadRightFilled,
-            SvgIcon::RightStickHoverTag,
-            SvgIcon::NewsNewBadge,
-            SvgIcon::TagMaint,
-            SvgIcon::TagIssue,
-            SvgIcon::TagFix,
-            SvgIcon::TagImp,
-            SvgIcon::TagMaintImp,
-            SvgIcon::TagIssueImp,
-            SvgIcon::TagFixImp,
-            SvgIcon::PageDiamond,
-            SvgIcon::RefreshLine,
-        ];
-
-        for icon in all_icons {
+        assert_eq!(SvgIcon::ALL.len(), 81);
+        for icon in SvgIcon::ALL {
             let tint = if matches!(
                 icon,
                 SvgIcon::DaoyuConfirmPhone

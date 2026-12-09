@@ -156,3 +156,52 @@ pub fn render_wallpaper_thumb_handle(img_bytes: &[u8]) -> Option<image::Handle> 
 
     Some(image::Handle::from_rgba(DST_W, DST_H, resized.into_raw()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_test_png(width: u32, height: u32) -> Vec<u8> {
+        let img = ::image::RgbaImage::from_fn(width, height, |x, y| {
+            let i = y * width + x;
+            ::image::Rgba([
+                (i % 251) as u8,
+                ((i * 3) % 251) as u8,
+                ((i * 7) % 251) as u8,
+                255,
+            ])
+        });
+        let mut out = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut out),
+            ::image::ImageOutputFormat::Png,
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn qr_and_banner_thumbnail_renderers_handle_aspect_crops_and_invalid_inputs() {
+        let bmp = QrBitmap {
+            width: 21,
+            height: 21,
+            modules: (0..441).map(|i| i % 2 == 0).collect(),
+        };
+        let _qr_daoyu = render_daoyu_qr_handle(&bmp);
+
+        assert!(render_url_qr_handle("http://192.168.1.10:38451/#pt=abc&spk=xyz").is_ok());
+        let huge_url = "x".repeat(8000);
+        assert!(render_url_qr_handle(&huge_url).is_err());
+
+        // Wide & tall aspect ratios exercise both center-crop branches + SDF top corner mask
+        let wide_png = encode_test_png(400, 100);
+        let tall_png = encode_test_png(120, 320);
+        assert!(render_carousel_banner_handle(&wide_png).is_some());
+        assert!(render_carousel_banner_handle(&tall_png).is_some());
+        assert!(render_wallpaper_thumb_handle(&wide_png).is_some());
+        assert!(render_wallpaper_thumb_handle(&tall_png).is_some());
+
+        assert!(render_carousel_banner_handle(b"not_an_image").is_none());
+        assert!(render_wallpaper_thumb_handle(b"not_an_image").is_none());
+    }
+}

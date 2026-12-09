@@ -29,10 +29,7 @@ use iced::{
     Vector,
 };
 
-use crate::ui::theme::{
-    PaletteTokens, BOTTOM_BAR_HEIGHT, BOTTOM_BAR_MARGIN, LOGICAL_HEIGHT, LOGICAL_WIDTH, RADIUS_LG,
-    RADIUS_MD,
-};
+use crate::ui::theme::{PaletteTokens, BOTTOM_BAR_HEIGHT, BOTTOM_BAR_MARGIN, RADIUS_LG, RADIUS_MD};
 
 /// Logical rectangle on the launcher canvas (`960 × 540` default).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -327,11 +324,11 @@ pub struct LoadedWallpaperMicaBundle {
 }
 
 impl LoadedWallpaperMicaBundle {
-    pub fn build(raw_bytes: Vec<u8>) -> Self {
+    pub fn build_for_viewport(raw_bytes: Vec<u8>, viewport_w: f32, viewport_h: f32) -> Self {
         let source = MicaWallpaperSource::from_encoded_bytes(&raw_bytes);
         let initial_set = source
             .as_ref()
-            .map(|src| src.bake_dashboard_set(LOGICAL_WIDTH, LOGICAL_HEIGHT));
+            .map(|src| src.bake_dashboard_set(viewport_w, viewport_h));
         Self {
             raw_bytes,
             source,

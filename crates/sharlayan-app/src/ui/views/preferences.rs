@@ -306,7 +306,7 @@ fn view_category_body<'a>(
     )
 }
 
-/// Category 0: `游戏与环境` (`171:5755`) — 7 interactive items (`0..7`).
+/// Category 0: `游戏与环境` (`171:5755`) — 8 interactive items (`0..8`).
 fn view_cat_game_and_env<'a>(
     props: &PreferencesTabProps<'a>,
     p: PaletteTokens,
@@ -334,7 +334,7 @@ fn view_cat_game_and_env<'a>(
             "前往登录",
             false,
             PrefRightWidget::ActionArrow,
-            UiMessage::StartGamePressed,
+            UiMessage::OpenLoginScreen,
         )
     };
 
@@ -1389,16 +1389,19 @@ pub fn view_reinstall_confirm_modal<'a>(
     .height(Length::Fixed(380.0))
     .style(floating_modal_card_style(p));
 
-    container(card)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(move |_theme| container::Style {
-            background: Some(Background::Color(p.bg_overlay)),
-            ..Default::default()
-        })
-        .into()
+    mouse_area(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(p.bg_overlay)),
+                ..Default::default()
+            }),
+    )
+    .on_press(UiMessage::SwallowModalClick)
+    .into()
 }
 
 /// Handheld-friendly in-app directory path input modal (used when `gamescope` has no native GTK/Qt picker).
@@ -1450,16 +1453,19 @@ pub fn view_custom_storage_path_modal<'a>(
     .height(Length::Fixed(224.0))
     .style(floating_modal_card_style(p));
 
-    container(card)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(move |_theme| container::Style {
-            background: Some(Background::Color(p.bg_overlay)),
-            ..Default::default()
-        })
-        .into()
+    mouse_area(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(p.bg_overlay)),
+                ..Default::default()
+            }),
+    )
+    .on_press(UiMessage::SwallowModalClick)
+    .into()
 }
 
 /// Props for the non-dismissible blocking progress modal shown during critical background tasks
@@ -1613,7 +1619,7 @@ pub fn view_blocking_task_modal<'a>(
                 ..Default::default()
             }),
     )
-    .on_press(UiMessage::Tick250ms)
+    .on_press(UiMessage::SwallowModalClick)
     .into()
 }
 

@@ -91,6 +91,11 @@ mod linux_evdev {
             | (0x40 + abs)) as libc::c_ulong
     }
 
+    const DPAD_BIT_UP: u8 = 1 << 0;
+    const DPAD_BIT_DOWN: u8 = 1 << 1;
+    const DPAD_BIT_LEFT: u8 = 1 << 2;
+    const DPAD_BIT_RIGHT: u8 = 1 << 3;
+
     struct PadDevice {
         fd: RawFd,
         abs_x: InputAbsInfo,
@@ -107,24 +112,68 @@ mod linux_evdev {
         rstick_dir_y: i8,
         hat_dir_x: i8,
         hat_dir_y: i8,
+        dpad_mask: u8,
         lt_pressed: bool,
         rt_pressed: bool,
     }
 
-    impl Drop for PadDevice {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = libc::close(self.fd);
+    impl PadDevice {
+        fn active_left_dir(&self) -> Option<FocusDir> {
+            if (self.dpad_mask & DPAD_BIT_UP) != 0 || self.hat_dir_y < 0 || self.stick_dir_y < 0 {
+                Some(FocusDir::Up)
+            } else if (self.dpad_mask & DPAD_BIT_DOWN) != 0
+                || self.hat_dir_y > 0
+                || self.stick_dir_y > 0
+            {
+                Some(FocusDir::Down)
+            } else if (self.dpad_mask & DPAD_BIT_LEFT) != 0
+                || self.hat_dir_x < 0
+                || self.stick_dir_x < 0
+            {
+                Some(FocusDir::Left)
+            } else if (self.dpad_mask & DPAD_BIT_RIGHT) != 0
+                || self.hat_dir_x > 0
+                || self.stick_dir_x > 0
+            {
+                Some(FocusDir::Right)
+            } else {
+                None
+            }
+        }
+
+        fn active_right_dir(&self) -> Option<FocusDir> {
+            if self.rstick_dir_y < 0 {
+                Some(FocusDir::Up)
+            } else if self.rstick_dir_y > 0 {
+                Some(FocusDir::Down)
+            } else if self.rstick_dir_x < 0 {
+                Some(FocusDir::Left)
+            } else if self.rstick_dir_x > 0 {
+                Some(FocusDir::Right)
+            } else {
+                None
             }
         }
     }
+
+    impl Drop for PadDevice {
+        fn drop(&mut self) {
+            if self.fd >= 0 {
+                unsafe {
+                    let _ = libc::close(self.fd);
+                }
+            }
+        }
+    }
+
+    const CROSS_DEVICE_DEDUP_WINDOW: Duration = Duration::from_millis(45);
 
     pub struct GamepadPoller {
         devices: HashMap<PathBuf, PadDevice>,
         last_scan: Instant,
         held_dir: Option<(FocusDir, Instant, Instant)>,
         held_rstick: Option<(FocusDir, Instant, Instant)>,
-        last_emitted: Option<(GamepadAction, Instant)>,
+        recent_emitted: Vec<(GamepadAction, PathBuf, Instant)>,
     }
 
     impl Default for GamepadPoller {
@@ -140,7 +189,7 @@ mod linux_evdev {
                 last_scan: Instant::now() - Duration::from_secs(10),
                 held_dir: None,
                 held_rstick: None,
-                last_emitted: None,
+                recent_emitted: Vec::with_capacity(16),
             };
             poller.rescan_devices();
             poller
@@ -153,7 +202,7 @@ mod linux_evdev {
                 self.rescan_devices();
             }
 
-            let mut raw_actions = Vec::new();
+            let mut raw_actions: Vec<(PathBuf, GamepadAction)> = Vec::new();
             let mut disconnected = Vec::new();
 
             for (path, dev) in &mut self.devices {
@@ -194,7 +243,7 @@ mod linux_evdev {
                             &mut self.held_rstick,
                             now,
                         ) {
-                            raw_actions.push(act);
+                            raw_actions.push((path.clone(), act));
                         }
                     }
                 }
@@ -204,13 +253,29 @@ mod linux_evdev {
                 self.devices.remove(&dead);
             }
 
+            // Reconcile global held repeat slots against still-connected devices so unplugging a pad
+            // mid-hold stops auto-repeat immediately while an idle virtual pad never cancels an active pad.
+            reconcile_held_slot_with_devices(
+                &mut self.held_dir,
+                self.devices.values().find_map(PadDevice::active_left_dir),
+                now,
+            );
+            reconcile_held_slot_with_devices(
+                &mut self.held_rstick,
+                self.devices.values().find_map(PadDevice::active_right_dir),
+                now,
+            );
+
+            // Deduplicate identical simultaneous events across distinct physical + InputPlumber virtual nodes
+            let mut deduped = dedup_cross_device_actions(&mut self.recent_emitted, raw_actions, now);
+
             // Key-repeat for held D-Pad / Left Stick
             if let Some((dir, pressed_at, ref mut last_rep)) = self.held_dir {
                 if now.duration_since(pressed_at) >= Duration::from_millis(320)
                     && now.duration_since(*last_rep) >= Duration::from_millis(125)
                 {
                     *last_rep = now;
-                    raw_actions.push(GamepadAction::Move(dir));
+                    deduped.push(GamepadAction::Move(dir));
                 }
             }
 
@@ -220,22 +285,10 @@ mod linux_evdev {
                     && now.duration_since(*last_rep) >= Duration::from_millis(125)
                 {
                     *last_rep = now;
-                    raw_actions.push(GamepadAction::RightStick(dir));
+                    deduped.push(GamepadAction::RightStick(dir));
                 }
             }
 
-            // Deduplicate identical simultaneous events across physical + InputPlumber virtual nodes
-            let mut deduped = Vec::with_capacity(raw_actions.len());
-            for act in raw_actions {
-                let suppress = self
-                    .last_emitted
-                    .map(|(prev, t)| prev == act && now.duration_since(t) < Duration::from_millis(45))
-                    .unwrap_or(false);
-                if !suppress {
-                    self.last_emitted = Some((act, now));
-                    deduped.push(act);
-                }
-            }
             deduped
         }
 
@@ -356,9 +409,55 @@ mod linux_evdev {
             rstick_dir_y: init_ry,
             hat_dir_x: 0,
             hat_dir_y: 0,
+            dpad_mask: 0,
             lt_pressed: init_lt,
             rt_pressed: init_rt,
         })
+    }
+
+    fn reconcile_held_slot_with_devices(
+        slot: &mut Option<(FocusDir, Instant, Instant)>,
+        any_device_dir: Option<FocusDir>,
+        now: Instant,
+    ) {
+        match (*slot, any_device_dir) {
+            (_, None) => *slot = None,
+            (Some((cur_dir, _, _)), Some(dev_dir)) if cur_dir != dev_dir => {
+                *slot = Some((dev_dir, now, now));
+            }
+            (None, Some(dev_dir)) => {
+                *slot = Some((dev_dir, now, now));
+            }
+            _ => {}
+        }
+    }
+
+    fn dedup_cross_device_actions(
+        recent_emitted: &mut Vec<(GamepadAction, PathBuf, Instant)>,
+        raw_actions: Vec<(PathBuf, GamepadAction)>,
+        now: Instant,
+    ) -> Vec<GamepadAction> {
+        recent_emitted.retain(|(_, _, t)| now.saturating_duration_since(*t) < CROSS_DEVICE_DEDUP_WINDOW);
+        let mut deduped = Vec::with_capacity(raw_actions.len());
+        for (dev_path, act) in raw_actions {
+            let suppress = recent_emitted.iter().any(|(prev_act, prev_path, prev_t)| {
+                *prev_act == act
+                    && *prev_path != dev_path
+                    && now.saturating_duration_since(*prev_t) < CROSS_DEVICE_DEDUP_WINDOW
+            });
+            if !suppress {
+                if let Some(existing) = recent_emitted
+                    .iter_mut()
+                    .find(|(a, p, _)| *a == act && *p == dev_path)
+                {
+                    existing.2 = now;
+                } else {
+                    recent_emitted.push((act, dev_path, now));
+                }
+                deduped.push(act);
+            }
+        }
+        deduped
     }
 
     fn normalize_trigger(val: i32, info: &InputAbsInfo) -> Option<bool> {
@@ -408,16 +507,19 @@ mod linux_evdev {
                         return Some(GamepadAction::ConfirmReleased);
                     }
                     // Release D-Pad button repeat if matching
-                    let rel_dir = match ev.code {
-                        BTN_DPAD_UP => Some(FocusDir::Up),
-                        BTN_DPAD_DOWN => Some(FocusDir::Down),
-                        BTN_DPAD_LEFT => Some(FocusDir::Left),
-                        BTN_DPAD_RIGHT => Some(FocusDir::Right),
+                    let rel_bit_and_dir = match ev.code {
+                        BTN_DPAD_UP => Some((DPAD_BIT_UP, FocusDir::Up)),
+                        BTN_DPAD_DOWN => Some((DPAD_BIT_DOWN, FocusDir::Down)),
+                        BTN_DPAD_LEFT => Some((DPAD_BIT_LEFT, FocusDir::Left)),
+                        BTN_DPAD_RIGHT => Some((DPAD_BIT_RIGHT, FocusDir::Right)),
                         _ => None,
                     };
-                    if let (Some(rd), Some((cur, _, _))) = (rel_dir, *held_dir) {
-                        if rd == cur {
-                            *held_dir = None;
+                    if let Some((bit, rd)) = rel_bit_and_dir {
+                        dev.dpad_mask &= !bit;
+                        if let Some((cur, _, _)) = *held_dir {
+                            if rd == cur {
+                                *held_dir = dev.active_left_dir().map(|d| (d, now, now));
+                            }
                         }
                     }
                     return None;
@@ -436,18 +538,22 @@ mod linux_evdev {
                     BTN_TR2 => Some(GamepadAction::TriggerRight),
                     BTN_START => Some(GamepadAction::Menu),
                     BTN_DPAD_UP => {
+                        dev.dpad_mask |= DPAD_BIT_UP;
                         *held_dir = Some((FocusDir::Up, now, now));
                         Some(GamepadAction::Move(FocusDir::Up))
                     }
                     BTN_DPAD_DOWN => {
+                        dev.dpad_mask |= DPAD_BIT_DOWN;
                         *held_dir = Some((FocusDir::Down, now, now));
                         Some(GamepadAction::Move(FocusDir::Down))
                     }
                     BTN_DPAD_LEFT => {
+                        dev.dpad_mask |= DPAD_BIT_LEFT;
                         *held_dir = Some((FocusDir::Left, now, now));
                         Some(GamepadAction::Move(FocusDir::Left))
                     }
                     BTN_DPAD_RIGHT => {
+                        dev.dpad_mask |= DPAD_BIT_RIGHT;
                         *held_dir = Some((FocusDir::Right, now, now));
                         Some(GamepadAction::Move(FocusDir::Right))
                     }
@@ -625,12 +731,85 @@ mod linux_evdev {
             _ => None,
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn axis_and_trigger_hysteresis_and_cross_device_dedup_hold() {
+            let stick_info = InputAbsInfo {
+                value: 0,
+                minimum: -32768,
+                maximum: 32767,
+                fuzz: 0,
+                flat: 0,
+                resolution: 0,
+            };
+            assert_eq!(normalize_axis(0, &stick_info), 0);
+            assert_eq!(normalize_axis(-20000, &stick_info), -1);
+            assert_eq!(normalize_axis(20000, &stick_info), 1);
+            // 40% deflection sits in hysteresis band (`99`)
+            assert_eq!(normalize_axis(13100, &stick_info), 99);
+
+            let trig_info = InputAbsInfo {
+                value: 0,
+                minimum: 0,
+                maximum: 255,
+                fuzz: 0,
+                flat: 0,
+                resolution: 0,
+            };
+            assert_eq!(normalize_trigger(10, &trig_info), Some(false));
+            assert_eq!(normalize_trigger(80, &trig_info), None);
+            assert_eq!(normalize_trigger(180, &trig_info), Some(true));
+
+            // Cross-device 45ms dedup:
+            // 1. Interleaved Confirm + ConfirmReleased from physical (`event4`) + virtual (`event19`)
+            //    suppresses ONLY the virtual duplicate while keeping same-node rapid double-taps!
+            let t0 = Instant::now();
+            let mut recent = Vec::new();
+            let phys = PathBuf::from("/dev/input/event4");
+            let virt = PathBuf::from("/dev/input/event19");
+
+            let batch1 = dedup_cross_device_actions(
+                &mut recent,
+                vec![
+                    (phys.clone(), GamepadAction::Confirm),
+                    (phys.clone(), GamepadAction::ConfirmReleased),
+                    (virt.clone(), GamepadAction::Confirm),
+                    (virt.clone(), GamepadAction::ConfirmReleased),
+                ],
+                t0,
+            );
+            assert_eq!(
+                batch1,
+                vec![GamepadAction::Confirm, GamepadAction::ConfirmReleased]
+            );
+
+            // 2. Rapid second tap on the SAME physical node within 20ms (< 45ms) MUST NOT be swallowed!
+            let batch2 = dedup_cross_device_actions(
+                &mut recent,
+                vec![(phys.clone(), GamepadAction::Confirm)],
+                t0 + Duration::from_millis(20),
+            );
+            assert_eq!(batch2, vec![GamepadAction::Confirm]);
+
+            // 3. Disconnecting a held device clears `held_dir` while an active second device preserves it
+            let mut held = Some((FocusDir::Down, t0, t0));
+            reconcile_held_slot_with_devices(&mut held, Some(FocusDir::Down), t0);
+            assert!(held.is_some());
+            reconcile_held_slot_with_devices(&mut held, None, t0);
+            assert!(held.is_none());
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub use linux_evdev::GamepadPoller;
 
 #[cfg(not(target_os = "linux"))]
+#[derive(Default)]
 pub struct GamepadPoller;
 
 #[cfg(not(target_os = "linux"))]
