@@ -66,24 +66,30 @@ impl VerifyIndex {
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed creating verify index dir: {e}"))?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating verify index dir: {e}"))?;
+            }
         }
         let json = serde_json::to_string(self)
             .map_err(|e| format!("failed serializing verify index: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        {
+        let (mut f, tmp) = crate::patch::create_exclusive_patch_temp_file(path)?;
+        let res = (|| -> Result<(), String> {
             use std::io::Write as _;
-            let mut f = File::create(&tmp)
-                .map_err(|e| format!("failed creating verify index {}: {e}", tmp.display()))?;
             f.write_all(json.as_bytes())
                 .map_err(|e| format!("failed writing verify index {}: {e}", tmp.display()))?;
-            let _ = f.sync_all();
+            f.sync_all()
+                .map_err(|e| format!("failed syncing verify index {}: {e}", tmp.display()))?;
+            drop(f);
+            fs::rename(&tmp, path)
+                .map_err(|e| format!("failed committing verify index {}: {e}", path.display()))?;
+            crate::patch::sync_parent_dir(path);
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("failed committing verify index {}: {e}", path.display()))?;
-        crate::patch::sync_parent_dir(path);
-        Ok(())
+        res
     }
 
     pub fn record_known_file(&mut self, rel_path: &str, full_path: &Path, md5_upper: String) {
@@ -141,7 +147,7 @@ pub fn normalize_rel_path(raw: &str) -> String {
         .to_string()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct StatSnapshot {
     dev: u64,
     ino: u64,
@@ -150,6 +156,20 @@ struct StatSnapshot {
     mtime_nsec: i64,
     ctime_sec: i64,
     ctime_nsec: i64,
+}
+
+impl StatSnapshot {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
 }
 
 pub fn is_safe_manifest_rel_path(raw: &str) -> bool {
@@ -230,21 +250,14 @@ pub fn verify_manifest_files(
             continue;
         }
 
-        let snap = StatSnapshot {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: actual_size,
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime_sec: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-        };
+        let snap = StatSnapshot::from_metadata(&meta);
 
         if mode == VerifyMode::Fast {
             if let Some(cached) = index.entries.get(&rel) {
-                let ctime_matches = (cached.ctime_sec == 0 && cached.ctime_nsec == 0)
-                    || (cached.ctime_sec == snap.ctime_sec
-                        && cached.ctime_nsec == snap.ctime_nsec);
+                let has_valid_ctime = cached.ctime_sec != 0 || cached.ctime_nsec != 0;
+                let ctime_matches = has_valid_ctime
+                    && cached.ctime_sec == snap.ctime_sec
+                    && cached.ctime_nsec == snap.ctime_nsec;
                 if cached.dev == snap.dev
                     && cached.ino == snap.ino
                     && cached.size == snap.size
@@ -287,20 +300,20 @@ pub fn verify_manifest_files(
 
         if workers == 1 {
             let mut buf = vec![0u8; buf_bytes];
-            for (entry, full_path, st) in hash_queue {
-                match compute_file_md5_upper(&full_path, &mut buf) {
-                    Ok(actual_md5) => {
-                        bytes_hashed += st.size;
+            for (entry, full_path, _pre_st) in hash_queue {
+                match hash_open_file_with_consistent_stat(&full_path, entry.size, &mut buf) {
+                    Ok((actual_md5, verified_st)) => {
+                        bytes_hashed += verified_st.size;
                         index.entries.insert(
                             entry.rel_path.clone(),
                             CachedFileFingerprint {
-                                dev: st.dev,
-                                ino: st.ino,
-                                size: st.size,
-                                mtime_sec: st.mtime_sec,
-                                mtime_nsec: st.mtime_nsec,
-                                ctime_sec: st.ctime_sec,
-                                ctime_nsec: st.ctime_nsec,
+                                dev: verified_st.dev,
+                                ino: verified_st.ino,
+                                size: verified_st.size,
+                                mtime_sec: verified_st.mtime_sec,
+                                mtime_nsec: verified_st.mtime_nsec,
+                                ctime_sec: verified_st.ctime_sec,
+                                ctime_nsec: verified_st.ctime_nsec,
                                 md5_upper: actual_md5.clone(),
                             },
                         );
@@ -314,9 +327,9 @@ pub fn verify_manifest_files(
                             });
                         }
                     }
-                    Err(err) => issues.push(FileVerifyIssue {
+                    Err(kind) => issues.push(FileVerifyIssue {
                         rel_path: entry.rel_path,
-                        kind: FileIssueKind::IoError(err),
+                        kind,
                     }),
                 }
             }
@@ -332,12 +345,14 @@ pub fn verify_manifest_files(
                         let mut buf = vec![0u8; buf_bytes];
                         loop {
                             let next = q.lock().ok().and_then(|mut g| g.next());
-                            let Some((entry, full_path, st)) = next else {
+                            let Some((entry, full_path, _pre_st)) = next else {
                                 break;
                             };
-                            let outcome = compute_file_md5_upper(&full_path, &mut buf);
+                            let outcome = hash_open_file_with_consistent_stat(
+                                &full_path, entry.size, &mut buf,
+                            );
                             if let Ok(mut out) = r.lock() {
-                                out.push((entry, st, outcome));
+                                out.push((entry, outcome));
                             }
                         }
                     });
@@ -349,20 +364,20 @@ pub fn verify_manifest_files(
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
             collected.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
-            for (entry, st, outcome) in collected {
+            for (entry, outcome) in collected {
                 match outcome {
-                    Ok(actual_md5) => {
-                        bytes_hashed += st.size;
+                    Ok((actual_md5, verified_st)) => {
+                        bytes_hashed += verified_st.size;
                         index.entries.insert(
                             entry.rel_path.clone(),
                             CachedFileFingerprint {
-                                dev: st.dev,
-                                ino: st.ino,
-                                size: st.size,
-                                mtime_sec: st.mtime_sec,
-                                mtime_nsec: st.mtime_nsec,
-                                ctime_sec: st.ctime_sec,
-                                ctime_nsec: st.ctime_nsec,
+                                dev: verified_st.dev,
+                                ino: verified_st.ino,
+                                size: verified_st.size,
+                                mtime_sec: verified_st.mtime_sec,
+                                mtime_nsec: verified_st.mtime_nsec,
+                                ctime_sec: verified_st.ctime_sec,
+                                ctime_nsec: verified_st.ctime_nsec,
                                 md5_upper: actual_md5.clone(),
                             },
                         );
@@ -376,9 +391,9 @@ pub fn verify_manifest_files(
                             });
                         }
                     }
-                    Err(err) => issues.push(FileVerifyIssue {
+                    Err(kind) => issues.push(FileVerifyIssue {
                         rel_path: entry.rel_path,
-                        kind: FileIssueKind::IoError(err),
+                        kind,
                     }),
                 }
             }
@@ -392,6 +407,65 @@ pub fn verify_manifest_files(
         bytes_hashed,
         issues,
     }
+}
+
+fn hash_open_file_with_consistent_stat(
+    path: &Path,
+    expected_size: u64,
+    buf: &mut [u8],
+) -> Result<(String, StatSnapshot), FileIssueKind> {
+    let mut f = File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            FileIssueKind::Missing
+        } else {
+            FileIssueKind::IoError(format!("failed opening {}: {e}", path.display()))
+        }
+    })?;
+    let meta_before = f
+        .metadata()
+        .map_err(|e| FileIssueKind::IoError(format!("failed fstat on {}: {e}", path.display())))?;
+    if !meta_before.is_file() {
+        return Err(FileIssueKind::Missing);
+    }
+    if meta_before.len() != expected_size {
+        return Err(FileIssueKind::SizeMismatch {
+            expected: expected_size,
+            actual: meta_before.len(),
+        });
+    }
+    let snap_before = StatSnapshot::from_metadata(&meta_before);
+    advise_sequential_file(&f);
+
+    let mut hasher = Md5Hasher::new();
+    let mut bytes_read = 0u64;
+    loop {
+        let n = f
+            .read(buf)
+            .map_err(|e| FileIssueKind::IoError(format!("failed reading {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        bytes_read += n as u64;
+    }
+
+    let meta_after = f
+        .metadata()
+        .map_err(|e| FileIssueKind::IoError(format!("failed post-hash fstat on {}: {e}", path.display())))?;
+    let snap_after = StatSnapshot::from_metadata(&meta_after);
+    if snap_before != snap_after || bytes_read != snap_after.size {
+        return Err(FileIssueKind::IoError(format!(
+            "file {} changed concurrently while computing MD5",
+            path.display()
+        )));
+    }
+    if bytes_read != expected_size {
+        return Err(FileIssueKind::SizeMismatch {
+            expected: expected_size,
+            actual: bytes_read,
+        });
+    }
+    Ok((hasher.finalize_upper_hex(), snap_after))
 }
 
 pub fn compute_file_md5_upper(path: &Path, buf: &mut [u8]) -> Result<String, String> {
@@ -528,6 +602,65 @@ mod tests {
         }
 
         let _ = fs::remove_file(&outside_file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_zero_ctime_entries_never_bypass_fast_verify_and_upgrade_on_rehash() {
+        let dir = std::env::temp_dir().join(format!(
+            "sharlayan-verify-ctime0-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("game")).unwrap();
+        let fpath = dir.join("game/legacy.dat");
+        fs::write(&fpath, b"GOOD_BYTES").unwrap();
+
+        let good_md5 = Md5Hasher::digest_upper_hex(b"GOOD_BYTES");
+        let manifest = vec![ManifestFileEntry {
+            rel_path: "game/legacy.dat".into(),
+            size: 10,
+            md5_upper: good_md5.clone(),
+        }];
+        let policy = IoSchedulePolicy::from_storage_kind(
+            crate::storage::StorageKind::NvmeSsd,
+            &dir,
+            2,
+        );
+        let mut idx = VerifyIndex::default();
+        let rep0 = verify_manifest_files(&dir, &manifest, VerifyMode::Fast, &policy, &mut idx);
+        assert!(rep0.is_clean());
+        assert_eq!(rep0.hashed_files, 1);
+
+        // Simulate legacy index entry with `ctime_sec = 0, ctime_nsec = 0` + same-size tampering with restored mtime!
+        let orig_entry = idx.entries.get("game/legacy.dat").unwrap().clone();
+        idx.entries.get_mut("game/legacy.dat").unwrap().ctime_sec = 0;
+        idx.entries.get_mut("game/legacy.dat").unwrap().ctime_nsec = 0;
+
+        fs::write(&fpath, b"EVIL_BYTES").unwrap();
+        unsafe {
+            let c_p = std::ffi::CString::new(fpath.to_str().unwrap()).unwrap();
+            let times = [
+                libc::timespec {
+                    tv_sec: orig_entry.mtime_sec,
+                    tv_nsec: orig_entry.mtime_nsec,
+                },
+                libc::timespec {
+                    tv_sec: orig_entry.mtime_sec,
+                    tv_nsec: orig_entry.mtime_nsec,
+                },
+            ];
+            let _ = libc::utimensat(libc::AT_FDCWD, c_p.as_ptr(), times.as_ptr(), 0);
+        }
+
+        let rep_legacy = verify_manifest_files(&dir, &manifest, VerifyMode::Fast, &policy, &mut idx);
+        assert_eq!(
+            rep_legacy.matched_via_stat_cache, 0,
+            "ctime=0 entry must miss stat cache and force re-hash"
+        );
+        assert_eq!(rep_legacy.issues.len(), 1);
+        assert!(idx.entries["game/legacy.dat"].ctime_sec != 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

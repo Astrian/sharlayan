@@ -4,9 +4,28 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_sibling_tmp_path(target: &Path) -> PathBuf {
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut name = std::ffi::OsString::from(".");
+    if let Some(fname) = target.file_name() {
+        name.push(fname);
+    } else {
+        name.push("config");
+    }
+    name.push(format!(".{pid}.{seq}.sharlayan.tmp"));
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
 
 /// Handheld button prompt glyph theme (`个性化 -> 手柄按键提示`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,11 +141,36 @@ impl LauncherConfig {
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("failed to create config dir: {e}"))?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create config dir: {e}"))?;
+            }
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize config: {e}"))?;
-        fs::write(path, body).map_err(|e| format!("failed to write config: {e}"))
+        let tmp_path = unique_sibling_tmp_path(path);
+        let _ = fs::remove_file(&tmp_path);
+        let write_res = (|| -> Result<(), String> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| format!("failed to create temp config: {e}"))?;
+            file.write_all(body.as_bytes())
+                .map_err(|e| format!("failed to write temp config: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("failed to sync temp config: {e}"))?;
+            drop(file);
+            fs::rename(&tmp_path, path)
+                .map_err(|e| format!("failed to commit config atomically: {e}"))?;
+            crate::patch::sync_parent_dir(path);
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_res
     }
 }
 
@@ -175,26 +219,39 @@ impl SavedAuthSession {
 
     pub fn save_private(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("failed to create session dir: {e}"))?;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create session dir: {e}"))?;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         let mut body = serde_json::to_string(self)
             .map_err(|e| format!("failed to serialize session: {e}"))?;
+        let tmp_path = unique_sibling_tmp_path(path);
+        let _ = fs::remove_file(&tmp_path);
         let res = (|| -> Result<(), String> {
             let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .write(true)
                 .mode(0o600)
-                .open(path)
-                .map_err(|e| format!("failed to open private session file: {e}"))?;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                .open(&tmp_path)
+                .map_err(|e| format!("failed to open private session temp file: {e}"))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed to enforce 0600 on private session temp file: {e}"))?;
             file.write_all(body.as_bytes())
                 .map_err(|e| format!("failed to write private session file: {e}"))?;
             file.sync_all()
-                .map_err(|e| format!("failed to sync private session file: {e}"))
+                .map_err(|e| format!("failed to sync private session file: {e}"))?;
+            drop(file);
+            fs::rename(&tmp_path, path)
+                .map_err(|e| format!("failed to commit private session file: {e}"))?;
+            crate::patch::sync_parent_dir(path);
+            Ok(())
         })();
         body.zeroize();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
         res
     }
 

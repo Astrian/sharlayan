@@ -503,9 +503,11 @@ pub fn parse_binary_vdf(bytes: &[u8]) -> Result<VdfMap, String> {
     Ok(parse_binary_vdf_doc(bytes)?.entries)
 }
 
+const MAX_VDF_RECURSION_DEPTH: usize = 32;
+
 pub fn parse_binary_vdf_doc(bytes: &[u8]) -> Result<BinaryVdfDoc, String> {
     let mut pos = 0usize;
-    let (entries, first_root_end) = parse_vdf_map_until(bytes, &mut pos, false)?;
+    let (entries, first_root_end) = parse_vdf_map_until(bytes, &mut pos, false, 0)?;
     let mut root_trailing_end_markers = Vec::new();
     if let Some(end_b) = first_root_end {
         root_trailing_end_markers.push(end_b);
@@ -531,7 +533,13 @@ fn parse_vdf_map_until(
     bytes: &[u8],
     pos: &mut usize,
     expect_end_marker: bool,
+    depth: usize,
 ) -> Result<(VdfMap, Option<u8>), String> {
+    if depth > MAX_VDF_RECURSION_DEPTH {
+        return Err(format!(
+            "binary VDF exceeds maximum nesting depth ({MAX_VDF_RECURSION_DEPTH})"
+        ));
+    }
     let mut map = Vec::new();
     while *pos < bytes.len() {
         let tag = bytes[*pos];
@@ -542,7 +550,7 @@ fn parse_vdf_map_until(
         let key = read_c_bytes(bytes, pos)?;
         let val = match tag {
             VDF_TYPE_MAP => {
-                let (sub, end_opt) = parse_vdf_map_until(bytes, pos, true)?;
+                let (sub, end_opt) = parse_vdf_map_until(bytes, pos, true, depth + 1)?;
                 VdfValue::Map {
                     entries: sub,
                     end_tag: end_opt.unwrap_or(VDF_END_MAP),
@@ -1103,5 +1111,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_excessively_nested_binary_vdf_without_stack_overflow() {
+        let mut deeply_nested = Vec::with_capacity(256);
+        for _ in 0..80 {
+            deeply_nested.push(VDF_TYPE_MAP);
+            deeply_nested.extend_from_slice(b"m\0");
+        }
+        deeply_nested.extend(std::iter::repeat_n(VDF_END_MAP, 81));
+        let err = parse_binary_vdf_doc(&deeply_nested).unwrap_err();
+        assert!(
+            err.contains("maximum nesting depth"),
+            "unexpected error: {err}"
+        );
     }
 }

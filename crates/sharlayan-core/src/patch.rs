@@ -10,11 +10,16 @@
 //! ```
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::md5::{advise_sequential_file, Md5Hasher};
+
+static PATCH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const VCDIFF_MAGIC: [u8; 4] = [0xD6, 0xC3, 0xC4, 0x00];
 
@@ -109,17 +114,15 @@ pub fn apply_xdelta3_file_1read3compute_with_retention<D: Read, F: FnMut(u64)>(
     advise_sequential_file(&old_file);
 
     if let Some(parent) = target_file_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating target directory {}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("failed creating target directory {}: {e}", parent.display())
+            })?;
+        }
     }
 
-    let tmp_path = temp_patch_path_for(target_file_path);
-    let tmp_file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp_path)
-        .map_err(|e| format!("failed creating staging file {}: {e}", tmp_path.display()))?;
+    let existing_perms = fs::metadata(target_file_path).ok().map(|m| m.permissions());
+    let (tmp_file, tmp_path) = create_exclusive_patch_temp_file(target_file_path)?;
 
     let outcome = (|| -> Result<PatchApplyStats, String> {
         let mut source = SequentialHashingSource::new(
@@ -162,6 +165,9 @@ pub fn apply_xdelta3_file_1read3compute_with_retention<D: Read, F: FnMut(u64)>(
         let inner_file = buf_writer
             .into_inner()
             .map_err(|e| format!("failed flushing staged target {}: {e}", tmp_path.display()))?;
+        if let Some(perms) = existing_perms {
+            let _ = inner_file.set_permissions(perms);
+        }
         inner_file
             .sync_all()
             .map_err(|e| format!("failed fsync on staged target {}: {e}", tmp_path.display()))?;
@@ -219,16 +225,14 @@ pub fn write_verified_new_file_with_hook<R: Read, F: FnMut(u64)>(
 ) -> Result<(String, u64), String> {
     let buf_cap = stream_buffer_bytes.max(64 * 1024);
     if let Some(parent) = target_file_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating target directory {}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("failed creating target directory {}: {e}", parent.display())
+            })?;
+        }
     }
-    let tmp_path = temp_patch_path_for(target_file_path);
-    let tmp_file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp_path)
-        .map_err(|e| format!("failed creating temp file {}: {e}", tmp_path.display()))?;
+    let existing_perms = fs::metadata(target_file_path).ok().map(|m| m.permissions());
+    let (tmp_file, tmp_path) = create_exclusive_patch_temp_file(target_file_path)?;
 
     let res = (|| -> Result<(String, u64), String> {
         let mut writer = HashingTargetWriter::new(BufWriter::with_capacity(buf_cap, tmp_file));
@@ -266,6 +270,9 @@ pub fn write_verified_new_file_with_hook<R: Read, F: FnMut(u64)>(
         let inner = buf_writer
             .into_inner()
             .map_err(|e| format!("flush error on {}: {e}", tmp_path.display()))?;
+        if let Some(perms) = existing_perms {
+            let _ = inner.set_permissions(perms);
+        }
         inner
             .sync_all()
             .map_err(|e| format!("fsync error on {}: {e}", tmp_path.display()))?;
@@ -286,18 +293,71 @@ pub fn write_verified_new_file_with_hook<R: Read, F: FnMut(u64)>(
 /// are persisted to storage media in crash-safe commit order.
 pub fn sync_parent_dir(target: &Path) {
     if let Some(parent) = target.parent() {
-        if let Ok(dir) = File::open(parent) {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir) = File::open(dir_path) {
             let _ = dir.sync_all();
         }
     }
 }
 
 pub fn temp_patch_path_for(target: &Path) -> PathBuf {
-    let fname = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("patch");
-    target.with_file_name(format!(".{fname}.sharlayan.tmp"))
+    let mut name = OsString::from(".");
+    if let Some(fname) = target.file_name() {
+        name.push(fname);
+    } else {
+        name.push("patch");
+    }
+    name.push(".sharlayan.tmp");
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// Creates a unique per-invocation temporary file (`O_CREAT | O_EXCL`) in `target`'s directory
+/// so concurrent writers or stale symlinks can never interleave or clobber inodes.
+pub fn create_exclusive_patch_temp_file(target: &Path) -> Result<(File, PathBuf), String> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    for attempt in 0..32u32 {
+        let seq = PATCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        if let Some(fname) = target.file_name() {
+            name.push(fname);
+        } else {
+            name.push("patch");
+        }
+        name.push(format!(".{pid}.{seq}.{nanos:08x}.{attempt}.sharlayan.tmp"));
+        let candidate = match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(&name),
+            _ => PathBuf::from(&name),
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed creating exclusive staging file {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "exhausted retries creating exclusive staging file for {}",
+        target.display()
+    ))
 }
 
 /// Pure in-memory / generic stream VCDIFF decoder exposed for unit tests and embedded deltas.
@@ -971,10 +1031,10 @@ fn read_varint_u64_reader<R: Read>(r: &mut R) -> Result<u64, String> {
     for _ in 0..10 {
         let b = read_u8_reader(r)?
             .ok_or_else(|| "unexpected EOF in VCDIFF varint".to_string())?;
-        acc = acc
-            .checked_shl(7)
-            .and_then(|v| v.checked_add((b & 0x7F) as u64))
-            .ok_or_else(|| "VCDIFF varint overflow".to_string())?;
+        if acc > (u64::MAX >> 7) {
+            return Err("VCDIFF varint overflow".to_string());
+        }
+        acc = (acc << 7) | ((b & 0x7F) as u64);
         if b & 0x80 == 0 {
             return Ok(acc);
         }
@@ -985,7 +1045,7 @@ fn read_varint_u64_reader<R: Read>(r: &mut R) -> Result<u64, String> {
 fn skip_exact<R: Read>(r: &mut R, mut n: u64) -> Result<(), String> {
     let mut scratch = [0u8; 4096];
     while n > 0 {
-        let to_read = (n as usize).min(scratch.len());
+        let to_read = n.min(scratch.len() as u64) as usize;
         let got = r
             .read(&mut scratch[..to_read])
             .map_err(|e| format!("failed skipping VCDIFF app header: {e}"))?;
@@ -1011,10 +1071,10 @@ fn read_varint_usize_slice(s: &mut &[u8]) -> Result<usize, String> {
     let mut acc = 0usize;
     for _ in 0..10 {
         let b = read_u8_slice(s)?;
-        acc = acc
-            .checked_shl(7)
-            .and_then(|v| v.checked_add((b & 0x7F) as usize))
-            .ok_or_else(|| "VCDIFF slice varint overflow".to_string())?;
+        if acc > (usize::MAX >> 7) {
+            return Err("VCDIFF slice varint overflow".to_string());
+        }
+        acc = (acc << 7) | ((b & 0x7F) as usize);
         if b & 0x80 == 0 {
             return Ok(acc);
         }
@@ -1563,5 +1623,71 @@ mod tests {
             err2.contains("exceeds remaining target window capacity"),
             "unexpected error: {err2}"
         );
+
+        // 3. 10-byte overflowing VCDIFF varint (`2^64 + 1`) must return overflow error instead of wrapping to 1!
+        let overflow_varint = [0x82u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+        let mut cursor = io::Cursor::new(&overflow_varint[..]);
+        assert!(
+            read_varint_u64_reader(&mut cursor)
+                .unwrap_err()
+                .contains("overflow")
+        );
+        let mut slice_ref: &[u8] = &overflow_varint;
+        assert!(
+            read_varint_usize_slice(&mut slice_ref)
+                .unwrap_err()
+                .contains("overflow")
+        );
+    }
+
+    #[test]
+    fn concurrent_same_target_atomic_writes_never_interleave_or_leak_tmp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "sharlayan-concurrent-patch-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("0a0000.win32.dat0");
+
+        let payload_a = vec![b'A'; 512 * 1024];
+        let payload_b = vec![b'B'; 512 * 1024];
+        let md5_a = Md5Hasher::digest_upper_hex(&payload_a);
+        let md5_b = Md5Hasher::digest_upper_hex(&payload_b);
+
+        std::thread::scope(|s| {
+            for round in 0..8 {
+                let t1 = target.clone();
+                let t2 = target.clone();
+                let pa = &payload_a;
+                let pb = &payload_b;
+                let ma = md5_a.as_str();
+                let mb = md5_b.as_str();
+                let h1 = s.spawn(move || {
+                    write_verified_new_file(io::Cursor::new(pa), &t1, Some(ma), 64 * 1024).unwrap();
+                    let _ = round;
+                });
+                let h2 = s.spawn(move || {
+                    write_verified_new_file(io::Cursor::new(pb), &t2, Some(mb), 64 * 1024).unwrap();
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+
+                let committed = fs::read(&target).unwrap();
+                let committed_md5 = Md5Hasher::digest_upper_hex(&committed);
+                assert!(
+                    committed_md5 == md5_a || committed_md5 == md5_b,
+                    "concurrent writes produced interleaved corrupted target!"
+                );
+            }
+        });
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["0a0000.win32.dat0".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
