@@ -37,11 +37,12 @@
 
 - **主 CDN 地址**：
   `https://v3launcher.jijiagames.com/v3launcher/server/100001900/8847/server.json`
-- **备用流量域名规则**（见 `NewVersionCenter.ini`）：
-  `v3launcher.jijiagames.com` -> `v3launchertraffic1.jijiagames.com`
-  `ff.autopatch.sdo.com` -> `fftraffic1.jijiagames.com`
+- **备用流量域名规则**（见 `NewVersionCenter.ini`，仅对 URL Host 段精确替换，主域名连接、读取或解析失败时自动回退）：
+  - `v3launcher.jijiagames.com` -> `v3launchertraffic1.jijiagames.com`
+  - `ff.autopatch.sdo.com` -> `fftraffic1.jijiagames.com`
+  - `ff14.jijiagames.com` -> `ff14traffic1.jijiagames.com`
 
-返回 JSON 结构中 `data.areaInfos[].subArea[]` 包含国服四大区实时开放状态与启动参数字典 `meta`（序列化 JSON 字符串）：
+返回 JSON 结构中 `data.areaInfos[].subArea[]` 包含国服四大区实时开放状态（`id` 兼容字符串与整数类型，开放态优先读取 `open`，缺失时兼容 `state` 字段，`1` 表示开放）与启动参数字典 `meta`（序列化 JSON 字符串，值兼容字符串与数字/布尔标量）：
 
 | 大区名称 | `subArea.id` / `AreaID` | `Dev.LobbyHost01` | `Dev.LobbyPort01` | `Dev.GMServerHost` | `Dev.SaveDataBankHost` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -87,7 +88,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   `https://v3launcher.jijiagames.com/v3launcher/build/ver2data/100001900/8847/-1/ver2.dat`
 - **格式**：UTF-8 明文 JSON：
   - `baseUrl` / `backupBaseUrl`：`https://ff14.jijiagames.com/v3client/build/100001900/8847/diff`
-  - `areas[0]`：定义当前允许的最低可增量更新版本 `min`（如 `0.0.0.19`）、当前必须达到的正式版本 `must`（如 `0.0.0.30`）、最大版本 `max`、后台预下载目标版本 `back`。
+  - `areas[0]`：定义当前允许的最低可增量更新版本 `min`（如 `0.0.0.19`）、当前必须达到的正式版本 `must`（如 `0.0.0.30`）、最大版本 `max`、后台预下载目标版本 `back`（Sharlayan 仅解析保留该字段以兼容结构，不执行后台静默预下载，更新目标严格对齐 `must`）。
   - `packages[]`：有向图形式的补丁包边列表（支持跳版本合并包，如 `0.0.0.9 -> 0.0.0.11`）：
     - `from`：起始版本
     - `to`：目标版本
@@ -118,9 +119,9 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 
 直接裸连 `ff14.jijiagames.com/v3client/...` 下载 `FileList.dat`、增量 `.zip` 或单文件修复资源会返回 `HTTP 403`。`NewVersionCenter.dll` 的鉴权流程如下：
 
-1. 拉取控制配置：`https://downloader.dorado.sdo.com/v3launcher/100001900/v3ctrl.xml`（GBK XML 声明，正文为十六进制密文）。
-2. 使用 `NewVersionCenter.dll` 内置的 1024-bit RSA 公钥（`e = 65537`，PKCS#1 v1.5 Type-1 公钥解封）还原 `<game gameid="100001900">` 下的 `<client><md5key>`、`<server-let><md5key>` 与 `<referer><value2>`：
-   - 拼接鉴权盐值：`cdn_key = client_md5key[..16] + server_let_md5key[len-16..]`（严禁写入日志或版本库）。
+1. 拉取控制配置：`https://downloader.dorado.sdo.com/v3launcher/100001900/v3ctrl.xml`（GBK XML 声明，正文为十六进制密文；前置壳鉴权配置对应 `CN_LAUNCHER_SHELL_AUTH_ID = 791000827`）。
+2. 使用 `NewVersionCenter.dll` 内置的 1024-bit RSA 公钥（`e = 65537`，PKCS#1 v1.5 Type-1 公钥解封）还原精确属性匹配 `<game gameid="100001900">`（或 `791000827`）块下的 `<client><md5key>`、`<server-let><md5key>` 与 `<referer><value2>`：
+   - 校验两段 `md5key` 均为纯 ASCII 且长度 `>= 16` 后按字节拼接鉴权盐值：`cdn_key = client_md5key[..16] + server_let_md5key[len-16..]`（内存 `Zeroizing` 保护，严禁写入日志或版本库）。
 3. 按 `<iplist type="...">` 对目标 `<origin><url_path>` 进行网宿 CDN 时间戳签名并附带 `Referer` 请求头：
    - **Type 2（当前国服启用）**：`hex_ts = lower_hex(unix_epoch_sec)`，`sig = lower_hex(MD5(cdn_key + url_path + hex_ts))`，签名 URL 为 `<origin>/<sig>/<hex_ts><url_path>`。
    - **Type 1（备用格式）**：`ym_ts = UTC+8 "%Y%m%d%H%M"`，`sig = lower_hex(MD5(cdn_key + ym_ts + url_path))`，签名 URL 为 `<origin>/<ym_ts>/<sig><url_path>`。
@@ -157,7 +158,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 在拉起 `ffxiv_dx11.exe` 前，启动器需完成会话准备（对应官方 `LoginGame("100001900", "", "sdo\\sdologin", metaAreaId)`），确保 COM 服务端持有当前账号针对目标 `AreaID` 的有效 `token` 与 `sndaID`。
 
 - **瞬态桥接生命周期与冷启动超时（真机实测约束）**：
-  - `SdoComBridge.exe` 通过 `0600` 权限临时文件接收 `(ticket, snda_id, area_id)`，完成 `CoRegisterClassObject` 注册后**立即删除交接文件**并写入就绪状态，待游戏读取完凭据或空闲超时后自动退出，不在后台常驻。
+  - 宿主确保 `C:\FF14Compat` 目录权限收敛为 `0700`（拒绝符号链接并在启动前自动清扫并覆写残留孤儿 `handoff-*.dat`）。`SdoComBridge.exe` 通过该目录下 `0600` 权限临时文件接收两行凭据载荷 `ticket\nsnda_id`，读取进内存后在 `CoRegisterClassObject` 就绪前**立即全零覆写并 `unlink` 删除交接文件**；待游戏调用 `SDOLGetModule` 取走凭据（宿主据此记录 `LaunchOutcome.handoff_confirmed`）或 `60` 秒空闲超时后自动退出并回收子进程，不在后台常驻。
   - 在外置 MicroSD 卡首次冷启动 `SteamLinuxRuntime_4`（`pressure-vessel` 容器解压挂载）+ Proton `wineserver` 时，初始化耗时可能超过 30 秒，因此宿主等待 `SdoComBridge.exe` 就绪的超时阈值需设为 **`90` 秒**。
 
 ### 4.2 Wine / Proton 跨位数 COM 编组缺陷（5003 错误根因与无侵入修复）
@@ -179,13 +180,13 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 
 1. **官方叨鱼扫码登录**：
    - `getCodeKey.json` 获取二维码 PNG 图像与 `codeKey` Cookie；
-   - 轮询 `codeKeyLogin.json`（`nextAction=210` 或 `isScanned=1` 表示已扫码待确认，`return_code=0 && nextAction=0` 换取单次登录 `ticket`、`sndaId` 与持久化 `CASTGC`/`tgt`）。
+   - 轮询 `codeKeyLogin.json`：优先提取响应中携带的非空单次登录 `ticket` 或持久化 `CASTGC`/`tgt`（防止终态响应同时附带 `nextAction=210` 时误丢弃不可复用的单次票据）；若尚未下发票据且 `nextAction=210` 或 `isScanned=1` 则标记为已扫码待确认，`return_code=0 && nextAction=0` 完成换票。
 2. **叨鱼一键推送登录（Push Login）**：
    - `getPushMessageStatus.json` 预检目标账号是否安装绑定叨鱼且开启一键登录通知（`appInstallStatus`、`pushMessageSwitchStatus`、`blackListStatus`）；
    - `sendPushMessage.json` 触发手机推送并返回 `pushMsgSessionKey` 与登录确认码 `pushMsgSerialNum`；
    - 携带 `Cookie: CAS_PUSHMSG_SESSIONKEY=<key>` 轮询 `pushMessageLogin.json`，若用户手动切换或返回则调用 `cancelPushMessage.json` 取消推送。
 3. **6 位叨鱼动态密码登录**：
-   - 将手机叨鱼 App 展示的 6 位字母/数字动态密码去空白并转为大写，携带申请到的 `guid` 调用 `staticLogin.json`；若返回 `nextAction != 0`，在同一 `guid` 上自动串联 `dynamicLogin.json` (`loginType=2`) 完成校验。
+   - 必须提供非空通行证账号 `inputUserId`（缺失账号直接本地报错拒绝请求）；将手机叨鱼 App 展示的 6 位字母/数字动态密码去空白并转为大写，携带申请到的 `guid` 调用 `staticLogin.json`，若返回 `nextAction != 0`，在同一 `guid` 上自动串联 `dynamicLogin.json` (`loginType=2`) 完成校验。
 4. **静态密码登录与额外安全验证报错拦截**：
    - 提交 `(inputUserId, password, guid)` 至 `staticLogin.json`；
    - 当账号开启登录保护、触发异地风控或需短信/滑块额外校验（返回 `return_code=0 && nextAction != 0` 或风控错误码）时，Sharlayan **不跟进短信 OTP 二次验证**，直接返回 `NeedSecondaryOtp` 并在掌机端及手机网页端统一展示「无法登录」引导页，提示玩家改用叨鱼 App 扫码或 6 位动态密码。
@@ -198,11 +199,12 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 
 ### 5.1 配对 URL 与密钥派生
 
-- **配对二维码 URL**：`http://<lan_ipv4>:<ephemeral_port>/pair/<pair_token>#spk=<server_pk_b64url>`
+- **配对二维码 URL**：`http://<lan_ipv4>:<ephemeral_port>/pair/<pair_token>#spk=<server_pk_b64url>&bh=<bundle_sha256_b64url>`
   - `pair_token`：`16` 字节 CSPRNG 随机值（`32` 位小写十六进制）。
   - `spk`：服务端临时 `X25519` 公钥（`32` 字节，无填充 `Base64URL`），置于 `#` Fragment 内防止明文出现在 HTTP 请求行。
+  - `bh`：掌机启动时校验固化的前端静态资源包总 `SHA-256`（`32` 字节无填充 `Base64URL`，由 `dist/sha256sums.txt` 派生并可与编译期 `SHARLAYAN_LAN_DIST_SHA256` 比对），前端在 `/api/handshake` 响应中核对 `bundleHash` 一致性。
 - **密钥与 4 位 SAS 派生（双端一致）**：
-  - `shared = X25519(my_sk, peer_pk)`（全零共享密钥必须拒绝）。
+  - `shared = X25519(my_sk, peer_pk)`（全零低阶共享密钥在主客户端与内置兜底单页中均必须强制拒绝）。
   - `HKDF-SHA256` 盐值 `salt = UTF8(pair_token)`，输入密钥材料 `ikm = shared`：
     - 会话加密密钥 `K_enc`（`32` 字节）：`info = "sharlayan-lan-v2-enc" || client_pk(32B) || server_pk(32B)`。
     - 安全确认码 `SAS`（`4` 位十进制 `"0000".."9999"`）：`info = "sharlayan-lan-v2-sas" || client_pk(32B) || server_pk(32B)`，取前 `4` 字节大端无符号整数 `u32_be % 10000` 左侧补零。
@@ -211,10 +213,10 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 
 | 方法与路径 | 请求体 | 响应体 | 状态码说明 |
 | :--- | :--- | :--- | :--- |
-| `GET /pair/<token>` | — | 前端入口 `index.html`（或内置兜底 HTML） | 无效 `token` 统一返回 `403 Forbidden` |
-| `GET /pair/<token>/api/meta` | — | `{"ok":true,"protocol":"v2","ttlSeconds":180,"serverPublicKey":"..."}` | 用于查询剩余有效期及网络断连探活 |
-| `POST /pair/<token>/api/handshake` | `{"clientPublicKey":"<b64url>"}` | `{"ok":true,"serverPublicKey":"<b64url>","ttlSeconds":178}` | 首个客户端锁定会话；其他公钥再次握手返回 `409 Conflict` |
-| `POST /pair/<token>/api/action` | `V2CipherFrame` | `V2CipherFrame` | 未握手或未确认 SAS 返回 `403`；已完成返回 `410 Gone`；Tag 校验失败返回 `400` |
+| `GET /pair/<token>` | — | 前端入口 `index.html`（含 SHA-384 SRI，或内置兜底 HTML） | 无效 `token` 返回 `403`；读请求超过 `5s` 总限期返回 `408`；超 `16` 并发返回 `503` |
+| `GET /pair/<token>/api/meta` | — | `{"ok":true,"protocol":"v2","ttlSeconds":180,"serverPublicKey":"...","bundleHash":"..."}` | 用于查询剩余有效期、静态包哈希及网络断连探活 |
+| `POST /pair/<token>/api/handshake` | `{"clientPublicKey":"<b64url>"}` | `{"ok":true,"serverPublicKey":"<b64url>","bundleHash":"...","ttlSeconds":178}` | 首个客户端锁定会话；其他公钥再次握手返回 `409 Conflict` |
+| `POST /pair/<token>/api/action` | `V2CipherFrame` | `V2CipherFrame` | 未握手或未确认 SAS 返回 `403`；已完成返回 `410 Gone`；Tag 校验失败或 Nonce 重放返回 `400` |
 
 - **`V2CipherFrame` 电文结构**：
   ```json
@@ -240,6 +242,14 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   - `{"type": "need_secondary_otp", "accountMasked": "...", "prompt": "..."}`
   - `{"type": "retry_error", "message": "..."}`（表单级可重试错误）
   - `{"type": "authenticated", "accountMasked": "..."}`（认证完成，响应刷出后服务端立即关闭临时监听端口）
+
+### 5.4 安全威胁模型与残余风险声明
+
+- **受保护边界**：双向 `X25519 + HKDF-SHA256 + ChaCha20-Poly1305` + `#spk` 光学公钥固定 + 4 位 SAS 确认码 + Nonce 防重放可完整抵御局域网**被动无线嗅探**及针对 API 握手信道的密钥替换中间人；`dist/sha256sums.txt` / `SHARLAYAN_LAN_DIST_SHA256` + `#bh` + SRI 可阻止本机静态资源被篡改及子资源局部投毒。
+- **明文 HTTP 引导的已知残余风险**：由于内网临时 IP 无法部署公共 CA 签发的 HTTPS 证书，首条 `GET /pair/<pair_token>` 仍走明文 HTTP：
+  1. 同一网段具备流量劫持能力的**主动中间人**可在浏览器加载首包时直接篡改整份引导 HTML/JS（移除客户端校验代码后窃取输入，并透明转发真实握手使 4 位 SAS 照常匹配）；
+  2. 局域网嗅探者观察到首条请求行中的明文 `pair_token` 后，可抢先发送 `/api/handshake` 触发单设备锁 `409 Conflict` 拒绝服务（仅导致当次配对作废，不泄露账号凭据）。
+- **适用环境建议**：仅建议在家庭局域网或个人手机热点下使用局域网辅助输入；在不可信开放公共 Wi-Fi 下请直接使用官方叨鱼 App 扫码登录。
 
 ---
 

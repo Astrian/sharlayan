@@ -3,7 +3,7 @@
 ## 1. 设计目标与约束
 
 1. **掌机优先（Handheld-First）**：针对 Bazzite（Fedora Atomic）与 Steam Gaming Mode (`gamescope`) 优化，适配 7 吋 1080p 高 PPI 屏幕与标准 Xbox/Steam 手柄输入。
-2. **纯粹合规倾向（Clean Room & Zero Injection）**：无插件加载器、无内存读写、绝不篡改游戏目录内任何官方可执行文件（`.exe`/`.dll`）或 `sqpack` 数据包（`.dat`/`.index`）。
+2. **纯粹合规倾向（Clean Room & Zero Injection）**：无插件加载器、无进程内存注入、绝不施加任何非官方补丁或覆盖劫持 `sdologinentry64.dll`；游戏目录内的官方可执行文件与 `sqpack` 数据包（`.dat`/`.index`）仅严格依据盛趣官方版本清单与签名差分包执行原版更新与修复（`OriginMD5 -> ResultMD5` 双重校验 + `VCD_ADLER32` + 同盘原子替换），绝不写入未经官方清单校验的字节。
 3. **跨区服可扩展（CN Primary, Global Ready）**：通过核心 Trait 隔离区服差异，首期完整落地国服盛趣 V3 体系，预埋国际服接口。
 4. **极致 I/O 性能**：解决官方启动器在 140GB+ `sqpack` 资产校验与差分合并时的严重读写放大与半双工闪存（MicroSD）掉速问题。
 
@@ -72,8 +72,8 @@
 
 | 介质类型 | 识别特征 | 下载暂存目录 | 文件并发度 | I/O 与空间预检策略 |
 | :--- | :--- | :--- | :--- | :--- |
-| **MicroSD / USB 闪存（默认内置 SSD 暂存）** | `mmcblk*`（`device/type != MMC`）或可移动 USB 闪存（`sd*`），且 `sdcard_direct_write == false` | 内置 SSD 持久化缓存目录 `~/.cache/sharlayan/staging` | **严格单文件串行 (`concurrency = 1`)** | 8MB 顺序流式读写；按整条更新链待下载总体积 `peak` 预检内置盘空间：`ssd_free - peak <= 1 GiB` 阻断并提示开启 `SD 卡直接写入`，`1 ~ 5 GiB` 给出空间偏紧提示 |
-| **MicroSD / USB 闪存（SD 卡直接写入）** | 同上，且偏好设置开启 `sdcard_direct_write == true` | 目标 SD 卡同分区 `.sharlayan-staging` | **严格单文件串行 (`concurrency = 1`)** | 跳过内置 SSD 暂存以降低内置盘空间占用与写入磨损（内置 SSD 剩余空间不足时的回退模式） |
+| **MicroSD / USB 闪存（默认内置 SSD 暂存）** | `mmcblk*`（`device/type != MMC`）或可移动 USB 闪存（`sd*`），且 `sdcard_direct_write == false` | 内置 SSD 持久化缓存目录 `~/.cache/sharlayan/staging` | **严格单文件串行 (`concurrency = 1`)** | 8MB 顺序流式读写；双盘同时预检：内置盘按整条更新链待下载总体积 `peak` 校验（`ssd_free - peak <= 1 GiB` 阻断并提示开启 `SD 卡直接写入`，`1 ~ 5 GiB` 给出空间偏紧提示），目标 SD 卡同时校验 `估算净增量 + max(最大 .dat, 13 GiB) + 1 GiB` |
+| **MicroSD / USB 闪存（SD 卡直接写入）** | 同上，且偏好设置开启 `sdcard_direct_write == true` | 目标 SD 卡同分区 `.sharlayan-staging` | **严格单文件串行 (`concurrency = 1`)** | 跳过内置 SSD 暂存以降低内置盘空间占用与写入磨损（内置 SSD 剩余空间不足时的回退模式），目标盘统一预检暂存峰值 + 原子替换余量 |
 | **NVMe / 内置 SSD / 焊接 eMMC** | `nvme*`、内置 `sd*`（`rotational == 0 && !removable`）或内置 eMMC（`mmcblk*` 且 `device/type == MMC`） | 游戏目录同分区 `.sharlayan-staging`（支持同盘原子 `rename` + 父目录 `fsync`） | **校验 `min(CPU, 8)` / 补丁水合 `min(CPU, 4)`** | 全局一次下载（`0→100%`）后全局一次按目标文件分桶多核并行水合（`0→100%`，EMA 平滑速率），跑满多核性能且峰值内存可控 |
 
 - **全局下载速率限制（`download_speed_limit_kbps`）**：
@@ -87,22 +87,29 @@
 
 ### 4.1 最小暴露面、单设备锁与即用即毁
 
-1. **按需开启**：默认不监听任何网络端口；仅在用户进入局域网辅助登录流程时绑定 `0.0.0.0:0`（内核分配随机高端口）。
-2. **单客户端独占锁**：首个完成 `POST /pair/<token>/api/handshake` 的手机公钥将锁定当前会话；局域网内任何后续竞争设备尝试握手均直接返回 `409 Conflict`。
+1. **按需开启与特定内网地址绑定**：默认不监听任何网络端口；仅在用户进入局域网辅助登录流程时优先绑定本机活动内网网卡地址 `<lan-ip>:0`（内核分配随机高端口），并对每条连接施加 `16` 并发槽上限（超出返 `503`）、`5s` 请求读取硬超时（超时返 `408 Request Timeout`，阻断 Slowloris 半开挂死）以及 `Host` / `Origin` / `Sec-Fetch-Site` 纵深校验。
+2. **单客户端独占锁与防重放**：首个完成 `POST /pair/<token>/api/handshake` 的手机公钥将锁定当前会话；局域网内任何后续竞争设备尝试握手均直接返回 `409 Conflict`。加密通道在会话级维护 `12B` AEAD Nonce 已见集合拒绝重放帧，并通过互斥动作门禁保证终态凭据提交单次串行执行。
 3. **即用即毁与内存擦除**：一旦认证完成、掌机端主动取消或达到 `180` 秒 TTL 倒计时，立即销毁 TCP Listener，并通过 `Zeroize` / `zeroizeBytes` 擦除双端内存中的私钥、会话密钥及明文密码缓冲。
 
-### 4.2 光学公钥固定与非安全上下文端到端加密
+### 4.2 光学指纹锚定、非安全上下文加密与威胁模型边界
 
-1. **光学公钥固定（Optical Key Pinning）**：
-   - 掌机屏幕二维码编码 `http://<lan-ip>:<port>/pair/<pair_token>#spk=<base64url(server_pk)>`（`128-bit` CSPRNG `pair_token` + 临时 `X25519` 服务端公钥）。
-   - `#spk` 位于 URL Fragment，不会随 HTTP 请求行明文发送；前端在握手响应中比对服务端公钥指纹，若不一致立即中止并报致命安全错误。
+1. **光学服务端公钥固定与静态资源完整性锚定（`#spk` + `#bh`）**：
+   - 启动时 `sharlayan-lan-auth` 校验前端构建目录的 `sha256sums.txt` 清单（发布构建额外校验编译期嵌入的 `SHARLAYAN_LAN_DIST_SHA256` 总指纹，拒绝任何符号链接文件）并固化不可变内存快照，同时在 `index.html` 中注入构建期 SHA-384 子资源完整性（SRI `integrity`）属性。
+   - 掌机屏幕二维码编码 `http://<lan-ip>:<port>/pair/<pair_token>#spk=<base64url(server_pk)>&bh=<base64url(bundle_sha256)>`（`128-bit` CSPRNG `pair_token` + 临时 `X25519` 服务端公钥 + 前端产物包 SHA-256 指纹）。
+   - `#spk` 与 `#bh` 位于 URL Fragment，不会随 HTTP 请求行明文发送；前端在握手响应中同时比对服务端公钥指纹与 `bundleHash`，任一不一致立即中止并报致命安全错误。
 2. **为什么不依赖浏览器 `window.crypto.subtle`**：
    - 手机扫码访问局域网私有 IP（如 `http://192.168.x.x:<port>`）在 iOS Safari 与 Android Chrome 中属于**非安全上下文（`window.isSecureContext === false`）**，`crypto.subtle` 会直接为 `undefined`（仅 CSPRNG `crypto.getRandomValues` 可用）。
-   - 前端统一在独立包 `@sharlayan/lan-client` 中采用经审计的 `@noble/curves`、`@noble/hashes` 与 `@noble/ciphers` 完成密码学运算。
+   - 前端统一在独立包 `@sharlayan/lan-client` 中采用经审计的 `@noble/curves`、`@noble/hashes` 与 `@noble/ciphers` 完成密码学运算（内置兜底单页的手写 X25519/HKDF/ChaCha20-Poly1305 实现通过自动化测试与 `@noble` 共享 KAT 向量逐字节互证，并强制拒绝全零低阶共享密钥）。
 3. **双向密钥与 4 位确认码（SAS）派生**：
    - 双端基于 `X25519` 共享密钥与完整转录 `(pair_token || client_pk || server_pk)` 通过 `HKDF-SHA256` 独立派生 `32B` 对称密钥 `K_enc` 与 **4 位数字确认码（SAS）**。
    - 在手机端发送加密 `confirm_sas` 之前，掌机服务端拒绝处理任何账号或密码动作（`403 Forbidden`）。
    - 后续所有 `/pair/<token>/api/action` 请求与响应均使用 `ChaCha20-Poly1305`（随机 `12B` Nonce + `16B` Poly1305 Tag）双向加密封装。
+4. **威胁模型与残余风险明示**：
+   - **已覆盖威胁**：完全防御同一 Wi-Fi 下的**被动流量窃听**（账号、密码、动态码全程经 `X25519 + ChaCha20-Poly1305` 加密且前向保密），并通过 `#spk` + 4 位 SAS 拦截针对密钥协商接口的中间人替换，通过 `sha256sums.txt` / `SHARLAYAN_LAN_DIST_SHA256` + `#bh` + SRI 拦截本机静态目录被篡改或子资源局部污染。
+   - **已知残余风险（明文 HTTP 引导限制）**：由于局域网私有 IP 无法签发公共受信 TLS 证书，首屏 `GET /pair/<token>` HTML 引导文档本身经明文 HTTP 传输，且 `pair_token` 出现在首条 HTTP 请求行中：
+     1. 具备局域网 ARP/DNS/网关劫持能力的**主动中间人**可在首包响应中直接替换整份 HTML/JS（剥离 SRI 与 `#bh` 校验逻辑后注入恶意采集脚本，同时在后台诚实代理握手使 SAS 照常一致）；
+     2. 局域网嗅探者可在看到首条明文请求中的 `pair_token` 后抢跑发起 `/api/handshake`，利用单设备锁造成当前会话 `409 Conflict` 拒绝服务（需掌机重新生成二维码，无法窃取凭据）。
+   - **使用建议**：局域网辅助输入适用于家庭/个人热点等受控网络；在机场、酒店等不可信开放公共 Wi-Fi 下，应优先使用**官方叨鱼 App 扫码登录**。
 
 ### 4.3 前端工作区分层、多阶段状态机与错误分级
 
@@ -120,7 +127,7 @@
   - **关键前端实现约束**：
     - **Light-DOM 双层 Diff 隔离（`src/render.ts`）**：无 Shadow DOM 的自定义元素若直接在 `this` 节点上调用 `applyDiff(this, ...)`，当父容器 `main.tsx` 再次执行 `applyDiff(stageHost, <x-stage-... prop={updated} />)` 时，WebJSX 会将外层标签的空 `children` 与内部 `__webjsx_props` 缓存冲突比对并清空整个 `innerHTML`（导致首次属性到达时白屏）。所有页面组件必须通过 `renderLightDom` 挂载到组件内部独立的 `display: contents` 容器节点。
     - **标签页临时密钥续持**：手机浏览器偶发下拉刷新时，若重新生成临时密钥对会触发服务端单设备锁 `409 Conflict`；`LanAuthSession` 将客户端临时私钥仅在当前标签页生命周期内暂存于 `sessionStorage`（键名绑定 `pair_token`），登录完成或标签页关闭即刻擦除。
-- **静态产物挂载**：`sharlayan-lan-auth` 按 `SHARLAYAN_LAN_WEB_DIST` -> `<可执行文件同级>/lan-auth-dist` -> `<可执行文件同级>/web/lan-auth/dist` -> `$XDG_DATA_HOME/sharlayan/lan-auth` -> `web/lan-auth/dist` -> `/usr/share/sharlayan/lan-auth` 顺序探测静态资源（支持 RemixIcon `.woff2`/`.woff`/`.ttf` 字体 MIME，含严格路径穿越拦截与大小限制），缺省时回退至内置单文件兜底页。
+- **静态产物挂载**：`sharlayan-lan-auth` 按 `SHARLAYAN_LAN_WEB_DIST` -> `<可执行文件同级>/lan-auth-dist` -> `<可执行文件同级>/web/lan-auth/dist` -> `$XDG_DATA_HOME/sharlayan/lan-auth` -> （仅 `debug_assertions` 开发构建）`./web/lan-auth/dist` -> `/usr/share/sharlayan/lan-auth` 顺序探测并校验 `sha256sums.txt` 后预读进不可变内存快照（支持 RemixIcon `.woff2`/`.woff`/`.ttf` 字体 MIME，拒绝任何符号链接与路径穿越），缺省时回退至内置单文件兜底页。
 
 ---
 
@@ -140,10 +147,10 @@
 
 - **职责切分（`crates/sharlayan-app/src/ui/`，交互与设计约定详见 [UI_CONVENTIONS.md](UI_CONVENTIONS.md)）**：
   - `theme.rs`：集中管理语义化 `PaletteTokens`（浅色默认态及底层保留的深色色板）、`960 × 540` 逻辑画布常量、统一 `174 × 60` 底栏右侧宽度（`START_BTN_WIDTH`）、字号阶梯、悬浮底栏阴影层，以及零布局位移 `outline-2 outline-offset-2 outline-accent` 包装器（`with_focus_outline`，恒定预留 `4px` 外扩边距防止焦点切换抖动）；
-  - `mica.rs`：独立的 Windows 11 Mica / 磨砂亚克力材质与容器封装模块。后台加载或实时切换壁纸时按逻辑视口执行 `O(W × H)` 三趟分离滑动窗口高斯模糊、Rec.709 鲜艳度提亮、主题明度合成与防色带微噪点抖动，按画布空间坐标烘焙全部卡片表面（含 `news_list_compact`、`progress_bento`、`status_panel`、`pref_categories`、`pref_body` 与 `bottom_bar`），内部像素 `alpha = 255`（零锐利线条透底）并附带 `@2x` SDF 抗锯齿圆角与 `1px` 高光内描边；
+  - `mica.rs`：独立的 Windows 11 Mica / 磨砂亚克力材质与容器封装模块。启动加载、实时切换壁纸或窗口视口尺寸变化时，均经 `perform_blocking` 在后台线程按当前逻辑视口执行 `O(W × H)` 三趟分离滑动窗口高斯模糊、Rec.709 鲜艳度提亮、主题明度合成与防色带微噪点抖动，按画布空间坐标烘焙全部卡片表面（含 `news_list_compact`、`progress_bento`、`status_panel`、`pref_categories`、`pref_body` 与 `bottom_bar`），内部像素 `alpha = 255`（零锐利线条透底）并附带 `@2x` SDF 抗锯齿圆角与 `1px` 高光内描边；
   - `focus.rs`：纯函数实现的 2D 十字键/左摇杆焦点状态转移图（首次运行须知页、三模登录左栏与向导表单、新闻页 Bento 模块/`3×2` 快捷链接格/`Progress bento`、偏好设置双栏分类/`4×2` 壁纸网格/设置条目，以及底栏长按退出按钮与 `LT / RT` 扳机快捷跳转）；
   - `qr_render.rs`：高清无白边整数倍 RGBA 二维码渲染、活动轮播图 `680 × 266`（`@2x`）居中裁切与顶角 SDF 圆角遮罩，以及偏好设置 `306 × 172`（`@2x`）壁纸缩略图预降采样裁切（避免在显存内驻留 8 张 1080p 原图纹理）；
-  - `views/mod.rs`：共享消息与状态枚举定义（含 `ControllerGlyphSet` Steam Deck / Xbox 双品牌单色线框及实心填充共 80 枚内嵌 SVG 图标），以及 **`4x`（16 倍子像素）`resvg` 超采样图标光栅化缓存管线**（绕开 `iced_wgpu` 内置 `svg` 硬编码 `FilterMode::Nearest` 导致的分数缩放锯齿断层）；
+  - `views/mod.rs`：共享消息与状态枚举定义（含 `ControllerGlyphSet` Steam Deck / Xbox 双品牌单色线框及实心填充共 81 枚内嵌 SVG 图标，`SvgIcon::ALL`），以及 **`4x`（16 倍子像素）`resvg` 超采样图标光栅化缓存管线**（倍率按 `0.25x` 步进量化、锁外光栅化、上限 `512` 条有界缓存，绕开 `iced_wgpu` 内置 `svg` 硬编码 `FilterMode::Nearest` 导致的分数缩放锯齿断层）；
   - `views/{login,dashboard,preferences,bottom_bar}.rs`：零网络/磁盘副作用的纯视图渲染函数，分别承载首次运行《使用前须知》与三模登录页、双态新闻页（可滚动 `400×328` 列表 + 八态 `Progress bento`）与 Surge 风格四大区 `110.5×57` `World tile` 全服状态矩阵、四分类双栏偏好设置与浮动模态层（`Context menu`、5 键随机序列防误触重装弹窗、`gamescope` 路径输入弹窗），以及统一 `174×60` 右侧状态与左下角 `0.9s` 长按退出气泡（`Important ops tooltip`）的悬浮底栏；
   - `app.rs`：默认无边框全屏（`F11` 切换窗口模式）、自适应视口缩放、DMI 掌机品牌按键风格自动识别、客户端路径防污染自愈、壁纸实时重烘焙、长按退出计时器、下载暂停/恢复编排及进程退出交接。
 - **内嵌静态 TrueType（`glyf`）字体子集**：
@@ -157,9 +164,9 @@
 
 1. **精准设备指纹过滤**：仅挂载同时具备 `BTN_SOUTH`、`BTN_EAST`、有效 `ABS_X`/`ABS_Y` 量程且**不含键盘按键 `KEY_Q`** 的真实/虚拟手柄节点，排除键鼠复合模拟设备干扰。
 2. **双摇杆与模拟扳机初始位置播种（`EVIOCGABS`）**：打开设备时立即读取左摇杆（`ABS_X/Y`，用于 Bento 模块间导航）、右摇杆（`ABS_RX/RY`，用于轮播图左右切换与新闻列表上下选行，支持 `320ms` 首延 + `125ms` 连发）及左右模拟扳机（`ABS_Z/ABS_BRAKE`、`ABS_RZ/ABS_GAS`，兼容数字 `BTN_TL2/TR2`）当前静态值并施加重入迟滞带，防止静态微偏误触发动作。
-3. **跨节点 `45ms` 去重窗**：当物理设备与 `InputPlumber` 虚拟设备对同一按键先后上报事件时，在 `45ms` 窗口内自动合并，避免按一次十字键跳两格。
+3. **按动作维度的跨节点 `45ms` 去重窗**：当物理设备与 `InputPlumber` 虚拟设备（`dev_fd` 不同）对**同一手柄动作**在 `45ms` 窗口内先后上报事件时自动合并，同时放行同一物理设备上的合法快速连按与交错按键，避免按一次十字键跳两格或吞键。
 4. **`0ms` 即时切栏与端口即刻回收**：登录左栏上下切换零延迟即时生效，一旦离开「手机浏览器登录」或「虚拟键盘登录」的一键推送阶段，立即销毁 `LanAuthServer` 监听端口或取消远端推送。
-5. **网格焦点与文本编辑态（`input_editing`）解耦**：虚拟键盘表单中，方向键漫游到输入框仅高亮外部 `outline` 而不锁定内部文本光标（通过聚焦隐藏哨兵释放 `text_input` 键盘捕获），直至按下 `A` 键或触屏点按输入框才进入编辑态，彻底避免桌面模式 Lizard Mode 映射的左方向键被空输入框吞掉导致无法退回左栏。
+5. **网格焦点与文本编辑态（`input_editing`）解耦**：虚拟键盘表单及偏好设置输入框中，方向键漫游到输入框仅高亮外部 `outline` 而不锁定内部文本光标（退出编辑态时通过 `iced::advanced::widget::operate` 执行全局 `UnfocusAllOperation` 清除整棵组件树内所有 `Focusable` 控件焦点，无需依赖特定页面的隐藏哨兵控件），直至按下 `A` 键或触屏点按输入框才进入编辑态，彻底避免桌面模式 Lizard Mode 映射的左方向键被空输入框吞掉导致无法退回左栏。
 
 ### 5.4 自适应视口缩放与非 `16:9` 适配状态
 
