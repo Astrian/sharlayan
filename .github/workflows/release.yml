@@ -17,15 +17,15 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 12
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
@@ -47,12 +47,15 @@ jobs:
         working-directory: web/packages/lan-client
         run: pnpm test
 
-      - name: Typecheck & build production mobile portal bundle
+      - name: Typecheck & build production mobile portal bundle (with SRI + sha256sums.txt)
         working-directory: web/lan-auth
-        run: pnpm run build
+        run: |
+          pnpm run build
+          test -f dist/sha256sums.txt
+          (cd dist && sha256sum -c sha256sums.txt)
 
       - name: Upload lan-auth-dist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lan-auth-dist
           path: web/lan-auth/dist
@@ -63,7 +66,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install xdelta3, Mono C# compiler, and desktop-file-utils
         run: |
@@ -71,17 +74,30 @@ jobs:
           sudo apt-get install -y --no-install-recommends xdelta3 mono-mcs desktop-file-utils
 
       - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Verify SdoComBridge.cs compiles cleanly to x86 Win32 PE (-warnaserror)
+      - name: Verify SdoComBridge.cs compiles cleanly to valid x86 PE32 CLR assembly (-warnaserror)
         run: |
           mcs -nologo -target:winexe -platform:x86 -warnaserror -out:/tmp/SdoComBridge.exe compat/SdoComBridge.cs
-          head -c 2 /tmp/SdoComBridge.exe | grep -q "MZ"
+          python3 -c '
+          import struct
+          data = open("/tmp/SdoComBridge.exe", "rb").read()
+          assert len(data) >= 512 and data[:2] == b"MZ", "missing DOS MZ header"
+          pe_off, = struct.unpack_from("<I", data, 0x3C)
+          assert 0x40 <= pe_off <= len(data) - 248, f"invalid e_lfanew {pe_off}"
+          assert data[pe_off:pe_off + 4] == b"PE\x00\x00", "missing PE00 signature"
+          machine, num_sections = struct.unpack_from("<HH", data, pe_off + 4)
+          assert machine == 0x014C and num_sections >= 1, f"expected i386 PE (0x014C), got {machine:#x}"
+          opt_magic, = struct.unpack_from("<H", data, pe_off + 24)
+          assert opt_magic == 0x010B, f"expected PE32 optional header (0x010B), got {opt_magic:#x}"
+          clr_rva, clr_size = struct.unpack_from("<II", data, pe_off + 24 + 208)
+          assert clr_rva > 0 and clr_size >= 0x48, "missing .NET CLR runtime header directory"
+          '
 
       - name: Run workspace Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -101,18 +117,18 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install desktop-file-utils, file, and openssl
+      - name: Install desktop-file-utils, file, openssl, and xxd
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils file openssl
+          sudo apt-get install -y --no-install-recommends desktop-file-utils file openssl xxd
 
       - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Verify git tag matches workspace Cargo.toml version
         run: |
@@ -123,23 +139,43 @@ jobs:
             exit 1
           fi
 
-      - name: Build optimized release binary
+      - name: Require Ed25519 release signing key configuration (fail-closed)
+        env:
+          RELEASE_PUBKEY_HEX: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
+          RELEASE_PRIVKEY_PEM: ${{ secrets.SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM }}
+        run: |
+          if [[ -z "${RELEASE_PUBKEY_HEX:-}" ]]; then
+            echo "ERROR: Repository variable SHARLAYAN_RELEASE_ED25519_PUBKEY is required for official releases (refusing fail-open unsigned build)!" >&2
+            exit 1
+          fi
+          if ! [[ "${RELEASE_PUBKEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PUBKEY must be a 64-character hex Ed25519 public key!" >&2
+            exit 1
+          fi
+          if [[ -z "${RELEASE_PRIVKEY_PEM:-}" ]]; then
+            echo "ERROR: Repository secret SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM is missing!" >&2
+            exit 1
+          fi
+
+      - name: Download lan-auth-dist artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lan-auth-dist
+          path: dist-staging/sharlayan/lan-auth-dist
+
+      - name: Build optimized release binary (with embedded Ed25519 pubkey & lan-auth-dist SHA-256)
         env:
           SHARLAYAN_RELEASE_ED25519_PUBKEY: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
         run: |
-          cargo build --release --locked
+          (cd dist-staging/sharlayan/lan-auth-dist && sha256sum -c sha256sums.txt)
+          DIST_ROOT_SHA256="$(sha256sum dist-staging/sharlayan/lan-auth-dist/sha256sums.txt | awk '{print $1}')"
+          SHARLAYAN_LAN_DIST_SHA256="$DIST_ROOT_SHA256" cargo build --release --locked
           strip target/release/sharlayan
 
       - name: Audit ELF DT_NEEDED whitelist, GLIBC_2.35 ceiling, .desktop, and CLI smoke
         run: bash packaging/audit-release-binary.sh target/release/sharlayan --max-glibc 2.35
 
-      - name: Download lan-auth-dist artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: lan-auth-dist
-          path: dist-staging/sharlayan/lan-auth-dist
-
-      - name: Package tar.gz, AppImage, SHA256SUMS.txt, and detached Ed25519 signature
+      - name: Package tar.gz, AppImage, SHA256SUMS.txt, and verified Ed25519 detached signature
         env:
           RELEASE_PUBKEY_HEX: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
           RELEASE_PRIVKEY_PEM: ${{ secrets.SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM }}
@@ -166,24 +202,30 @@ jobs:
           (cd release-out && sha256sum "$TAR_NAME" "$APPIMG_NAME" > SHA256SUMS.txt)
           cat release-out/SHA256SUMS.txt
 
-          if [[ -n "${RELEASE_PUBKEY_HEX:-}" && -z "${RELEASE_PRIVKEY_PEM:-}" ]]; then
-            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PUBKEY is set, but SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM secret is missing!" >&2
+          KEY_TMP="$(mktemp /tmp/sharlayan-sign.XXXXXX)"
+          PUB_TMP="$(mktemp /tmp/sharlayan-pub.XXXXXX)"
+          chmod 0600 "$KEY_TMP" "$PUB_TMP"
+          trap 'rm -f "$KEY_TMP" "$PUB_TMP"' EXIT
+          printf '%s\n' "$RELEASE_PRIVKEY_PEM" > "$KEY_TMP"
+
+          DERIVED_HEX="$(openssl pkey -in "$KEY_TMP" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
+          if [[ "${DERIVED_HEX,,}" != "${RELEASE_PUBKEY_HEX,,}" ]]; then
+            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM does not match SHARLAYAN_RELEASE_ED25519_PUBKEY!" >&2
             exit 1
           fi
-          if [[ -n "${RELEASE_PRIVKEY_PEM:-}" ]]; then
-            KEY_TMP="$(mktemp /tmp/sharlayan-sign.XXXXXX)"
-            chmod 0600 "$KEY_TMP"
-            trap 'rm -f "$KEY_TMP"' EXIT
-            printf '%s\n' "$RELEASE_PRIVKEY_PEM" > "$KEY_TMP"
-            openssl pkeyutl -sign -inkey "$KEY_TMP" -rawin \
-              -in release-out/SHA256SUMS.txt \
-              -out release-out/SHA256SUMS.txt.sig
-            rm -f "$KEY_TMP"
-            echo "✓ Signed SHA256SUMS.txt.sig (64-byte Ed25519 signature)"
-          fi
+          openssl pkey -in "$KEY_TMP" -pubout -out "$PUB_TMP"
+          openssl pkeyutl -sign -inkey "$KEY_TMP" -rawin \
+            -in release-out/SHA256SUMS.txt \
+            -out release-out/SHA256SUMS.txt.sig
+          openssl pkeyutl -verify -pubin -inkey "$PUB_TMP" -rawin \
+            -in release-out/SHA256SUMS.txt \
+            -sigfile release-out/SHA256SUMS.txt.sig
+          test "$(wc -c < release-out/SHA256SUMS.txt.sig)" -eq 64
+          rm -f "$KEY_TMP" "$PUB_TMP"
+          echo "✓ Signed & verified SHA256SUMS.txt.sig (64-byte Ed25519 signature)"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true

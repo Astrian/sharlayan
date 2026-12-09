@@ -19,15 +19,15 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 12
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
@@ -49,12 +49,15 @@ jobs:
         working-directory: web/packages/lan-client
         run: pnpm test
 
-      - name: Typecheck & build production mobile portal bundle
+      - name: Typecheck & build production mobile portal bundle (with SRI + sha256sums.txt)
         working-directory: web/lan-auth
-        run: pnpm run build
+        run: |
+          pnpm run build
+          test -f dist/sha256sums.txt
+          (cd dist && sha256sum -c sha256sums.txt)
 
       - name: Upload lan-auth-dist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lan-auth-dist
           path: web/lan-auth/dist
@@ -65,7 +68,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install xdelta3, Mono C# compiler, and desktop-file-utils
         run: |
@@ -73,17 +76,30 @@ jobs:
           sudo apt-get install -y --no-install-recommends xdelta3 mono-mcs desktop-file-utils
 
       - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Verify SdoComBridge.cs compiles cleanly to x86 Win32 PE (-warnaserror)
+      - name: Verify SdoComBridge.cs compiles cleanly to valid x86 PE32 CLR assembly (-warnaserror)
         run: |
           mcs -nologo -target:winexe -platform:x86 -warnaserror -out:/tmp/SdoComBridge.exe compat/SdoComBridge.cs
-          head -c 2 /tmp/SdoComBridge.exe | grep -q "MZ"
+          python3 -c '
+          import struct
+          data = open("/tmp/SdoComBridge.exe", "rb").read()
+          assert len(data) >= 512 and data[:2] == b"MZ", "missing DOS MZ header"
+          pe_off, = struct.unpack_from("<I", data, 0x3C)
+          assert 0x40 <= pe_off <= len(data) - 248, f"invalid e_lfanew {pe_off}"
+          assert data[pe_off:pe_off + 4] == b"PE\x00\x00", "missing PE00 signature"
+          machine, num_sections = struct.unpack_from("<HH", data, pe_off + 4)
+          assert machine == 0x014C and num_sections >= 1, f"expected i386 PE (0x014C), got {machine:#x}"
+          opt_magic, = struct.unpack_from("<H", data, pe_off + 24)
+          assert opt_magic == 0x010B, f"expected PE32 optional header (0x010B), got {opt_magic:#x}"
+          clr_rva, clr_size = struct.unpack_from("<II", data, pe_off + 24 + 208)
+          assert clr_rva > 0 and clr_size >= 0x48, "missing .NET CLR runtime header directory"
+          '
 
       - name: Run workspace Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -101,7 +117,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install desktop-file-utils and file
         run: |
@@ -109,24 +125,26 @@ jobs:
           sudo apt-get install -y --no-install-recommends desktop-file-utils file
 
       - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Build optimized release binary
+      - name: Download lan-auth-dist artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lan-auth-dist
+          path: dist-staging/sharlayan/lan-auth-dist
+
+      - name: Build optimized release binary (with pinned lan-auth-dist manifest SHA-256)
         run: |
-          cargo build --release --locked
+          (cd dist-staging/sharlayan/lan-auth-dist && sha256sum -c sha256sums.txt)
+          DIST_ROOT_SHA256="$(sha256sum dist-staging/sharlayan/lan-auth-dist/sha256sums.txt | awk '{print $1}')"
+          SHARLAYAN_LAN_DIST_SHA256="$DIST_ROOT_SHA256" cargo build --release --locked
           strip target/release/sharlayan
 
       - name: Audit ELF DT_NEEDED whitelist, GLIBC_2.35 ceiling, .desktop, and CLI smoke
         run: bash packaging/audit-release-binary.sh target/release/sharlayan --max-glibc 2.35
-
-      - name: Download lan-auth-dist artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: lan-auth-dist
-          path: dist-staging/sharlayan/lan-auth-dist
 
       - name: Assemble dry-run release tarball & smoke-test user-space install.sh
         run: |
@@ -146,6 +164,7 @@ jobs:
           "$SMOKE_HOME/.local/bin/sharlayan" --help
           desktop-file-validate "$SMOKE_HOME/.local/share/applications/sharlayan.desktop"
           test -f "$SMOKE_HOME/.local/opt/sharlayan/lan-auth-dist/index.html"
+          test -f "$SMOKE_HOME/.local/opt/sharlayan/lan-auth-dist/sha256sums.txt"
           test -f "$SMOKE_HOME/.local/share/icons/hicolor/scalable/apps/sharlayan.svg"
 
           # Create dry-run tarball + AppImage + SHA256SUMS.txt (no GitHub Release published)
@@ -160,7 +179,7 @@ jobs:
           cat release-dryrun-out/SHA256SUMS.txt
 
       - name: Upload dry-run release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sharlayan-dryrun-x86_64-linux
           path: release-dryrun-out/*

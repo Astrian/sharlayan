@@ -21,6 +21,7 @@ mkdir -p \
 
 install -m 0755 "$BIN_PATH" "${APPDIR}/usr/bin/sharlayan"
 cp -r "$WEB_DIST_DIR" "${APPDIR}/usr/share/sharlayan/lan-auth-dist"
+chmod -R u=rwX,go=rX "${APPDIR}/usr/share/sharlayan/lan-auth-dist"
 
 install -m 0644 crates/sharlayan-app/assets/sharlayan.desktop "${APPDIR}/sharlayan.desktop"
 install -m 0644 crates/sharlayan-app/assets/sharlayan.desktop "${APPDIR}/usr/share/applications/sharlayan.desktop"
@@ -33,8 +34,10 @@ ln -sfn sharlayan.png "${APPDIR}/.DirIcon"
 cat > "${APPDIR}/AppRun" <<'EOF'
 #!/usr/bin/env bash
 APPDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -z "${SHARLAYAN_LAN_WEB_DIST:-}" && -d "${APPDIR}/usr/share/sharlayan/lan-auth-dist" ]]; then
-    export SHARLAYAN_LAN_WEB_DIST="${APPDIR}/usr/share/sharlayan/lan-auth-dist"
+if [[ -d "${APPDIR}/usr/share/sharlayan/lan-auth-dist" ]]; then
+    if [[ -z "${SHARLAYAN_LAN_WEB_DIST:-}" || ! -d "${SHARLAYAN_LAN_WEB_DIST}" || "${SHARLAYAN_LAN_WEB_DIST}" == /tmp/.mount_* ]]; then
+        export SHARLAYAN_LAN_WEB_DIST="${APPDIR}/usr/share/sharlayan/lan-auth-dist"
+    fi
 fi
 exec "${APPDIR}/usr/bin/sharlayan" "$@"
 EOF

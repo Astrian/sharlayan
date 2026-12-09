@@ -17,6 +17,7 @@ mv -f "${OPT_DIR}/sharlayan.new" "${OPT_DIR}/sharlayan"
 if [[ -d "${SCRIPT_DIR}/lan-auth-dist" ]]; then
     rm -rf "${OPT_DIR}/lan-auth-dist.new"
     cp -r "${SCRIPT_DIR}/lan-auth-dist" "${OPT_DIR}/lan-auth-dist.new"
+    chmod -R u=rwX,go=rX "${OPT_DIR}/lan-auth-dist.new"
     rm -rf "${OPT_DIR}/lan-auth-dist"
     mv "${OPT_DIR}/lan-auth-dist.new" "${OPT_DIR}/lan-auth-dist"
 fi

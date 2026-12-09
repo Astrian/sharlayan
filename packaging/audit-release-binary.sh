@@ -65,12 +65,16 @@ fi
 
 DESKTOP_FILE="crates/sharlayan-app/assets/sharlayan.desktop"
 echo "==> [3/4] Validating FreeDesktop entry ($DESKTOP_FILE) ..."
-if command -v desktop-file-validate >/dev/null 2>&1 && [[ -f "$DESKTOP_FILE" ]]; then
-    desktop-file-validate "$DESKTOP_FILE"
-    echo "  desktop-file-validate: OK"
-else
-    echo "  (desktop-file-validate not installed or desktop file path skipped)"
+if [[ ! -f "$DESKTOP_FILE" ]]; then
+    echo "ERROR: desktop entry file not found: $DESKTOP_FILE" >&2
+    exit 1
 fi
+if ! command -v desktop-file-validate >/dev/null 2>&1; then
+    echo "ERROR: desktop-file-validate is required to audit FreeDesktop compliance (install desktop-file-utils)!" >&2
+    exit 1
+fi
+desktop-file-validate "$DESKTOP_FILE"
+echo "  desktop-file-validate: OK"
 
 echo "==> [4/4] Running headless CLI smoke check ($BIN_PATH --help) ..."
 HELP_OUT="$("$BIN_PATH" --help)"
