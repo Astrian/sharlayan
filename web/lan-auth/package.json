@@ -22,6 +22,6 @@
 		"@sharlayan/lan-client": "workspace:*",
 		"@unocss/reset": "^66.5.2",
 		"remixicon": "^4.9.1",
-		"webjsx": "^0.0.73"
+		"webjsx": "0.0.73"
 	}
 }

@@ -17,9 +17,14 @@ Sharlayan 掌机端「局域网手机网页辅助登录（LAN Companion Auth v2�
 | `1` | `src/pages/stageUsernameInput.tsx` | 输入手机号 / 邮箱 / 盛趣通行证；若账号开通叨鱼推送进入 Stage `2`，否则直达 Stage `3` |
 | `2` | `src/pages/stageDaoyuOneClick.tsx` | 展示叨鱼一键登录确认码 `serialNum` 并自动轮询，支持随时切换为密码输入或超时回落 |
 | `3` | `src/pages/stagePasswordInput.tsx` | 输入 6 位叨鱼动态密码或静态密码（含隐藏 `username` 字段辅助系统密码管理器自动填充） |
-| `4` | `src/pages/stageSecondaryOtp.tsx` | 当静态密码触发盛趣异地/新设备登录保护（`need_secondary_otp`）时，输入 6 位叨鱼动态码完成二次验证 |
+| `4` | `src/pages/stageSecondaryOtp.tsx` | 当静态密码触发盛趣额外安全验证或异地/新设备风控（`need_secondary_otp`）时，展示「无法登录」说明页并引导返回改用 6 位叨鱼动态密码 |
 | `5` | `src/pages/stageComplete.tsx` | 登录完成提示页（此时掌机端临时端口已自动销毁） |
 | `-1` | `src/pages/stageErrorIndicate.tsx` | 会话级/致命错误提示页 |
+
+## 安全边界与构建完整性
+
+- `vite build` 会自动为 `dist/index.html` 内的 JS/CSS 注入 `integrity="sha384-..."`（Subresource Integrity）并输出 `dist/sha256sums.txt`；掌机端在启动临时端口前会将静态包校验读入只读内存快照，并将包摘要 `#bh=<sha256>` 与 `#spk=<server_pk>` 一并锚定在二维码 Fragment 中。
+- **威胁模型提示**：由于手机浏览器访问局域网临时私有 IP 采用明文 HTTP 分发入口 HTML，该通道专为**可信家庭/私人 Wi-Fi 防被动窃听**设计；处于不可信公共 Wi-Fi（存在主动 ARP 欺骗 / 恶意热点投毒前端脚本风险）时，请直接在掌机端使用官方「叨鱼 App 扫码登录」。
 
 ## 两级错误分层
 

@@ -44,7 +44,9 @@ export function parsePairingLocation(
 	const match = PAIR_PATH_RE.exec(url.pathname)
 	const pairToken = match?.[1]?.trim() ?? ""
 	const rawHash = url.hash.replace(/^#/, "")
-	const spk = new URLSearchParams(rawHash).get("spk")?.trim() ?? ""
+	const hashParams = new URLSearchParams(rawHash)
+	const spk = hashParams.get("spk")?.trim() ?? ""
+	const bh = hashParams.get("bh")?.trim() ?? ""
 
 	if (!pairToken || !spk) {
 		return null
@@ -54,6 +56,7 @@ export function parsePairingLocation(
 		baseUrl: url.origin,
 		pairToken,
 		serverPublicKeyB64Url: spk,
+		...(bh ? { bundleHash: bh } : {}),
 	}
 }
 
@@ -88,8 +91,9 @@ export function requirePairingLocation(
 		)
 	}
 
-	const spk =
-		new URLSearchParams(url.hash.replace(/^#/, "")).get("spk")?.trim() ?? ""
+	const hashParams = new URLSearchParams(url.hash.replace(/^#/, ""))
+	const spk = hashParams.get("spk")?.trim() ?? ""
+	const bh = hashParams.get("bh")?.trim() ?? ""
 	if (!spk) {
 		throw new LanAuthError(
 			"缺少设备安全公钥参数（#spk），请重新扫描掌机上的完整二维码",
@@ -104,6 +108,7 @@ export function requirePairingLocation(
 		baseUrl: url.origin,
 		pairToken,
 		serverPublicKeyB64Url: spk,
+		...(bh ? { bundleHash: bh } : {}),
 	}
 }
 

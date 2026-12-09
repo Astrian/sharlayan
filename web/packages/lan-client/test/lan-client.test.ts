@@ -1,5 +1,9 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { dirname, resolve } from "node:path"
 import { describe, it } from "node:test"
+import { fileURLToPath } from "node:url"
+import vm from "node:vm"
 import { x25519 } from "@noble/curves/ed25519.js"
 import {
 	base64FlexibleToBytes,
@@ -110,6 +114,156 @@ describe("@sharlayan/lan-client crypto & framing", () => {
 		assert.equal(classifyCredentialChannel("1234567"), "password")
 		assert.equal(classifyCredentialChannel("MyP@ss"), "password")
 	})
+
+	it("matches cross-language shared KAT vector across @noble, Rust, and handwritten fallback HTML JS", () => {
+		const clientSk = Uint8Array.from({ length: 32 }, (_, i) => i + 1)
+		const serverSk = Uint8Array.from({ length: 32 }, (_, i) => 0xa1 + i)
+		const clientPk = x25519.getPublicKey(clientSk)
+		const serverPk = x25519.getPublicKey(serverSk)
+		const pairToken = "00112233445566778899aabbccddeeff"
+		const nonce = Uint8Array.from([
+			0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0,
+		])
+
+		assert.equal(
+			bytesToBase64Url(clientPk),
+			"B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw",
+		)
+		assert.equal(
+			bytesToBase64Url(serverPk),
+			"rUOL-uMfbAk9YdQzklXqeYCSyfrdB7l4J_Swrp3ufBw",
+		)
+
+		const derived = deriveV2SessionKeys({
+			mySecretKey: clientSk,
+			peerPublicKey: serverPk,
+			pairToken,
+			clientPublicKey: clientPk,
+			serverPublicKey: serverPk,
+		})
+		assert.equal(
+			bytesToBase64Url(derived.sessionKey),
+			"uiwYbSih3d6aqB4wZuaDfR96qIwH_opcB4hTgyEYTxk",
+		)
+		assert.equal(derived.sasCode, "3590")
+
+		const frame = encryptV2Frame(
+			derived.sessionKey,
+			{ type: "confirm_sas" as const },
+			nonce,
+		)
+		assert.equal(frame.nonce, "ECAwQFBgcICQoLDA")
+		assert.equal(
+			frame.ciphertext,
+			"byEoU8SQmQVy3T3I2HyYzrJZauTq3_cETdAcIlwEUgaxC-MCF-8",
+		)
+
+		// Extract handwritten fallback JS crypto functions from crates/sharlayan-lan-auth/src/lib.rs
+		const here = dirname(fileURLToPath(import.meta.url))
+		const rustPath = resolve(
+			here,
+			"../../../../crates/sharlayan-lan-auth/src/lib.rs",
+		)
+		const rustSrc = readFileSync(rustPath, "utf8")
+		const htmlStart = rustSrc.indexOf(
+			'const MOBILE_V2_FALLBACK_HTML: &str = r#"',
+		)
+		assert.ok(htmlStart >= 0, "MOBILE_V2_FALLBACK_HTML must exist in lib.rs")
+		const scriptStart = rustSrc.indexOf("const b64UrlToBytes =", htmlStart)
+		const scriptEnd = rustSrc.indexOf("async function sendAction", scriptStart)
+		assert.ok(scriptStart > htmlStart && scriptEnd > scriptStart)
+		const cryptoSnippet = rustSrc.slice(scriptStart, scriptEnd)
+
+		const sandbox = {
+			Uint8Array,
+			Uint32Array,
+			DataView,
+			BigInt,
+			Number,
+			Math,
+			String,
+			JSON,
+			Error,
+			TextEncoder,
+			TextDecoder,
+			atob: globalThis.atob,
+			btoa: globalThis.btoa,
+			window: { crypto: globalThis.crypto },
+		}
+		const fb = vm.runInNewContext(
+			`(() => {\n${cryptoSnippet}\nreturn { b64UrlToBytes, bytesToB64Url, x25519, sha256, hmacSha256, hkdfSha256, aeadSeal, aeadOpen };\n})()`,
+			sandbox,
+		) as {
+			b64UrlToBytes: (s: string) => Uint8Array
+			bytesToB64Url: (b: Uint8Array) => string
+			x25519: (sk: Uint8Array, u: Uint8Array) => Uint8Array
+			hkdfSha256: (
+				ikm: Uint8Array,
+				salt: Uint8Array,
+				info: Uint8Array,
+				len: number,
+			) => Uint8Array
+			aeadSeal: (
+				key: Uint8Array,
+				obj: unknown,
+				nonceOpt?: Uint8Array,
+			) => { nonce: string; ciphertext: string }
+			aeadOpen: (
+				key: Uint8Array,
+				frame: { nonce: string; ciphertext: string },
+			) => unknown
+		}
+
+		const basePoint = new Uint8Array(32)
+		basePoint[0] = 9
+		const fbClientPk = fb.x25519(clientSk, basePoint)
+		assert.deepEqual(Array.from(fbClientPk), Array.from(clientPk))
+
+		const fbShared = fb.x25519(clientSk, serverPk)
+		const enc = new TextEncoder()
+		const salt = enc.encode(pairToken)
+		const pEnc = enc.encode("sharlayan-lan-v2-enc")
+		const pSas = enc.encode("sharlayan-lan-v2-sas")
+		const infoEnc = new Uint8Array(pEnc.length + 64)
+		infoEnc.set(pEnc, 0)
+		infoEnc.set(clientPk, pEnc.length)
+		infoEnc.set(serverPk, pEnc.length + 32)
+		const infoSas = new Uint8Array(pSas.length + 64)
+		infoSas.set(pSas, 0)
+		infoSas.set(clientPk, pSas.length)
+		infoSas.set(serverPk, pSas.length + 32)
+
+		const fbKey = fb.hkdfSha256(fbShared, salt, infoEnc, 32)
+		const fbSasBytes = fb.hkdfSha256(fbShared, salt, infoSas, 4)
+		const fbSas = String(
+			new DataView(fbSasBytes.buffer, fbSasBytes.byteOffset, 4).getUint32(
+				0,
+				false,
+			) % 10000,
+		).padStart(4, "0")
+
+		assert.equal(
+			fb.bytesToB64Url(fbKey),
+			"uiwYbSih3d6aqB4wZuaDfR96qIwH_opcB4hTgyEYTxk",
+		)
+		assert.equal(fbSas, "3590")
+
+		const fbFrame = fb.aeadSeal(fbKey, { type: "confirm_sas" }, nonce)
+		assert.equal(fbFrame.nonce, frame.nonce)
+		assert.equal(fbFrame.ciphertext, frame.ciphertext)
+		assert.deepEqual(fb.aeadOpen(fbKey, frame), { type: "confirm_sas" })
+
+		// Low-order X25519 point (all-zero u-coordinate) yields all-zero shared secret
+		const zeroPoint = new Uint8Array(32)
+		const zeroShared = fb.x25519(clientSk, zeroPoint)
+		assert.ok(zeroShared.every((b) => b === 0))
+		assert.ok(rustSrc.includes('throw new Error("拒绝低阶 X25519 公钥")'))
+		assert.ok(
+			rustSrc.includes(
+				'if (!hashSpk) throw new Error("缺少设备安全公钥参数（#spk）',
+			),
+		)
+	})
 })
 
 describe("@sharlayan/lan-client URL parsing & optical key pinning", () => {
@@ -165,6 +319,38 @@ describe("@sharlayan/lan-client URL parsing & optical key pinning", () => {
 			(err: unknown) =>
 				isLanAuthError(err) &&
 				err.code === "KEY_PIN_MISMATCH" &&
+				err.tier === "fatal",
+		)
+	})
+
+	it("extracts #bh bundleHash and aborts with fatal BUNDLE_HASH_MISMATCH on tampered dist hash", async () => {
+		const pinnedPk = bytesToBase64Url(
+			x25519.getPublicKey(new Uint8Array(32).fill(5)),
+		)
+		const parsed = parsePairingLocation(
+			`http://192.168.1.50:49152/pair/deadbeef1234#spk=${pinnedPk}&bh=expected_bundle_hash`,
+		)
+		assert.ok(parsed)
+		assert.equal(parsed.bundleHash, "expected_bundle_hash")
+
+		const session = createLanSession(parsed, {
+			fetchImpl: async () =>
+				new Response(
+					JSON.stringify({
+						ok: true,
+						serverPublicKey: pinnedPk,
+						bundleHash: "mismatched_bundle_hash",
+						ttlSeconds: 180,
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				),
+		})
+
+		await assert.rejects(
+			() => session.connect(),
+			(err: unknown) =>
+				isLanAuthError(err) &&
+				err.code === "BUNDLE_HASH_MISMATCH" &&
 				err.tier === "fatal",
 		)
 	})

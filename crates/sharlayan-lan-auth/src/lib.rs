@@ -18,6 +18,7 @@
 //! 4. Pluggable static frontend directory (`web/lan-auth/dist` or `SHARLAYAN_LAN_WEB_DIST`) with
 //!    strict path-traversal protection and a self-contained v2 fallback page when `dist/` is absent.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
@@ -39,25 +40,49 @@ use hkdf::Hkdf;
 use qrcode::QrCode;
 use rand::RngCore;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const DEFAULT_PAIRING_TIMEOUT: Duration = Duration::from_secs(180);
+/// Optional compile-time root SHA-256 hex digest pinning `lan-auth-dist/sha256sums.txt`.
+pub const EMBEDDED_LAN_DIST_SHA256_HEX: Option<&str> = option_env!("SHARLAYAN_LAN_DIST_SHA256");
+
 const HKDF_INFO_V1: &[u8] = b"sharlayan-lan-auth-v1";
 const HKDF_PREFIX_V2_ENC: &[u8] = b"sharlayan-lan-v2-enc";
 const HKDF_PREFIX_V2_SAS: &[u8] = b"sharlayan-lan-v2-sas";
+const HTTP_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_LAN_CONNS: usize = 16;
+const MAX_SEEN_V2_NONCES: usize = 512;
+const MAX_STATIC_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_STATIC_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STATIC_FILE_COUNT: usize = 128;
 
 /// Metadata needed by the handheld UI / CLI to render the LAN Companion QR card.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LanPairingTicket {
     pub listen_port: u16,
     pub pairing_url: String,
     pub pair_token: String,
     pub server_public_key_b64url: String,
+    pub bundle_hash_b64url: String,
     /// Legacy v1 static PIN (in v2, the mutual ECDH 4-digit SAS is emitted on `LanUiEvent::HandshakeReady`).
     pub verification_pin: String,
     pub ttl: Duration,
+}
+
+impl fmt::Debug for LanPairingTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanPairingTicket")
+            .field("listen_port", &self.listen_port)
+            .field("pairing_url", &"[REDACTED]")
+            .field("pair_token", &"[REDACTED]")
+            .field("server_public_key_b64url", &self.server_public_key_b64url)
+            .field("bundle_hash_b64url", &self.bundle_hash_b64url)
+            .field("verification_pin", &"[REDACTED]")
+            .field("ttl", &self.ttl)
+            .finish()
+    }
 }
 
 impl LanPairingTicket {
@@ -72,6 +97,22 @@ impl LanPairingTicket {
         server_pub_b64url: &str,
     ) -> String {
         format!("http://{lan_ip}:{port}/pair/{one_time_token}#spk={server_pub_b64url}")
+    }
+
+    pub fn format_qr_url_v2_with_bundle(
+        lan_ip: &str,
+        port: u16,
+        one_time_token: &str,
+        server_pub_b64url: &str,
+        bundle_hash_b64url: &str,
+    ) -> String {
+        if bundle_hash_b64url.is_empty() {
+            Self::format_qr_url_v2(lan_ip, port, one_time_token, server_pub_b64url)
+        } else {
+            format!(
+                "http://{lan_ip}:{port}/pair/{one_time_token}#spk={server_pub_b64url}&bh={bundle_hash_b64url}"
+            )
+        }
     }
 
     /// Renders the pairing URL as a high-contrast Unicode half-block QR code for terminal/CLI.
@@ -178,11 +219,18 @@ pub fn encrypt_v2_json<T: Serialize>(
 ) -> Result<V2CipherFrame, String> {
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    encrypt_v2_json_with_nonce(session_key, &nonce_bytes, payload)
+}
 
+pub fn encrypt_v2_json_with_nonce<T: Serialize>(
+    session_key: &[u8; 32],
+    nonce_bytes: &[u8; 12],
+    payload: &T,
+) -> Result<V2CipherFrame, String> {
     let cipher = ChaCha20Poly1305::new(session_key.into());
     let mut plaintext =
         serde_json::to_vec(payload).map_err(|e| format!("serialize v2 payload: {e}"))?;
-    let ct_res = cipher.encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref());
+    let ct_res = cipher.encrypt(Nonce::from_slice(nonce_bytes), plaintext.as_ref());
     plaintext.zeroize();
     let ciphertext = ct_res.map_err(|_| "v2 AEAD encryption failed".to_string())?;
 
@@ -196,10 +244,21 @@ pub fn decrypt_v2_json<T: DeserializeOwned>(
     session_key: &[u8; 32],
     frame: &V2CipherFrame,
 ) -> Result<T, String> {
+    decrypt_v2_json_with_nonce(session_key, frame).map(|(parsed, _)| parsed)
+}
+
+fn decode_v2_nonce(frame: &V2CipherFrame) -> Result<[u8; 12], String> {
     let nonce_vec = decode_b64_flexible(&frame.nonce)?;
-    let nonce_arr: [u8; 12] = nonce_vec
+    nonce_vec
         .try_into()
-        .map_err(|_| "v2 nonce must be 12 bytes".to_string())?;
+        .map_err(|_| "v2 nonce must be 12 bytes".to_string())
+}
+
+fn decrypt_v2_json_with_nonce<T: DeserializeOwned>(
+    session_key: &[u8; 32],
+    frame: &V2CipherFrame,
+) -> Result<(T, [u8; 12]), String> {
+    let nonce_arr = decode_v2_nonce(frame)?;
     let ciphertext = decode_b64_flexible(&frame.ciphertext)?;
 
     let cipher = ChaCha20Poly1305::new(session_key.into());
@@ -209,7 +268,7 @@ pub fn decrypt_v2_json<T: DeserializeOwned>(
     let parsed = serde_json::from_slice::<T>(&plaintext)
         .map_err(|e| format!("invalid decrypted v2 JSON: {e}"));
     plaintext.zeroize();
-    parsed
+    parsed.map(|val| (val, nonce_arr))
 }
 
 /// Channel selected (explicitly or via format heuristics) for Step 4/5 secret submission.
@@ -396,12 +455,114 @@ struct HandshakeLockState {
     sas_code: String,
     sas_confirmed: bool,
     completed: bool,
+    seen_nonces: HashSet<[u8; 12]>,
 }
 
 impl Drop for HandshakeLockState {
     fn drop(&mut self) {
         self.session_key.zeroize();
         self.sas_code.zeroize();
+    }
+}
+
+struct VerifiedWebDist {
+    assets: HashMap<String, (&'static str, Vec<u8>)>,
+    bundle_hash_b64url: String,
+}
+
+#[derive(Clone)]
+struct AllowedHttpAuthority {
+    allowed_hosts_lower: Vec<String>,
+    listen_port: u16,
+}
+
+impl AllowedHttpAuthority {
+    fn new(bind_ip: IpAddr, display_lan_ip: &str, listen_port: u16) -> Self {
+        let mut hosts = Vec::with_capacity(4);
+        let disp = display_lan_ip.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        if !disp.is_empty() {
+            hosts.push(disp.clone());
+        }
+        if !bind_ip.is_unspecified() {
+            let b = bind_ip.to_string().to_ascii_lowercase();
+            if !hosts.contains(&b) {
+                hosts.push(b);
+            }
+        }
+        let is_local = bind_ip.is_loopback()
+            || disp == "127.0.0.1"
+            || disp == "::1"
+            || disp == "localhost";
+        if is_local {
+            for alias in ["localhost", "127.0.0.1", "::1"] {
+                let s = alias.to_string();
+                if !hosts.contains(&s) {
+                    hosts.push(s);
+                }
+            }
+        }
+        Self {
+            allowed_hosts_lower: hosts,
+            listen_port,
+        }
+    }
+
+    fn is_allowed_host(&self, raw_host_hdr: &str) -> bool {
+        let trimmed = raw_host_hdr.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let (host_part, port_opt) = if let Some(rest) = trimmed.strip_prefix('[') {
+            let Some((ipv6, after)) = rest.split_once(']') else {
+                return false;
+            };
+            if after.is_empty() {
+                (ipv6, None)
+            } else if let Some(p_str) = after.strip_prefix(':') {
+                let Ok(p) = p_str.parse::<u16>() else {
+                    return false;
+                };
+                (ipv6, Some(p))
+            } else {
+                return false;
+            }
+        } else if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+            if h.contains(':') {
+                (trimmed, None)
+            } else {
+                let Ok(p) = p_str.parse::<u16>() else {
+                    return false;
+                };
+                (h, Some(p))
+            }
+        } else {
+            (trimmed, None)
+        };
+
+        if let Some(p) = port_opt {
+            if p != self.listen_port {
+                return false;
+            }
+        }
+        let host_lower = host_part.to_ascii_lowercase();
+        self.allowed_hosts_lower.iter().any(|h| h == &host_lower)
+    }
+
+    fn is_allowed_origin(&self, raw_origin: &str) -> bool {
+        let Some(rest) = raw_origin.trim().strip_prefix("http://") else {
+            return false;
+        };
+        if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+            return false;
+        }
+        self.is_allowed_host(rest)
+    }
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -445,36 +606,49 @@ impl<T: Send + 'static> EphemeralLanAuthV2Session<T> {
         let server_pub_bytes = *server_public.as_bytes();
         let server_pub_b64url = B64URL_NOPAD.encode(server_pub_bytes);
 
-        let pairing_url = LanPairingTicket::format_qr_url_v2(
+        let verified_dist = match web_dist_dir {
+            Some(explicit_dir) => load_verified_web_dist(&explicit_dir, false),
+            None => discover_and_load_default_web_dist(),
+        };
+        let bundle_hash_b64url = verified_dist
+            .as_ref()
+            .map(|d| d.bundle_hash_b64url.clone())
+            .unwrap_or_else(fallback_html_bundle_hash_b64url);
+
+        let pairing_url = LanPairingTicket::format_qr_url_v2_with_bundle(
             display_lan_ip,
             listen_port,
             &pair_token,
             &server_pub_b64url,
+            &bundle_hash_b64url,
         );
         let ticket = LanPairingTicket {
             listen_port,
             pairing_url,
             pair_token: pair_token.clone(),
             server_public_key_b64url: server_pub_b64url.clone(),
+            bundle_hash_b64url: bundle_hash_b64url.clone(),
             verification_pin: "----".to_string(),
             ttl,
         };
 
-        let resolved_dist = web_dist_dir.or_else(discover_default_web_dist);
+        let authority = AllowedHttpAuthority::new(bind_ip, display_lan_ip, listen_port);
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_clone = Arc::clone(&cancel_flag);
 
         let worker = thread::spawn(move || {
             run_v2_http_loop(
                 listener,
+                authority,
                 pair_token,
                 server_secret,
                 server_pub_bytes,
                 server_pub_b64url,
+                bundle_hash_b64url,
                 ttl,
                 cancel_clone,
                 Arc::new(backend),
-                resolved_dist,
+                verified_dist,
                 Arc::new(on_event),
             )
         });
@@ -518,15 +692,18 @@ impl<T: Send + 'static> Drop for EphemeralLanAuthV2Session<T> {
     }
 }
 
-fn discover_default_web_dist() -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("SHARLAYAN_LAN_WEB_DIST") {
-        let p = PathBuf::from(env_dir);
-        if p.join("index.html").is_file() {
-            return Some(p);
-        }
-    }
+fn fallback_html_bundle_hash_b64url() -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sharlayan-fallback-v2\0");
+    hasher.update(MOBILE_V2_FALLBACK_HTML.as_bytes());
+    B64URL_NOPAD.encode(hasher.finalize())
+}
 
-    let mut candidates = Vec::with_capacity(6);
+fn discover_and_load_default_web_dist() -> Option<VerifiedWebDist> {
+    let mut candidates = Vec::with_capacity(7);
+    if let Some(env_dir) = std::env::var_os("SHARLAYAN_LAN_WEB_DIST") {
+        candidates.push(PathBuf::from(env_dir));
+    }
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
             candidates.push(exe_dir.join("lan-auth-dist"));
@@ -538,25 +715,190 @@ fn discover_default_web_dist() -> Option<PathBuf> {
     } else if let Some(home) = std::env::var_os("HOME") {
         candidates.push(PathBuf::from(home).join(".local/share/sharlayan/lan-auth"));
     }
-    candidates.push(PathBuf::from("web/lan-auth/dist"));
+    if cfg!(debug_assertions) {
+        candidates.push(PathBuf::from("web/lan-auth/dist"));
+    }
     candidates.push(PathBuf::from("/usr/share/sharlayan/lan-auth"));
 
     candidates
         .into_iter()
-        .find(|p| p.join("index.html").is_file())
+        .find_map(|p| load_verified_web_dist(&p, true))
+}
+
+fn mime_for_static_path(rel_path: &str) -> &'static str {
+    match Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+    {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "eot" => "application/vnd.ms-fontobject",
+        _ => "application/octet-stream",
+    }
+}
+
+fn sanitize_manifest_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches("./").trim_start_matches('/');
+    if trimmed.is_empty() || trimmed == "sha256sums.txt" || trimmed.contains('\\') {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg.to_str()?),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn read_nonsymlink_file_under_root(dist_root: &Path, clean_rel: &str) -> Option<Vec<u8>> {
+    let mut cur = dist_root.to_path_buf();
+    let segments: Vec<&str> = clean_rel.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let sym_meta = fs::symlink_metadata(&cur).ok()?;
+        if sym_meta.file_type().is_symlink() {
+            return None;
+        }
+        let is_last = idx + 1 == segments.len();
+        if is_last {
+            if !sym_meta.is_file() || sym_meta.len() > MAX_STATIC_FILE_BYTES {
+                return None;
+            }
+        } else if !sym_meta.is_dir() {
+            return None;
+        }
+    }
+    let bytes = fs::read(&cur).ok()?;
+    if bytes.len() as u64 > MAX_STATIC_FILE_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn load_verified_web_dist(dist_root: &Path, is_auto_discovered: bool) -> Option<VerifiedWebDist> {
+    let root_meta = fs::symlink_metadata(dist_root).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return None;
+    }
+
+    let sums_path = dist_root.join("sha256sums.txt");
+    let sums_meta = fs::symlink_metadata(&sums_path).ok()?;
+    if sums_meta.file_type().is_symlink() || !sums_meta.is_file() || sums_meta.len() > 256 * 1024 {
+        return None;
+    }
+    let sums_bytes = fs::read(&sums_path).ok()?;
+
+    if is_auto_discovered {
+        if let Some(pinned_hex) = EMBEDDED_LAN_DIST_SHA256_HEX
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let actual_manifest_hex = hex_lower(&Sha256::digest(&sums_bytes));
+            if !actual_manifest_hex.eq_ignore_ascii_case(pinned_hex) {
+                return None;
+            }
+        }
+    }
+
+    let sums_text = std::str::from_utf8(&sums_bytes).ok()?;
+    let mut manifest_entries: Vec<(String, String)> = Vec::new();
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hex_hash = parts.next()?;
+        let raw_rel = parts.next()?;
+        if parts.next().is_some()
+            || hex_hash.len() != 64
+            || !hex_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let clean_rel = sanitize_manifest_rel_path(raw_rel.trim_start_matches('*'))?;
+        manifest_entries.push((clean_rel, hex_hash.to_ascii_lowercase()));
+        if manifest_entries.len() > MAX_STATIC_FILE_COUNT {
+            return None;
+        }
+    }
+
+    if manifest_entries.is_empty() {
+        return None;
+    }
+    manifest_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if manifest_entries.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None;
+    }
+    if !manifest_entries.iter().any(|(rel, _)| rel == "index.html") {
+        return None;
+    }
+
+    let mut total_bytes = 0usize;
+    let mut assets = HashMap::with_capacity(manifest_entries.len());
+    let mut bundle_hasher = Sha256::new();
+    bundle_hasher.update(b"sharlayan-dist-v2\0");
+
+    for (rel_path, expected_hex) in manifest_entries {
+        let bytes = read_nonsymlink_file_under_root(dist_root, &rel_path)?;
+        total_bytes = total_bytes.checked_add(bytes.len())?;
+        if total_bytes > MAX_STATIC_BUNDLE_BYTES {
+            return None;
+        }
+        let digest = Sha256::digest(&bytes);
+        if hex_lower(&digest) != expected_hex {
+            return None;
+        }
+        bundle_hasher.update(rel_path.as_bytes());
+        bundle_hasher.update([0u8]);
+        bundle_hasher.update(digest);
+        bundle_hasher.update(b"\n");
+        assets.insert(rel_path.clone(), (mime_for_static_path(&rel_path), bytes));
+    }
+
+    Some(VerifiedWebDist {
+        assets,
+        bundle_hash_b64url: B64URL_NOPAD.encode(bundle_hasher.finalize()),
+    })
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_v2_http_loop<B, F>(
     listener: TcpListener,
+    authority: AllowedHttpAuthority,
     pair_token: String,
     server_secret: StaticSecret,
     server_pub_bytes: [u8; 32],
     server_pub_b64url: String,
+    bundle_hash_b64url: String,
     ttl: Duration,
     cancel_flag: Arc<AtomicBool>,
     backend: Arc<B>,
-    web_dist: Option<PathBuf>,
+    web_dist: Option<VerifiedWebDist>,
     on_event: Arc<F>,
 ) -> Result<LanV2SessionResult<B::Output>, String>
 where
@@ -564,21 +906,16 @@ where
     F: Fn(LanUiEvent) + Send + Sync + 'static,
 {
     let deadline = Instant::now() + ttl;
+    let shared_authority = Arc::new(authority);
     let shared_token = Arc::new(pair_token);
     let shared_secret = Arc::new(server_secret);
     let shared_pub_b64url = Arc::new(server_pub_b64url);
+    let shared_bundle_hash = Arc::new(bundle_hash_b64url);
     let shared_dist = Arc::new(web_dist);
     let lock_state: Arc<Mutex<Option<HandshakeLockState>>> = Arc::new(Mutex::new(None));
+    let action_gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let (done_tx, done_rx) = mpsc::channel::<B::Output>();
-    const MAX_CONCURRENT_LAN_CONNS: usize = 16;
-
-    struct ActiveConnGuard(Arc<AtomicUsize>);
-    impl Drop for ActiveConnGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
 
     let outcome = loop {
         if let Ok(output) = done_rx.try_recv() {
@@ -595,9 +932,8 @@ where
             Ok((mut stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
                 if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_LAN_CONNS {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
                     let _ = write_http_response(
                         &mut stream,
                         "503 Service Unavailable",
@@ -606,17 +942,22 @@ where
                     );
                     continue;
                 }
+                let _ = stream.set_read_timeout(Some(HTTP_REQUEST_DEADLINE));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 active_conns.fetch_add(1, Ordering::AcqRel);
                 let conn_guard = ActiveConnGuard(Arc::clone(&active_conns));
 
                 let remaining = deadline
                     .saturating_duration_since(Instant::now())
                     .as_secs();
+                let auth_chk = Arc::clone(&shared_authority);
                 let tok = Arc::clone(&shared_token);
                 let sec = Arc::clone(&shared_secret);
                 let pub_b64url = Arc::clone(&shared_pub_b64url);
+                let bh = Arc::clone(&shared_bundle_hash);
                 let dist = Arc::clone(&shared_dist);
                 let hs_lock = Arc::clone(&lock_state);
+                let act_gate = Arc::clone(&action_gate);
                 let b_ref = Arc::clone(&backend);
                 let ev_ref = Arc::clone(&on_event);
                 let tx_conn = done_tx.clone();
@@ -625,13 +966,16 @@ where
                     let _guard = conn_guard;
                     if let Some(final_out) = handle_v2_http_conn(
                         &mut stream,
+                        &auth_chk,
                         &tok,
                         &sec,
                         &server_pub_bytes,
                         &pub_b64url,
+                        &bh,
                         remaining,
-                        dist.as_deref(),
+                        dist.as_ref().as_ref(),
                         &hs_lock,
+                        &act_gate,
                         b_ref.as_ref(),
                         ev_ref.as_ref(),
                     ) {
@@ -655,13 +999,16 @@ where
 #[allow(clippy::too_many_arguments)]
 fn handle_v2_http_conn<B, F>(
     stream: &mut TcpStream,
+    authority: &AllowedHttpAuthority,
     pair_token: &str,
     server_secret: &StaticSecret,
     server_pub_bytes: &[u8; 32],
     server_pub_b64url: &str,
+    bundle_hash_b64url: &str,
     remaining_secs: u64,
-    web_dist: Option<&Path>,
+    web_dist: Option<&VerifiedWebDist>,
     hs_lock: &Mutex<Option<HandshakeLockState>>,
+    action_gate: &Mutex<()>,
     backend: &B,
     on_event: &F,
 ) -> Option<B::Output>
@@ -669,19 +1016,22 @@ where
     B: LanAuthBackend,
     F: Fn(LanUiEvent),
 {
-    let (method, path, body_bytes) = read_http_request(stream)?;
+    let req = read_http_request(stream, Some(authority))?;
+    let method = req.method;
+    let path = req.path;
+    let body_bytes = req.body_bytes;
 
     let base_prefix = format!("/pair/{pair_token}");
     let meta_route = format!("{base_prefix}/api/meta");
     let hs_route = format!("{base_prefix}/api/handshake");
     let action_route = format!("{base_prefix}/api/action");
 
-    // 1. Static asset serving when `web/lan-auth/dist` is available.
-    // Token-prefixed paths (`/pair/<token>/...`) may read any safe static asset; unprefixed root
+    // 1. Static asset serving from verified in-memory snapshot when `dist` is available.
+    // Token-prefixed paths (`/pair/<token>/...`) may read any verified static asset; unprefixed root
     // asset requests emitted by Vite bundles are strictly limited to `assets/*` and `sharlayan.svg`
     // (never `index.html`), preventing tokenless entry-page enumeration on the LAN.
     if method == "GET" && path != base_prefix && path != format!("{base_prefix}/") {
-        if let Some(dist_root) = web_dist {
+        if let Some(dist_bundle) = web_dist {
             let rel_candidate = if let Some(rel) = path.strip_prefix(&format!("{base_prefix}/")) {
                 Some(rel)
             } else {
@@ -689,9 +1039,11 @@ where
                     .filter(|&rel| rel.starts_with("assets/") || rel == "sharlayan.svg")
             };
             if let Some(rel) = rel_candidate {
-                if let Some((mime, bytes)) = read_safe_static_asset(dist_root, rel) {
-                    let _ = write_http_response(stream, "200 OK", mime, &bytes);
-                    return None;
+                if let Some(clean_rel) = sanitize_manifest_rel_path(rel) {
+                    if let Some((mime, bytes)) = dist_bundle.assets.get(&clean_rel) {
+                        let _ = write_http_response(stream, "200 OK", mime, bytes);
+                        return None;
+                    }
                 }
             }
         }
@@ -699,9 +1051,9 @@ where
 
     // 2. Entry HTML page (`GET /pair/<token>`)
     if method == "GET" && (path == base_prefix || path == format!("{base_prefix}/")) {
-        if let Some(dist_root) = web_dist {
-            if let Some((mime, bytes)) = read_safe_static_asset(dist_root, "index.html") {
-                let _ = write_http_response(stream, "200 OK", mime, &bytes);
+        if let Some(dist_bundle) = web_dist {
+            if let Some((mime, bytes)) = dist_bundle.assets.get("index.html") {
+                let _ = write_http_response(stream, "200 OK", mime, bytes);
                 return None;
             }
         }
@@ -717,6 +1069,7 @@ where
             "protocol": "v2",
             "ttlSeconds": remaining_secs,
             "serverPublicKey": server_pub_b64url,
+            "bundleHash": bundle_hash_b64url,
         });
         let body = serde_json::to_vec(&meta_json).unwrap_or_default();
         let _ = write_http_response(stream, "200 OK", "application/json; charset=utf-8", &body);
@@ -725,7 +1078,7 @@ where
 
     // 4. Mutual ECDH Handshake (`POST /pair/<token>/api/handshake`)
     if method == "POST" && path == hs_route {
-        let Ok(req) = serde_json::from_slice::<HandshakeRequest>(&body_bytes) else {
+        let Ok(hs_req) = serde_json::from_slice::<HandshakeRequest>(&body_bytes) else {
             let _ = write_http_response(
                 stream,
                 "400 Bad Request",
@@ -734,7 +1087,7 @@ where
             );
             return None;
         };
-        let Ok(client_pk_vec) = decode_b64_flexible(&req.client_public_key) else {
+        let Ok(client_pk_vec) = decode_b64_flexible(&hs_req.client_public_key) else {
             let _ = write_http_response(
                 stream,
                 "400 Bad Request",
@@ -768,9 +1121,19 @@ where
                 );
                 return None;
             }
+            if existing.completed {
+                let _ = write_http_response(
+                    stream,
+                    "410 Gone",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"session already completed"}"#,
+                );
+                return None;
+            }
             let resp = serde_json::json!({
                 "ok": true,
                 "serverPublicKey": server_pub_b64url,
+                "bundleHash": bundle_hash_b64url,
                 "ttlSeconds": remaining_secs,
             });
             let _ = write_http_response(
@@ -805,6 +1168,7 @@ where
             sas_code,
             sas_confirmed: false,
             completed: false,
+            seen_nonces: HashSet::with_capacity(16),
         });
         drop(guard);
 
@@ -815,6 +1179,7 @@ where
         let resp = serde_json::json!({
             "ok": true,
             "serverPublicKey": server_pub_b64url,
+            "bundleHash": bundle_hash_b64url,
             "ttlSeconds": remaining_secs,
         });
         let _ = write_http_response(
@@ -837,8 +1202,23 @@ where
             );
             return None;
         };
+        let Ok(candidate_nonce) = decode_v2_nonce(&frame) else {
+            let _ = write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                br#"{"ok":false,"error":"v2 nonce must be 12 bytes"}"#,
+            );
+            return None;
+        };
 
-        let (session_key, sas_confirmed, already_completed) = {
+        // Serialize `/api/action` per session so concurrent submissions cannot double-fire CAS
+        // requests or race on `completed` / `seen_nonces`.
+        let Ok(_action_serial) = action_gate.lock() else {
+            return None;
+        };
+
+        let (mut session_key, sas_confirmed) = {
             let Ok(guard) = hs_lock.lock() else {
                 return None;
             };
@@ -851,20 +1231,31 @@ where
                 );
                 return None;
             };
-            (st.session_key, st.sas_confirmed, st.completed)
+            if st.completed {
+                let _ = write_http_response(
+                    stream,
+                    "410 Gone",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"session already completed"}"#,
+                );
+                return None;
+            }
+            if st.seen_nonces.contains(&candidate_nonce) {
+                let _ = write_http_response(
+                    stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"replayed AEAD frame rejected"}"#,
+                );
+                return None;
+            }
+            (st.session_key, st.sas_confirmed)
         };
 
-        if already_completed {
-            let _ = write_http_response(
-                stream,
-                "410 Gone",
-                "application/json; charset=utf-8",
-                br#"{"ok":false,"error":"session already completed"}"#,
-            );
-            return None;
-        }
-
-        let Ok(action) = decrypt_v2_json::<LanClientAction>(&session_key, &frame) else {
+        let Ok((action, verified_nonce)) =
+            decrypt_v2_json_with_nonce::<LanClientAction>(&session_key, &frame)
+        else {
+            session_key.zeroize();
             let _ = write_http_response(
                 stream,
                 "400 Bad Request",
@@ -874,7 +1265,42 @@ where
             return None;
         };
 
+        // Commit authenticated nonce before dispatching side effects (unauthenticated frames never
+        // reach this point, preventing unauthenticated nonce-table exhaustion).
+        {
+            let Ok(mut guard) = hs_lock.lock() else {
+                session_key.zeroize();
+                return None;
+            };
+            let Some(ref mut st) = *guard else {
+                session_key.zeroize();
+                return None;
+            };
+            if st.completed {
+                session_key.zeroize();
+                let _ = write_http_response(
+                    stream,
+                    "410 Gone",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"session already completed"}"#,
+                );
+                return None;
+            }
+            if st.seen_nonces.len() >= MAX_SEEN_V2_NONCES || !st.seen_nonces.insert(verified_nonce)
+            {
+                session_key.zeroize();
+                let _ = write_http_response(
+                    stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"replayed or exhausted AEAD nonce"}"#,
+                );
+                return None;
+            }
+        }
+
         if !matches!(action, LanClientAction::ConfirmSas) && !sas_confirmed {
+            session_key.zeroize();
             let _ = write_http_response(
                 stream,
                 "403 Forbidden",
@@ -943,10 +1369,29 @@ where
                     account_masked,
                     output,
                 }) => {
-                    if let Ok(mut guard) = hs_lock.lock() {
+                    let newly_completed = if let Ok(mut guard) = hs_lock.lock() {
                         if let Some(ref mut st) = *guard {
-                            st.completed = true;
+                            if st.completed {
+                                false
+                            } else {
+                                st.completed = true;
+                                true
+                            }
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if !newly_completed {
+                        session_key.zeroize();
+                        let _ = write_http_response(
+                            stream,
+                            "410 Gone",
+                            "application/json; charset=utf-8",
+                            br#"{"ok":false,"error":"session already completed"}"#,
+                        );
+                        return None;
                     }
                     on_event(LanUiEvent::Authenticated {
                         account_masked: account_masked.clone(),
@@ -984,10 +1429,29 @@ where
                         account_masked,
                         output,
                     }) => {
-                        if let Ok(mut guard) = hs_lock.lock() {
+                        let newly_completed = if let Ok(mut guard) = hs_lock.lock() {
                             if let Some(ref mut st) = *guard {
-                                st.completed = true;
+                                if st.completed {
+                                    false
+                                } else {
+                                    st.completed = true;
+                                    true
+                                }
+                            } else {
+                                false
                             }
+                        } else {
+                            false
+                        };
+                        if !newly_completed {
+                            session_key.zeroize();
+                            let _ = write_http_response(
+                                stream,
+                                "410 Gone",
+                                "application/json; charset=utf-8",
+                                br#"{"ok":false,"error":"session already completed"}"#,
+                            );
+                            return None;
                         }
                         on_event(LanUiEvent::Authenticated {
                             account_masked: account_masked.clone(),
@@ -1015,9 +1479,8 @@ where
             }
         };
 
-        let mut key_copy = session_key;
-        let enc_resp = encrypt_v2_json(&key_copy, &server_reply);
-        key_copy.zeroize();
+        let enc_resp = encrypt_v2_json(&session_key, &server_reply);
+        session_key.zeroize();
 
         if let Ok(resp_frame) = enc_resp {
             let body = serde_json::to_vec(&resp_frame).unwrap_or_default();
@@ -1043,41 +1506,17 @@ where
     None
 }
 
-fn read_safe_static_asset(dist_root: &Path, rel_path: &str) -> Option<(&'static str, Vec<u8>)> {
-    let trimmed = rel_path.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let rel = Path::new(trimmed);
-    for comp in rel.components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return None;
-        }
-    }
-    let full = dist_root.join(rel);
-    let meta = fs::metadata(&full).ok()?;
-    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
-        return None;
-    }
-    let bytes = fs::read(&full).ok()?;
-    let mime = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "ico" => "image/x-icon",
-        "woff2" => "font/woff2",
-        "woff" => "font/woff",
-        "ttf" => "font/ttf",
-        "eot" => "application/vnd.ms-fontobject",
-        _ => "application/octet-stream",
-    };
-    Some((mime, bytes))
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    body_bytes: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+fn read_http_request(
+    stream: &mut TcpStream,
+    authority: Option<&AllowedHttpAuthority>,
+) -> Option<ParsedHttpRequest> {
+    let req_deadline = Instant::now() + HTTP_REQUEST_DEADLINE;
     let mut buf = [0u8; 16384];
     let mut total = 0usize;
     let header_end = loop {
@@ -1085,11 +1524,24 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
             let _ = write_http_response(
                 stream,
                 "413 Payload Too Large",
-                "text/plain",
+                "text/plain; charset=utf-8",
                 b"Payload Too Large",
             );
             return None;
         }
+        let now = Instant::now();
+        if now >= req_deadline {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = write_http_response(
+                stream,
+                "408 Request Timeout",
+                "text/plain; charset=utf-8",
+                b"Request Timeout",
+            );
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some((req_deadline - now).max(Duration::from_millis(1))));
+
         match stream.read(&mut buf[total..]) {
             Ok(0) => return None,
             Ok(n) => {
@@ -1099,15 +1551,26 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
-                continue;
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                let _ = write_http_response(
+                    stream,
+                    "408 Request Timeout",
+                    "text/plain; charset=utf-8",
+                    b"Request Timeout",
+                );
+                return None;
             }
             Err(_) => return None,
         }
     };
 
-    let (method, path, content_len) = {
+    let (method, path, content_len, host_hdr, origin_hdr, sec_fetch_site, content_type) = {
         let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
         let mut lines = header_str.lines();
         let req_line = lines.next()?;
@@ -1117,20 +1580,114 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
         let path = raw_target.split('?').next().unwrap_or(raw_target).to_owned();
 
         let mut content_len = 0usize;
+        let mut host_hdr: Option<String> = None;
+        let mut origin_hdr: Option<String> = None;
+        let mut sec_fetch_site: Option<String> = None;
+        let mut content_type: Option<String> = None;
+
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    content_len = match val.parse::<usize>() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            let _ = write_http_response(
+                                stream,
+                                "400 Bad Request",
+                                "text/plain; charset=utf-8",
+                                b"Invalid Content-Length",
+                            );
+                            return None;
+                        }
+                    };
+                } else if key.eq_ignore_ascii_case("host") {
+                    host_hdr = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("origin") {
+                    origin_hdr = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                    sec_fetch_site = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(val.to_owned());
                 }
             }
         }
-        (method, path, content_len)
+        (
+            method,
+            path,
+            content_len,
+            host_hdr,
+            origin_hdr,
+            sec_fetch_site,
+            content_type,
+        )
     };
+
+    if let Some(auth_chk) = authority {
+        let Some(ref h) = host_hdr else {
+            let _ = write_http_response(
+                stream,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                b"Missing Host header",
+            );
+            return None;
+        };
+        if !auth_chk.is_allowed_host(h) {
+            let _ = write_http_response(
+                stream,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                b"Rejected unexpected Host header",
+            );
+            return None;
+        }
+        if method == "POST" {
+            if let Some(ref sfs) = sec_fetch_site {
+                if sfs.eq_ignore_ascii_case("cross-site") {
+                    let _ = write_http_response(
+                        stream,
+                        "403 Forbidden",
+                        "text/plain; charset=utf-8",
+                        b"Cross-site request rejected",
+                    );
+                    return None;
+                }
+            }
+            if let Some(ref orig) = origin_hdr {
+                if !auth_chk.is_allowed_origin(orig) {
+                    let _ = write_http_response(
+                        stream,
+                        "403 Forbidden",
+                        "text/plain; charset=utf-8",
+                        b"Cross-origin request rejected",
+                    );
+                    return None;
+                }
+            }
+            let ct_ok = content_type
+                .as_deref()
+                .and_then(|ct| ct.split(';').next())
+                .map(|m| m.trim().eq_ignore_ascii_case("application/json"))
+                .unwrap_or(false);
+            if !ct_ok {
+                let _ = write_http_response(
+                    stream,
+                    "415 Unsupported Media Type",
+                    "text/plain; charset=utf-8",
+                    b"Content-Type must be application/json",
+                );
+                return None;
+            }
+        }
+    }
+
     if content_len > 8192 {
         let _ = write_http_response(
             stream,
             "413 Payload Too Large",
-            "text/plain",
+            "text/plain; charset=utf-8",
             b"Body Too Large",
         );
         return None;
@@ -1145,27 +1702,49 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
     }
     let mut chunk = [0u8; 4096];
     while body_bytes.len() < content_len {
+        let now = Instant::now();
+        if now >= req_deadline {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = write_http_response(
+                stream,
+                "408 Request Timeout",
+                "text/plain; charset=utf-8",
+                b"Timeout reading body",
+            );
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some((req_deadline - now).max(Duration::from_millis(1))));
+
         let rem = (content_len - body_bytes.len()).min(chunk.len());
         match stream.read(&mut chunk[..rem]) {
-            Ok(0) => break,
+            Ok(0) => {
+                let _ = write_http_response(
+                    stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    b"Truncated HTTP request body",
+                );
+                return None;
+            }
             Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
             Err(_) => {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
                 let _ = write_http_response(
                     stream,
                     "408 Request Timeout",
-                    "text/plain",
+                    "text/plain; charset=utf-8",
                     b"Timeout reading body",
                 );
                 return None;
             }
         }
     }
-    Some((method, path, body_bytes))
+    Some(ParsedHttpRequest {
+        method,
+        path,
+        body_bytes,
+    })
 }
 
 // ============================================================================
@@ -1226,6 +1805,9 @@ pub fn encrypt_submission_for_server(
     let server_public = PublicKey::from(*server_pub_bytes);
 
     let shared = client_secret.diffie_hellman(&server_public);
+    if shared.as_bytes().iter().all(|&b| b == 0) {
+        return Err("rejected low-order X25519 public key".to_string());
+    }
     let hk = Hkdf::<Sha256>::new(Some(pair_token.as_bytes()), shared.as_bytes());
     let mut key = [0u8; 32];
     hk.expand(HKDF_INFO_V1, &mut key)
@@ -1269,6 +1851,9 @@ fn decrypt_envelope(
     let ciphertext = decode_b64_flexible(&env.ciphertext_b64)?;
 
     let shared = server_secret.diffie_hellman(&PublicKey::from(client_pk_arr));
+    if shared.as_bytes().iter().all(|&b| b == 0) {
+        return Err("rejected low-order X25519 public key".to_string());
+    }
     let hk = Hkdf::<Sha256>::new(Some(pair_token.as_bytes()), shared.as_bytes());
     let mut key = [0u8; 32];
     hk.expand(HKDF_INFO_V1, &mut key)
@@ -1351,16 +1936,19 @@ impl EphemeralLanAuthSession {
             pairing_url,
             pair_token: pair_token.clone(),
             server_public_key_b64url: server_pub_b64url,
+            bundle_hash_b64url: String::new(),
             verification_pin: verification_pin.clone(),
             ttl,
         };
 
+        let authority = AllowedHttpAuthority::new(bind_ip, display_lan_ip, listen_port);
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_clone = Arc::clone(&cancel_flag);
 
         let worker = thread::spawn(move || {
             run_ephemeral_http_loop(
                 listener,
+                authority,
                 pair_token,
                 verification_pin,
                 server_secret,
@@ -1409,8 +1997,10 @@ impl Drop for EphemeralLanAuthSession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_ephemeral_http_loop(
     listener: TcpListener,
+    authority: AllowedHttpAuthority,
     pair_token: String,
     verification_pin: String,
     server_secret: StaticSecret,
@@ -1419,12 +2009,14 @@ fn run_ephemeral_http_loop(
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<LanSessionResult, String> {
     let deadline = Instant::now() + ttl;
+    let shared_authority = Arc::new(authority);
     let get_route = Arc::new(format!("/pair/{pair_token}"));
     let post_route = Arc::new(format!("/pair/{pair_token}/submit"));
     let shared_token = Arc::new(pair_token);
     let shared_pin = Arc::new(verification_pin);
     let shared_secret = Arc::new(server_secret);
     let shared_pub_b64 = Arc::new(server_pub_b64);
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     let (tx, rx) = mpsc::channel::<CompanionSubmission>();
 
@@ -1443,12 +2035,25 @@ fn run_ephemeral_http_loop(
             Ok((mut stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_LAN_CONNS {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    let _ = write_http_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        b"Too Many Concurrent Connections",
+                    );
+                    continue;
+                }
+                let _ = stream.set_read_timeout(Some(HTTP_REQUEST_DEADLINE));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                active_conns.fetch_add(1, Ordering::AcqRel);
+                let conn_guard = ActiveConnGuard(Arc::clone(&active_conns));
 
                 let remaining = deadline
                     .saturating_duration_since(Instant::now())
                     .as_secs();
+                let auth_chk = Arc::clone(&shared_authority);
                 let get_r = Arc::clone(&get_route);
                 let post_r = Arc::clone(&post_route);
                 let tok = Arc::clone(&shared_token);
@@ -1458,8 +2063,10 @@ fn run_ephemeral_http_loop(
                 let tx_conn = tx.clone();
 
                 thread::spawn(move || {
+                    let _guard = conn_guard;
                     if let Some(submission) = handle_single_http_conn(
                         &mut stream,
+                        &auth_chk,
                         &get_r,
                         &post_r,
                         &tok,
@@ -1488,6 +2095,7 @@ fn run_ephemeral_http_loop(
 #[allow(clippy::too_many_arguments)]
 fn handle_single_http_conn(
     stream: &mut TcpStream,
+    authority: &AllowedHttpAuthority,
     get_route: &str,
     post_route: &str,
     pair_token: &str,
@@ -1496,7 +2104,10 @@ fn handle_single_http_conn(
     server_pub_b64: &str,
     remaining_secs: u64,
 ) -> Option<CompanionSubmission> {
-    let (method, path, body_bytes) = read_http_request(stream)?;
+    let req = read_http_request(stream, Some(authority))?;
+    let method = req.method;
+    let path = req.path;
+    let body_bytes = req.body_bytes;
 
     if method == "GET" && path == get_route {
         let html = format!(
@@ -1560,7 +2171,7 @@ fn write_http_response(
     body: &[u8],
 ) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store, no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store, no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -1797,8 +2408,9 @@ const MOBILE_V2_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
     }
     return bigToBytesLE((acc + s) & ((1n << 128n) - 1n), 16);
   }
-  function aeadSeal(key, obj) {
-    const nonce = new Uint8Array(12); window.crypto.getRandomValues(nonce);
+  function aeadSeal(key, obj, nonceOpt) {
+    const nonce = nonceOpt || (() => { const n = new Uint8Array(12); window.crypto.getRandomValues(n); return n; })();
+    if (nonce.length !== 12) throw new Error("Nonce 长度异常");
     const pt = new TextEncoder().encode(JSON.stringify(obj));
     const otk = chacha20Block(key, 0, nonce).subarray(0, 32);
     const ct = new Uint8Array(pt.length);
@@ -1806,13 +2418,14 @@ const MOBILE_V2_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
       const ks = chacha20Block(key, ctr, nonce);
       for (let i = 0; i < Math.min(64, pt.length - off); i++) ct[off + i] = pt[off + i] ^ ks[i];
     }
+    pt.fill(0);
     const tag = poly1305Tag(otk, ct), full = new Uint8Array(ct.length + 16);
     full.set(ct, 0); full.set(tag, ct.length);
     return { nonce: bytesToB64Url(nonce), ciphertext: bytesToB64Url(full) };
   }
   function aeadOpen(key, frame) {
     const nonce = b64UrlToBytes(frame.nonce), full = b64UrlToBytes(frame.ciphertext);
-    if (full.length < 16) throw new Error("密文长度异常");
+    if (nonce.length !== 12 || full.length < 16) throw new Error("密文长度异常");
     const ct = full.subarray(0, full.length - 16), tag = full.subarray(full.length - 16);
     const otk = chacha20Block(key, 0, nonce).subarray(0, 32), exp = poly1305Tag(otk, ct);
     let diff = 0; for (let i = 0; i < 16; i++) diff |= tag[i] ^ exp[i];
@@ -1822,7 +2435,9 @@ const MOBILE_V2_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
       const ks = chacha20Block(key, ctr, nonce);
       for (let i = 0; i < Math.min(64, ct.length - off); i++) pt[off + i] = ct[off + i] ^ ks[i];
     }
-    return JSON.parse(new TextDecoder().decode(pt));
+    const decoded = new TextDecoder().decode(pt);
+    pt.fill(0);
+    return JSON.parse(decoded);
   }
 
   async function sendAction(actionObj) {
@@ -1837,18 +2452,28 @@ const MOBILE_V2_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
 
   (async () => {
     try {
-      const hashSpk = new URLSearchParams(location.hash.replace(/^#/, "")).get("spk") || FALLBACK_SPK;
+      const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+      const hashSpk = (hashParams.get("spk") || "").trim();
+      const hashBh = (hashParams.get("bh") || "").trim();
+      if (!hashSpk) throw new Error("缺少设备安全公钥参数（#spk），请重新扫描掌机完整二维码");
       const serverPub = b64UrlToBytes(hashSpk);
+      if (serverPub.length !== 32) throw new Error("安全公钥长度异常，请重新扫描二维码");
       const sk = new Uint8Array(32); window.crypto.getRandomValues(sk);
       const base = new Uint8Array(32); base[0] = 9;
       const clientPub = x25519(sk, base);
       const shared = x25519(sk, serverPub);
+      if (shared.every(b => b === 0)) {
+        sk.fill(0);
+        throw new Error("拒绝低阶 X25519 公钥");
+      }
       const enc = new TextEncoder(), salt = enc.encode(PAIR_TOKEN);
       const pEnc = enc.encode("sharlayan-lan-v2-enc"), pSas = enc.encode("sharlayan-lan-v2-sas");
       const infoEnc = new Uint8Array(pEnc.length + 64); infoEnc.set(pEnc, 0); infoEnc.set(clientPub, pEnc.length); infoEnc.set(serverPub, pEnc.length + 32);
       const infoSas = new Uint8Array(pSas.length + 64); infoSas.set(pSas, 0); infoSas.set(clientPub, pSas.length); infoSas.set(serverPub, pSas.length + 32);
       sessionKey = hkdfSha256(shared, salt, infoEnc, 32);
       const sasBytes = hkdfSha256(shared, salt, infoSas, 4);
+      sk.fill(0);
+      shared.fill(0);
       const sasCode = String((new DataView(sasBytes.buffer, sasBytes.byteOffset, 4).getUint32(0, false)) % 10000).padStart(4, "0");
 
       const hsResp = await fetch(`/pair/${PAIR_TOKEN}/api/handshake`, {
@@ -1858,6 +2483,7 @@ const MOBILE_V2_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
       });
       const hsJson = await hsResp.json();
       if (!hsResp.ok || hsJson.serverPublicKey !== hashSpk) throw new Error(hsJson.error || "公钥指纹不一致，连接已中止");
+      if (hashBh && hsJson.bundleHash && hsJson.bundleHash !== hashBh) throw new Error("前端资源完整性指纹不一致，连接已中止");
       document.getElementById("sasDisplay").textContent = sasCode;
       document.getElementById("btnConfirmSas").disabled = false;
     } catch (e) { showErr(e.message || "握手失败"); }
@@ -2259,5 +2885,337 @@ mod tests {
             _ => panic!("expected Submitted result"),
         }
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    #[test]
+    fn matches_cross_language_shared_kat_vector_and_redacts_pairing_ticket_debug() {
+        let mut client_sk_bytes = [0u8; 32];
+        let mut server_sk_bytes = [0u8; 32];
+        for i in 0..32 {
+            client_sk_bytes[i] = (i as u8) + 1;
+            server_sk_bytes[i] = 0xa1 + (i as u8);
+        }
+        let client_sk = StaticSecret::from(client_sk_bytes);
+        let server_sk = StaticSecret::from(server_sk_bytes);
+        let client_pk = *PublicKey::from(&client_sk).as_bytes();
+        let server_pk = *PublicKey::from(&server_sk).as_bytes();
+        let pair_token = "00112233445566778899aabbccddeeff";
+
+        assert_eq!(
+            B64URL_NOPAD.encode(client_pk),
+            "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw"
+        );
+        assert_eq!(
+            B64URL_NOPAD.encode(server_pk),
+            "rUOL-uMfbAk9YdQzklXqeYCSyfrdB7l4J_Swrp3ufBw"
+        );
+
+        let (c_key, c_sas) =
+            derive_v2_session_keys(&client_sk, &server_pk, pair_token, &client_pk, &server_pk)
+                .unwrap();
+        let (s_key, s_sas) =
+            derive_v2_session_keys(&server_sk, &client_pk, pair_token, &client_pk, &server_pk)
+                .unwrap();
+        assert_eq!(c_key, s_key);
+        assert_eq!(
+            B64URL_NOPAD.encode(c_key),
+            "uiwYbSih3d6aqB4wZuaDfR96qIwH_opcB4hTgyEYTxk"
+        );
+        assert_eq!(c_sas, "3590");
+        assert_eq!(s_sas, "3590");
+
+        let nonce = [
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0,
+        ];
+        let frame =
+            encrypt_v2_json_with_nonce(&c_key, &nonce, &LanClientAction::ConfirmSas).unwrap();
+        assert_eq!(frame.nonce, "ECAwQFBgcICQoLDA");
+        assert_eq!(
+            frame.ciphertext,
+            "byEoU8SQmQVy3T3I2HyYzrJZauTq3_cETdAcIlwEUgaxC-MCF-8"
+        );
+
+        // Low-order X25519 public key (all-zero point) must be rejected
+        let zero_pk = [0u8; 32];
+        assert!(
+            derive_v2_session_keys(&client_sk, &zero_pk, pair_token, &client_pk, &zero_pk).is_err()
+        );
+
+        // LanPairingTicket Debug must redact token, pairing URL, and static PIN
+        let ticket = LanPairingTicket {
+            listen_port: 54321,
+            pairing_url: "http://192.168.1.9:54321/pair/SECRET_PAIR_TOKEN_HEX#spk=abc".into(),
+            pair_token: "SECRET_PAIR_TOKEN_HEX".into(),
+            server_public_key_b64url: "pub_b64".into(),
+            bundle_hash_b64url: "bh_b64".into(),
+            verification_pin: "9876".into(),
+            ttl: Duration::from_secs(180),
+        };
+        let dbg_str = format!("{ticket:?}");
+        assert!(!dbg_str.contains("SECRET_PAIR_TOKEN_HEX"));
+        assert!(!dbg_str.contains("9876"));
+        assert!(dbg_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn enforces_v2_negative_paths_replay_rejection_headers_and_ttl_expiry() {
+        // 1. Short TTL expiry tears down session promptly
+        let short_sess = EphemeralLanAuthV2Session::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "127.0.0.1",
+            Duration::from_millis(120),
+            MockFiveStepBackend,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let short_port = short_sess.ticket().listen_port;
+        assert!(matches!(
+            short_sess.wait().unwrap(),
+            LanV2SessionResult::TimedOut
+        ));
+        assert!(TcpStream::connect(("127.0.0.1", short_port)).is_err());
+
+        // 2. Full negative matrix: Host/Origin/CSRF, 403 pre-handshake, 403 pre-SAS, 400 bad tag,
+        //    400 AEAD replay, and 410 post-completion
+        let session = EphemeralLanAuthV2Session::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "127.0.0.1",
+            Duration::from_secs(10),
+            MockFiveStepBackend,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let port = session.ticket().listen_port;
+        let token = session.ticket().pair_token.clone();
+        let spk_b64 = session.ticket().server_public_key_b64url.clone();
+        assert!(session.ticket().pairing_url.contains("&bh="));
+        let server_pk: [u8; 32] = decode_b64_flexible(&spk_b64).unwrap().try_into().unwrap();
+
+        let send_raw = |raw_req: &[u8]| -> (String, Vec<u8>) {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(raw_req).unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            let split = find_subslice(&raw, b"\r\n\r\n").unwrap();
+            (
+                String::from_utf8_lossy(&raw[..split]).into_owned(),
+                raw[split + 4..].to_vec(),
+            )
+        };
+
+        // DNS rebinding Host rejection
+        let (rebind_hdr, _) = send_raw(
+            format!("GET /pair/{token}/api/meta HTTP/1.1\r\nHost: evil.rebind.test\r\n\r\n")
+                .as_bytes(),
+        );
+        assert!(rebind_hdr.starts_with("HTTP/1.1 403"), "got: {rebind_hdr}");
+
+        // Cross-origin POST rejection
+        let (csrf_hdr, _) = send_raw(
+            format!(
+                "POST /pair/{token}/api/handshake HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        );
+        assert!(csrf_hdr.starts_with("HTTP/1.1 403"), "got: {csrf_hdr}");
+
+        // Simple-form Content-Type rejection
+        let (ct_hdr, _) = send_raw(
+            format!(
+                "POST /pair/{token}/api/handshake HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        );
+        assert!(ct_hdr.starts_with("HTTP/1.1 415"), "got: {ct_hdr}");
+
+        let post_json = |route: &str, body: &[u8]| -> (String, Vec<u8>) {
+            let mut req = format!(
+                "POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(body);
+            send_raw(&req)
+        };
+
+        // Pre-handshake `/api/action` -> 403 Forbidden
+        let dummy_frame = serde_json::to_vec(&V2CipherFrame {
+            nonce: B64URL_NOPAD.encode([1u8; 12]),
+            ciphertext: B64URL_NOPAD.encode([2u8; 32]),
+        })
+        .unwrap();
+        let (pre_hs_hdr, _) = post_json(&format!("/pair/{token}/api/action"), &dummy_frame);
+        assert!(pre_hs_hdr.starts_with("HTTP/1.1 403"), "got: {pre_hs_hdr}");
+
+        // Handshake
+        let client_sk = StaticSecret::from([0x42u8; 32]);
+        let client_pk = *PublicKey::from(&client_sk).as_bytes();
+        let (k_enc, _) =
+            derive_v2_session_keys(&client_sk, &server_pk, &token, &client_pk, &server_pk).unwrap();
+        let hs_body = serde_json::to_vec(&serde_json::json!({
+            "clientPublicKey": B64URL_NOPAD.encode(client_pk)
+        }))
+        .unwrap();
+        let (hs_hdr, _) = post_json(&format!("/pair/{token}/api/handshake"), &hs_body);
+        assert!(hs_hdr.starts_with("HTTP/1.1 200 OK"));
+
+        // Tampered Poly1305 tag -> 400 Bad Request (and must NOT burn the nonce!)
+        let valid_sas_frame = encrypt_v2_json(&k_enc, &LanClientAction::ConfirmSas).unwrap();
+        let mut tampered_ct = decode_b64_flexible(&valid_sas_frame.ciphertext).unwrap();
+        *tampered_ct.last_mut().unwrap() ^= 0x01;
+        let bad_frame_bytes = serde_json::to_vec(&V2CipherFrame {
+            nonce: valid_sas_frame.nonce.clone(),
+            ciphertext: B64URL_NOPAD.encode(&tampered_ct),
+        })
+        .unwrap();
+        let (bad_tag_hdr, _) = post_json(&format!("/pair/{token}/api/action"), &bad_frame_bytes);
+        assert!(
+            bad_tag_hdr.starts_with("HTTP/1.1 400"),
+            "got: {bad_tag_hdr}"
+        );
+
+        // Pre-SAS credential submission -> 403 Forbidden
+        let pre_sas_cred = serde_json::to_vec(
+            &encrypt_v2_json(
+                &k_enc,
+                &LanClientAction::SubmitAccount {
+                    account: "push_user".into(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (pre_sas_hdr, _) = post_json(&format!("/pair/{token}/api/action"), &pre_sas_cred);
+        assert!(
+            pre_sas_hdr.starts_with("HTTP/1.1 403"),
+            "got: {pre_sas_hdr}"
+        );
+
+        // Valid ConfirmSas succeeds (same nonce whose tampered copy was rejected above!)
+        let valid_sas_bytes = serde_json::to_vec(&valid_sas_frame).unwrap();
+        let (ok_sas_hdr, _) = post_json(&format!("/pair/{token}/api/action"), &valid_sas_bytes);
+        assert!(ok_sas_hdr.starts_with("HTTP/1.1 200 OK"));
+
+        // Replaying the exact same `valid_sas_frame` MUST be rejected with 400 Bad Request!
+        let (replay_hdr, replay_body) =
+            post_json(&format!("/pair/{token}/api/action"), &valid_sas_bytes);
+        assert!(replay_hdr.starts_with("HTTP/1.1 400"), "got: {replay_hdr}");
+        assert!(String::from_utf8_lossy(&replay_body).contains("replayed"));
+
+        session.cancel();
+    }
+
+    #[test]
+    fn verifies_static_dist_sha256_manifest_and_rejects_tampered_dist() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sharlayan-lan-dist-test-{}-{}",
+            std::process::id(),
+            rand::thread_rng().next_u64()
+        ));
+        fs::create_dir_all(tmp_dir.join("assets")).unwrap();
+        let index_bytes = b"<!doctype html><html><script src=\"/assets/app.js\"></script></html>";
+        let js_bytes = b"console.log('verified-lan-bundle');";
+        fs::write(tmp_dir.join("index.html"), index_bytes).unwrap();
+        fs::write(tmp_dir.join("assets/app.js"), js_bytes).unwrap();
+
+        let sums = format!(
+            "{}  assets/app.js\n{}  index.html\n",
+            hex_lower(&Sha256::digest(js_bytes)),
+            hex_lower(&Sha256::digest(index_bytes)),
+        );
+        fs::write(tmp_dir.join("sha256sums.txt"), sums).unwrap();
+
+        // 1. Valid manifest serves verified snapshot and blocks `sha256sums.txt` exposure
+        {
+            let sess = EphemeralLanAuthV2Session::start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "127.0.0.1",
+                Duration::from_secs(5),
+                MockFiveStepBackend,
+                Some(tmp_dir.clone()),
+                |_| {},
+            )
+            .unwrap();
+            let port = sess.ticket().listen_port;
+            let tok = sess.ticket().pair_token.clone();
+
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(
+                format!("GET /pair/{tok} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"));
+            assert!(resp.contains("/assets/app.js"));
+
+            // sha256sums.txt must not be served
+            let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s2.write_all(
+                format!(
+                    "GET /pair/{tok}/sha256sums.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut resp2 = String::new();
+            s2.read_to_string(&mut resp2).unwrap();
+            assert!(resp2.starts_with("HTTP/1.1 403"));
+        }
+
+        // 2. Tampering `assets/app.js` causes manifest verification to reject the dist and fall back
+        fs::write(tmp_dir.join("assets/app.js"), b"evil_keylogger()").unwrap();
+        assert!(load_verified_web_dist(&tmp_dir, false).is_none());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn times_out_idle_slowloris_connections_and_recovers_all_slots() {
+        let sess = EphemeralLanAuthV2Session::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "127.0.0.1",
+            Duration::from_secs(12),
+            MockFiveStepBackend,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let port = sess.ticket().listen_port;
+        let tok = sess.ticket().pair_token.clone();
+
+        // Open 4 half-open Slowloris connections that send partial headers without `\r\n\r\n`
+        let mut slow_conns = Vec::new();
+        for _ in 0..4 {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.write_all(b"GET /pair/slow HTTP/1.1\r\nHost: localhost")
+                .unwrap();
+            slow_conns.push(c);
+        }
+
+        // Wait for HTTP_REQUEST_DEADLINE (5s) + margin: every half-open socket must receive 408 and close!
+        for mut c in slow_conns {
+            c.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 408"),
+                "expected 408 timeout on slowloris socket, got: {resp}"
+            );
+        }
+
+        // Legitimate client request immediately succeeds afterward
+        let mut ok_conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        ok_conn
+            .write_all(
+                format!("GET /pair/{tok}/api/meta HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+        let mut ok_resp = String::new();
+        ok_conn.read_to_string(&mut ok_resp).unwrap();
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
+        sess.cancel();
     }
 }

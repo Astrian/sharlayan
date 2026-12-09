@@ -30,12 +30,14 @@ export interface LanMetaResponse {
 	protocol: string
 	ttlSeconds: number
 	serverPublicKey: string
+	bundleHash?: string
 }
 
 export interface LanHandshakeResponse {
 	ok: boolean
 	serverPublicKey: string
 	ttlSeconds: number
+	bundleHash?: string
 	error?: string
 }
 
@@ -43,6 +45,7 @@ export interface PairingLocation {
 	baseUrl: string
 	pairToken: string
 	serverPublicKeyB64Url: string
+	bundleHash?: string
 }
 
 export type LanErrorTier = "recoverable" | "fatal"
@@ -53,6 +56,7 @@ export type LanErrorCode =
 	| "NETWORK_TRANSIENT"
 	| "MISSING_PAIRING_PARAMS"
 	| "KEY_PIN_MISMATCH"
+	| "BUNDLE_HASH_MISMATCH"
 	| "SESSION_LOCKED"
 	| "SESSION_EXPIRED"
 	| "SESSION_TIMEOUT"
