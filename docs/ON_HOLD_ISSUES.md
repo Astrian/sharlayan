@@ -18,3 +18,31 @@
   - 提供「修复/重建兼容层 Prefix」入口：仅重置 `compat_data/pfx` 并重新执行 `prepare_prefix_compat`（不动游戏本体，保护 `My Games/FINAL FANTASY XIV` 本地配置）
   - 未检测到任何 Proton / SteamLinuxRuntime 时，给出清晰的引导提示而非底层报错
 - [ ] 叨鱼一键登录无法触发
+- [x] 将「SD 卡直接写入」升级为「资源整理优化 → 整理方案」（二选一方案：内置高速存储显示「注重质量 / 注重速度」，MicroSD 显示「注重质量 / 注重效率」）
+  - 背景与真机实测依据：
+    - **NVMe SSD**：一读三算已落地 `>= 16 MiB` 三路并行 MD5 流水线（`AsyncMd5Hasher`，真机 `7.57 → 7.58` `12.53 GiB` 文件由 `61.4s` 降至 `24.8s`，`~520 MiB/s`），已反超「原地合并 + 补一次顺序读 MD5」（`31.0s`），因此无需 3 档拖杆，保留「注重质量」与「注重速度」二选一即可
+    - **掌机真实 MicroSD（`ext4`）**：
+      - 小版本 `7.57 → 7.58`（`4.35 GiB` `060000.win32.dat0`）：「注重质量」`125.0s`（`35.6 MiB/s`，整包 50 GiB 约 `~24 分钟`），原地合并仅 `1.74s`（`.delta` 在 SSD）/ `1.92s`（`.delta` 在 SD，仅差 `0.17s`，实锤与「SD 卡直接写入」合一几乎无争用）
+      - 大补丁/跨资料片 `1 GiB`（`16 KiB` 窗口）：**末尾大幅追加 `+400 MiB`** 原地合并 `17.0s` vs 「注重质量」`36.0s`（快 `2.11×`）；但 **`25%` 高度离散改写（`4,096 × 64 KiB` 随机块）** 因触发 MicroSD FTL 擦除块 RMW 悬崖，原地合并反慢至 `38.3s`（「注重质量」仅 `28.9s`），`45%` 离散改写（`819 × 576 KiB` 块）为 `31.1s` vs 「注重质量」`28.8s`
+  - 方案行为（替代现有「SD 卡直接写入」，对 NVMe 与 MicroSD 均可见可用，不再对 SSD 置灰；默认「注重质量」）：
+    - **注重质量（默认 · 稳妥安全）**：全部走一读三算 + 并行 MD5 流水线 + `.sharlayan.tmp` 原子替换（100% 全量 `OriginMD5` / `Adler-32` / `ResultMD5` 强校验）；游戏在 MicroSD 时 `.zip` 照旧暂存在内置 SSD（`~/.cache/sharlayan/staging`）
+    - **注重速度（低空间 / 闪存省写加速）**：
+      - **小文件保护**：`S < 16 MiB`（含 `.exe` / `.index`）强制走「注重质量」原子替换 + 全量 MD5
+      - **尾部追加豁免 + 离散度/擦除块 `O(1)` 实时早停路由**：
+        - **尾部纯追加（`win_start >= orig_size`）**：纯顺序写且零 Undo Journal 备份开销，不计入覆写比例与离散度惩罚
+        - **原区间覆写（`win_start < orig_size`）**：利用 VCDIFF 目标偏移单调递增特性，在 Phase 1 仅用 4 个栈变量（`last_dirty_end`、`overwrite_extents`、`last_erase_blk`、`dirty_erase_blks`，`0` 额外磁盘 I/O、`< 1 ms` CPU、`~40 B` 栈）实时合并相邻 `16 KiB` 窗口并去重统计命中的 `8 MiB` 擦除块；一旦触发 `overwrite_extents > 512`（防 SD 卡随机写 RMW 悬崖）或 `dirty_erase_blks * 8 MiB / orig_size > 25%`（MicroSD）/ `30%`（NVMe）或内存配额超限，立刻早停并回退「注重质量」原子替换
+      - **MicroSD 暂存联动**：游戏在 MicroSD 时同时将 `.zip` 直接暂存至目标 SD 卡，彻底免占内置 SSD 空间
+      - **校验策略**：走原地合并的文件仅验变更窗口 `VCD_ADLER32`（跳过整文件 MD5 重读）
+  - 空间复杂度权衡：
+    - **注重质量**：RAM `O(W)` 恒定低内存（每 worker `~32 MiB`，NVMe 4 并发约 `~130 MiB`）；目标盘额外空间 `O(Σ S_active)`（单文件峰值 `12.53 GiB`，4 并发可达 `~27 GiB`）；SD 卡场景内置 SSD 暂存 `O(Z)`
+    - **注重速度（原地合并）**：RAM `O(min(C_ov + C_app, M_cap))`（受全局硬上限 `M_cap = 512 MiB ~ 1 GiB` 封顶，小更新仅 `~10–40 MiB`）；目标盘额外空间 `O(C_ov)`（Undo Journal 仅备份原区间覆写旧字节，相对「注重质量」降至原来的 `1/25 ~ 1/600`，减少约 `96% ~ 99.8%`；小更新单文件仅 `~10–21 MiB`）；内置 SSD 暂存 `0`
+    - **`VerifyIndex` 内置近期修改表**：RAM `O(1)`，与 `VerifyIndex` 共用同一份 `verify-cn-<hash>.json` 原子落盘（额外体积 `O(K)`，通常 `< 100` 条，`< 10 KiB`）
+  - `VerifyIndex` 单文件私有双表互斥与两阶段优先回溯修复：
+    - **单文件原子合并与封装锁死防污染**：将 `recent_unverified`（`#[serde(default)]`，零成本兼容旧缓存）合并进 `VerifyIndex` 并设为私有字段，彻底消除双文件 Split-Brain；`record_inplace_skip_md5` 自动从 `entries` 剔除旧指纹，`record_known_file` 自动清除 `recent_unverified`，加载期同步执行互斥自愈，从根源杜绝 Fast 校验凭借 `stat` 指纹误判干净
+    - 仅记录实际走原地合并且跳过整文件 MD5 的条目（`{ rel_path, patched_at, to_v3 }`，`O(K)` 按近 30 天与最近 5 次版本更新自动裁剪；超期裁掉的条目亦绝不会进入 `entries`；经校验通过、单文件修复或全量替换后自动晋升至 `entries`）
+    - 触发「游戏资源修复」时优先执行 **Phase 1 快速定向回溯**（仅对日志中近期修改过的未校验文件做全量 MD5 校验与定向单文件修复，秒级定位更新异常）；若全部通过再提示用户按需执行 **Phase 2 全量深度校验（110 GiB）**
+  - 引擎、内存与容错铁律：
+    - **单遍试探性 Phase 1 解码（避免 `.zip` 二次解压）与 `16 KiB` 脏区间合并**：真机 `7.57 → 7.58` 实测确认盛趣 `.delta` 采用 `16 KiB` 细粒度 VCDIFF 窗口（单文件可达 82 万窗）；在 `sharlayan-core::patch` 流式读取 `.delta` 时边解析边把变更窗口解码进内存槽并合并相邻脏区间（Extent Coalescing，避免 Phase 2 产生碎小写入）；全程未超阈值则直接进入 Phase 2 落盘（`.delta` 仅解压 1 遍，不读未改动源区间）；中途早停或配额不足则立刻释放内存槽并回退一读三算原子替换
+    - **三条正确性与崩溃恢复铁律**：① **防 `COPY` 先写后读**：Phase 1 必须将全部变更窗口解码进内存槽并关闭只读句柄后，Phase 2 才可打开目标文件覆写；② **Journal 先落盘**：`<target>.sharlayan-journal.tmp` 写完必须先 `fsync(journal) + fsync(parent_dir)` 再写目标文件，目标文件 `fsync` 完成后才删 journal；③ **恢复顺序写死**：启动/重放时必须**先执行残留 `.sharlayan-journal.tmp` 回滚自愈 → 再执行 `game/.sharlayan-step-tx.json` 跳级事务对账**
+    - 增加全局原地合并内存预算配额（多并发 worker 共享上限 `512 MiB ~ 1 GiB`），拿不到配额时平滑回退至恒定低内存的一读三算流式合并，保护掌机 16 GB 共享内存
+    - 对应调整合并前目标盘空间预检逻辑，并保留 `config.json` 中 `sdcard_direct_write` 字段的反序列化向后兼容

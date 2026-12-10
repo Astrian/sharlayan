@@ -1463,3 +1463,384 @@ fn security_redline_secret_redaction_and_risk_control_classification_audit() {
     assert!(!is_cas_risk_control_error("账号或密码错误 (code=-101)"));
     assert!(!is_cas_risk_control_error("网络连接超时"));
 }
+
+#[test]
+fn e2e_faster_preference_pipeline_crash_order_and_two_phase_priority_repair() {
+    use sharlayan_cn::updater::{
+        check_cn_update_plan_with_endpoints, execute_cn_update_plan_with_signer,
+        repair_cn_damaged_files_with_signer, verify_cn_client_with_endpoints,
+        verify_cn_recent_unverified_with_endpoints,
+    };
+    use sharlayan_core::config::AssetMergePreference;
+    use sharlayan_core::patch::{
+        inplace_journal_path_for, try_apply_xdelta3_inplace_with_fault, InPlaceFaultInjection,
+        InPlaceMemoryBudget, InPlaceMergeLimits,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let base_dir = PathBuf::from(format!(
+        "/tmp/sharlayan-qa-e2e-faster-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).unwrap();
+
+    // ------------------------------------------------------------------------
+    // 1. Build realistic mixed-size V1 (`0.0.0.10`) -> V2 (`0.0.0.11`) fixture:
+    //    - `game/ffxiv_dx11.exe`: 64 KiB (< 16 MiB small-file guard -> MUST use AtomicCow + full MD5!)
+    //    - `game/sqpack/ffxiv/040000.win32.dat0`: 16.5 MiB (>= 16 MiB production threshold -> MUST use InPlaceFast!)
+    //    - `game/sqpack/ffxiv/000000.win32.dat0`: 256 KiB untouched file (remains cached in VerifyIndex!)
+    // ------------------------------------------------------------------------
+    let oracle_v1 = base_dir.join("oracle_v1");
+    let oracle_v2 = base_dir.join("oracle_v2");
+    fs::create_dir_all(oracle_v1.join("game/sqpack/ffxiv")).unwrap();
+    fs::create_dir_all(oracle_v2.join("game/sqpack/ffxiv")).unwrap();
+
+    let untouched_dat = deterministic_bytes(0xFA57_0000, 256 * 1024);
+    let v1_exe = deterministic_bytes(0xFA57_0001, 64 * 1024);
+    let mut v2_exe = v1_exe.clone();
+    v2_exe[0..8 * 1024].copy_from_slice(&deterministic_bytes(0xFA57_0002, 8 * 1024));
+
+    let big_len = 16 * 1024 * 1024 + 512 * 1024; // 16.5 MiB (>= 16 MiB real threshold!)
+    let v1_big_dat = deterministic_bytes(0xFA57_1001, big_len);
+    let mut v2_big_dat = v1_big_dat.clone();
+    // Modify two 32 KiB extents + append +64 KiB at tail
+    v2_big_dat[0..32 * 1024].copy_from_slice(&deterministic_bytes(0xFA57_1002, 32 * 1024));
+    v2_big_dat[4 * 1024 * 1024..4 * 1024 * 1024 + 32 * 1024]
+        .copy_from_slice(&deterministic_bytes(0xFA57_1003, 32 * 1024));
+    v2_big_dat.extend_from_slice(&deterministic_bytes(0xFA57_1004, 64 * 1024));
+
+    let v1_ver = b"2026.11.10.0000.0000".to_vec();
+    let v2_ver = b"2026.12.10.0000.0000".to_vec();
+    let v1_xml = r#"<?xmlversion="1.0"encoding="utf-8"?><Root><zone100001900_8847_v3>{"product_name":"zone100001900_8847_v3","version":{"v":"0.0.0.10","view":"2026.11.10.0000.0000_7.57"}}</zone100001900_8847_v3></Root>"#.as_bytes().to_vec();
+    let v2_xml = r#"<?xmlversion="1.0"encoding="utf-8"?><Root><zone100001900_8847_v3>{"product_name":"zone100001900_8847_v3","version":{"v":"0.0.0.11","view":"2026.12.10.0000.0000_7.58"}}</zone100001900_8847_v3></Root>"#.as_bytes().to_vec();
+
+    fs::write(oracle_v1.join("game/ffxiv_dx11.exe"), &v1_exe).unwrap();
+    fs::write(oracle_v1.join("game/sqpack/ffxiv/000000.win32.dat0"), &untouched_dat).unwrap();
+    fs::write(oracle_v1.join("game/sqpack/ffxiv/040000.win32.dat0"), &v1_big_dat).unwrap();
+    fs::write(oracle_v1.join("game/ffxivgame.ver"), &v1_ver).unwrap();
+    fs::write(oracle_v1.join("game/LocalVersion3.xml"), &v1_xml).unwrap();
+
+    fs::write(oracle_v2.join("game/ffxiv_dx11.exe"), &v2_exe).unwrap();
+    fs::write(oracle_v2.join("game/sqpack/ffxiv/000000.win32.dat0"), &untouched_dat).unwrap();
+    fs::write(oracle_v2.join("game/sqpack/ffxiv/040000.win32.dat0"), &v2_big_dat).unwrap();
+    fs::write(oracle_v2.join("game/ffxivgame.ver"), &v2_ver).unwrap();
+    fs::write(oracle_v2.join("game/LocalVersion3.xml"), &v2_xml).unwrap();
+
+    let delta_exe = encode_multi_window_vcdiff(&v1_exe, &v2_exe);
+    let delta_big = encode_multi_window_vcdiff(&v1_big_dat, &v2_big_dat);
+    let delta_ver = encode_multi_window_vcdiff(&v1_ver, &v2_ver);
+
+    let patch_xml = format!(
+        r#"<XMLROOT>
+<DeltaPathInfo>
+  <DeltaPathSubItem Key="game\ffxiv_dx11.exe" Value="Pkg\exe.delta"/>
+  <DeltaPathSubItem Key="game\sqpack\ffxiv\040000.win32.dat0" Value="Pkg\big.delta"/>
+  <DeltaPathSubItem Key="game\ffxivgame.ver" Value="Pkg\ver.delta"/>
+</DeltaPathInfo>
+<OriginMD5Info>
+  <OriginMD5SubItem Key="game\ffxiv_dx11.exe" Value="{}"/>
+  <OriginMD5SubItem Key="game\sqpack\ffxiv\040000.win32.dat0" Value="{}"/>
+  <OriginMD5SubItem Key="game\ffxivgame.ver" Value="{}"/>
+</OriginMD5Info>
+<ResultMD5Info>
+  <ResultMD5SubItem Key="game\ffxiv_dx11.exe" Value="{}"/>
+  <ResultMD5SubItem Key="game\sqpack\ffxiv\040000.win32.dat0" Value="{}"/>
+  <ResultMD5SubItem Key="game\ffxivgame.ver" Value="{}"/>
+</ResultMD5Info>
+</XMLROOT>"#,
+        Md5Hasher::digest_upper_hex(&v1_exe),
+        Md5Hasher::digest_upper_hex(&v1_big_dat),
+        Md5Hasher::digest_upper_hex(&v1_ver),
+        Md5Hasher::digest_upper_hex(&v2_exe),
+        Md5Hasher::digest_upper_hex(&v2_big_dat),
+        Md5Hasher::digest_upper_hex(&v2_ver),
+    );
+    let patch_zip = build_zip(&[
+        ("patch_delta_direct.dat", patch_xml.as_bytes()),
+        ("Pkg\\exe.delta", &delta_exe),
+        ("Pkg\\big.delta", &delta_big),
+        ("Pkg\\ver.delta", &delta_ver),
+    ]);
+
+    // Spin up Mock CDN serving `ver2.dat`, `v2v3Check.json`, signed `10_11.zip`, and `apppc/v2` repair files
+    let mut signed_routes = HashMap::new();
+    let register_apppc = |routes: &mut HashMap<String, Vec<u8>>, rel_norm: &str, data: &[u8]| {
+        let full_u = build_apppc_file_url("http://mock/apppc/v2", CN_GAME_APP_ID, "0.0.0.11", rel_norm);
+        let path_only = full_u.strip_prefix("http://mock").unwrap().to_string();
+        routes.insert(path_only, data.to_vec());
+    };
+    register_apppc(&mut signed_routes, "game/ffxiv_dx11.exe", &v2_exe);
+    register_apppc(&mut signed_routes, "game/sqpack/ffxiv/000000.win32.dat0", &untouched_dat);
+    register_apppc(&mut signed_routes, "game/sqpack/ffxiv/040000.win32.dat0", &v2_big_dat);
+    register_apppc(&mut signed_routes, "game/ffxivgame.ver", &v2_ver);
+    signed_routes.insert("/patches/10_11.zip".to_string(), patch_zip.clone());
+
+    let server = start_mock_cdn_with_origin(signed_routes, HashSet::new(), |origin| {
+        let fl_bytes = server_fetch_raw_fl(&patch_zip, origin, "patches/10_11.zip");
+        let fl_md5 = Md5Hasher::digest_upper_hex(&fl_bytes);
+        let ver2_json = serde_json::json!({
+            "baseUrl": origin,
+            "backupBaseUrl": origin,
+            "areas": [{ "min": "0.0.0.1", "must": "0.0.0.11", "max": "0.0.0.11" }],
+            "packages": [{
+                "name": "10_to_11",
+                "from": "0.0.0.10",
+                "to": "0.0.0.11",
+                "versionView": "2026.12.10.0000.0000_7.58",
+                "fileListUrl": "patches/fl_10_11.dat",
+                "md5": fl_md5
+            }]
+        })
+        .to_string()
+        .into_bytes();
+
+        let v2v3_json = serde_json::json!({
+            "2026.11.10.0000.0000": { "v": "0.0.0.10", "view": "2026.11.10.0000.0000_7.57" },
+            "2026.12.10.0000.0000": { "v": "0.0.0.11", "view": "2026.12.10.0000.0000_7.58" }
+        })
+        .to_string()
+        .into_bytes();
+
+        let all_files_v2 = format!(
+            "{origin}/apppc/v2|{CN_GAME_APP_ID}|0.0.0.11\r\n\
+             game\\ffxiv_dx11.exe|{}|{}\r\n\
+             game\\sqpack\\ffxiv\\000000.win32.dat0|{}|{}\r\n\
+             game\\sqpack\\ffxiv\\040000.win32.dat0|{}|{}\r\n\
+             game\\ffxivgame.ver|{}|{}\r\n",
+            v2_exe.len(),
+            Md5Hasher::digest_upper_hex(&v2_exe),
+            untouched_dat.len(),
+            Md5Hasher::digest_upper_hex(&untouched_dat),
+            v2_big_dat.len(),
+            Md5Hasher::digest_upper_hex(&v2_big_dat),
+            v2_ver.len(),
+            Md5Hasher::digest_upper_hex(&v2_ver),
+        )
+        .into_bytes();
+
+        let mut unsigned = HashMap::new();
+        unsigned.insert("/ver2.dat".to_string(), ver2_json);
+        unsigned.insert("/v2v3Check.json".to_string(), v2v3_json);
+        unsigned.insert("/v2/client_all_files_list.dat".to_string(), all_files_v2);
+        let mut extra_signed = HashMap::new();
+        extra_signed.insert("/patches/fl_10_11.dat".to_string(), fl_bytes);
+        (unsigned, extra_signed)
+    });
+
+    let agent = build_patch_http_agent();
+    let signer = CdnAuthSigner::new_for_testing(2, TEST_CDN_KEY, TEST_REFERER);
+    let control = DownloadControl::unlimited();
+
+    // ------------------------------------------------------------------------
+    // 2. Test Invariant ③ Recovery Order:
+    //    Simulate a crashed client that has BOTH:
+    //    (a) a half-overwritten `040000.win32.dat0` + valid `.sharlayan-journal.tmp`, AND
+    //    (b) an uncommitted `game/.sharlayan-step-tx.json` (`ffxivgame.ver` bumped to V2).
+    //    `check_cn_update_plan_with_endpoints` MUST heal `.sharlayan-journal.tmp` FIRST,
+    //    reconcile `step-tx` back to `0.0.0.10` SECOND, and then `Faster` apply reaches V2 Oracle!
+    // ------------------------------------------------------------------------
+    let work_client = base_dir.join("work_client");
+    copy_dir_all(&oracle_v1, &work_client);
+    let big_dat_path = work_client.join("game/sqpack/ffxiv/040000.win32.dat0");
+    let exe_path = work_client.join("game/ffxiv_dx11.exe");
+
+    // Seed warm V1 `VerifyIndex` before update
+    let mut verify_index = VerifyIndex::default();
+    verify_index.record_known_file(
+        "game/sqpack/ffxiv/000000.win32.dat0",
+        &work_client.join("game/sqpack/ffxiv/000000.win32.dat0"),
+        Md5Hasher::digest_upper_hex(&untouched_dat),
+    );
+    verify_index.record_known_file(
+        "game/sqpack/ffxiv/040000.win32.dat0",
+        &big_dat_path,
+        Md5Hasher::digest_upper_hex(&v1_big_dat),
+    );
+    verify_index.record_known_file(
+        "game/ffxiv_dx11.exe",
+        &exe_path,
+        Md5Hasher::digest_upper_hex(&v1_exe),
+    );
+
+    // Inject mid-overwrite crash on `040000.win32.dat0` + uncommitted `step-tx` journal!
+    let crash_err = try_apply_xdelta3_inplace_with_fault(
+        &big_dat_path,
+        std::io::Cursor::new(&delta_big),
+        &InPlaceMergeLimits::for_storage_kind(StorageKind::RemovableFlash),
+        &InPlaceMemoryBudget::default(),
+        InPlaceFaultInjection::AbortMidTargetOverwrite,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(crash_err.contains("AbortMidTargetOverwrite"));
+    assert!(inplace_journal_path_for(&big_dat_path).exists());
+    assert_ne!(sha256_hex(&fs::read(&big_dat_path).unwrap()), sha256_hex(&v1_big_dat));
+
+    fs::write(work_client.join("game/ffxivgame.ver"), &v2_ver).unwrap();
+    fs::write(
+        work_client.join("game/.sharlayan-step-tx.json"),
+        r#"{"from_v3":"0.0.0.10","from_view":"2026.11.10.0000.0000_7.57","to_v3":"0.0.0.11","to_view":"2026.12.10.0000.0000_7.58"}"#,
+    )
+    .unwrap();
+
+    let v2v3_url = format!("{}/v2v3Check.json", server.base_url);
+    let ver2_url = format!("{}/ver2.dat", server.base_url);
+    let recovered_plan = check_cn_update_plan_with_endpoints(
+        &agent,
+        &work_client,
+        &v2v3_url,
+        &v2v3_url,
+        &ver2_url,
+        &ver2_url,
+    )
+    .expect("plan check must roll back inplace journal first, then reconcile step-tx");
+    assert!(
+        !inplace_journal_path_for(&big_dat_path).exists(),
+        "check_cn_update_plan must roll back and delete .sharlayan-journal.tmp first"
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(&big_dat_path).unwrap()),
+        sha256_hex(&v1_big_dat),
+        "half-overwritten 040000.win32.dat0 must be restored to V1 before planning"
+    );
+    assert_eq!(recovered_plan.local_v3_version, "0.0.0.10");
+    assert_eq!(recovered_plan.steps.len(), 1);
+
+    // Restore `ffxivgame.ver` to V1 (or let deferred marker apply; `ver.delta` expects V1 origin!)
+    fs::write(work_client.join("game/ffxivgame.ver"), &v1_ver).unwrap();
+
+    // ------------------------------------------------------------------------
+    // 3. Execute Update under `AssetMergePreference::Faster` (`注重速度`) on RemovableFlash!
+    // ------------------------------------------------------------------------
+    let big_ino_before = fs::metadata(&big_dat_path).unwrap().ino();
+    let faster_policy = IoSchedulePolicy::from_storage_kind_with_preference(
+        StorageKind::RemovableFlash,
+        &work_client,
+        4,
+        AssetMergePreference::Faster,
+    );
+    let summaries = execute_cn_update_plan_with_signer(
+        &agent,
+        &work_client,
+        &recovered_plan,
+        &faster_policy,
+        &mut verify_index,
+        &control,
+        Some(&signer),
+        &mut |_| {},
+        |_| {},
+    )
+    .expect("Faster in-place update must succeed");
+
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(
+        summaries[0].inplace_applied, 1,
+        "16.5 MiB 040000.win32.dat0 must apply via InPlaceFast"
+    );
+    assert_eq!(
+        summaries[0].inplace_cow_fallbacks, 1,
+        "64 KiB ffxiv_dx11.exe (< 16 MiB) must fall back to AtomicCow + full MD5"
+    );
+    assert_eq!(
+        fs::metadata(&big_dat_path).unwrap().ino(),
+        big_ino_before,
+        "16.5 MiB .dat must preserve inode in-place"
+    );
+    assert_trees_identical_to_oracle(&work_client, &oracle_v2, "Faster Preference Update -> V2");
+
+    // Verify single-file `VerifyIndex` mutual-exclusion invariants:
+    assert!(
+        !verify_index.contains_verified("game/sqpack/ffxiv/040000.win32.dat0"),
+        "MD5-skipped in-place file MUST be evicted from verified entries!"
+    );
+    assert!(
+        verify_index.contains_verified("game/ffxiv_dx11.exe"),
+        "small CoW-verified .exe MUST be recorded in VerifyIndex verified entries"
+    );
+    assert_eq!(verify_index.recent_unverified_len(), 1);
+    assert!(verify_index.has_recent_unverified("game/sqpack/ffxiv/040000.win32.dat0"));
+    assert_eq!(
+        verify_index
+            .get_recent_unverified("game/sqpack/ffxiv/040000.win32.dat0")
+            .unwrap()
+            .to_v3,
+        "0.0.0.11"
+    );
+
+    // ------------------------------------------------------------------------
+    // 4. Two-Phase Priority Rollback Repair (`Phase 1 快速定向回溯`):
+    //    Inject 1-byte corruption into `040000.win32.dat0`, run Phase 1 targeted check ->
+    //    hashes ONLY `1` file (the recent unverified `.dat`, NOT `000000.win32.dat0` or `exe`!),
+    //    repairs it via signed `apppc`, and atomically promotes it inside `VerifyIndex`!
+    // ------------------------------------------------------------------------
+    let all_files_v2_url = format!("{}/v2/client_all_files_list.dat", server.base_url);
+    {
+        use std::os::unix::fs::FileExt;
+        let f = fs::OpenOptions::new().write(true).open(&big_dat_path).unwrap();
+        f.write_all_at(&[v2_big_dat[8192] ^ 0xFF], 8192).unwrap();
+    }
+
+    let (remote_v2, p1_report) = verify_cn_recent_unverified_with_endpoints(
+        &agent,
+        &all_files_v2_url,
+        &all_files_v2_url,
+        &work_client,
+        &faster_policy,
+        &mut verify_index,
+    )
+    .expect("Phase 1 targeted verification must succeed");
+    assert_eq!(
+        p1_report.total_files, 1,
+        "Phase 1 must ONLY scan the 1 entry in VerifyIndex::recent_unverified"
+    );
+    assert_eq!(p1_report.issues.len(), 1);
+    assert_eq!(
+        p1_report.issues[0].rel_path,
+        "game/sqpack/ffxiv/040000.win32.dat0"
+    );
+    assert!(
+        verify_index.has_recent_unverified("game/sqpack/ffxiv/040000.win32.dat0")
+            && !verify_index.contains_verified("game/sqpack/ffxiv/040000.win32.dat0"),
+        "damaged file must stay in recent_unverified (and out of verified entries) until repair finishes"
+    );
+
+    let repaired = repair_cn_damaged_files_with_signer(
+        &agent,
+        &work_client,
+        &remote_v2,
+        &p1_report,
+        &faster_policy,
+        &mut verify_index,
+        Some(&signer),
+        |_| {},
+    )
+    .expect("Phase 1 targeted single-file CDN repair must succeed");
+    assert_eq!(repaired, 1);
+    assert!(
+        verify_index.recent_unverified_is_empty(),
+        "repaired file must be cleared from recent_unverified"
+    );
+    assert!(
+        verify_index.contains_verified("game/sqpack/ffxiv/040000.win32.dat0"),
+        "repaired file must be promoted into VerifyIndex verified entries"
+    );
+    assert_trees_identical_to_oracle(&work_client, &oracle_v2, "Post-Phase1-Repair V2 Oracle");
+
+    // Subsequent Fast Verify hits 100% stat cache (`0` bytes hashed across all 4 files!)
+    let (_, fast_after) = verify_cn_client_with_endpoints(
+        &agent,
+        &all_files_v2_url,
+        &all_files_v2_url,
+        &work_client,
+        VerifyMode::Fast,
+        &faster_policy,
+        &mut verify_index,
+    )
+    .unwrap();
+    assert!(fast_after.is_clean());
+    assert_eq!(fast_after.matched_via_stat_cache, 4);
+    assert_eq!(fast_after.hashed_files, 0);
+
+    let _ = fs::remove_dir_all(&base_dir);
+}

@@ -53,28 +53,52 @@
 
 ## 3. 高性能更新与校验引擎设计细节
 
-### 3.1 流式“一读三算”零回读管道（Streaming Tee Pipeline）
+### 3.1 流式“一读三算”零回读与并行 MD5 流水线（Streaming Tee & Pipelined MD5）
 
-官方更新器处理单个 2GB `.dat` 文件通常产生约 `6GB 读 + 2GB 写` 的磁盘流量。Sharlayan 将其压缩为极限的 `2GB 读 + 2GB 写`：
+官方传统更新器处理单个 `.dat` 文件通常产生约 `3× 读 + 1× 写` 的磁盘流量（合并前/后独立 MD5 + 整文件重建），且单线程串行执行。Sharlayan 将其压缩为极限的 `1× 顺序读 + 1× 顺序写`，并在大文件上进一步把双 MD5 卸载至独立流水线线程：
 
-1. 打开旧文件顺序读取流（配置 8MB Buffer，Linux 下调用 `posix_fadvise(..., POSIX_FADV_SEQUENTIAL)` 提示内核预读）。
+1. 打开旧文件顺序读取流（配置 4–8 MiB Buffer，Linux 下调用 `posix_fadvise(..., POSIX_FADV_SEQUENTIAL)` 提示内核预读）。
 2. 读取块在内存中分流（Tee）：
    - 一路进入 `OldFileMd5Hasher`；
-   - 一路作为 Source Window 喂给流式 `XDelta3` 解码器（内部滑动目标字典采用预分配容量的 `VecDeque<u8>` 环形缓冲，搭配 Zip 内 `256 KiB BufReader`，彻底消除数万个 VCDIFF 窗口合并大体积 `.dat` 文件时的 `Vec::drain` 线性搬移开销）。
+   - 一路作为 Source Window 喂给流式 `XDelta3` 解码器（内部滑动目标字典采用预分配容量的 `VecDeque<u8>` 环形缓冲，搭配 Zip 内 `256 KiB BufReader`，彻底消除数万至数十万个 `16 KiB` VCDIFF 窗口合并大体积 `.dat` 文件时的 `Vec::drain` 线性搬移开销）。
 3. 解码器产出的新文件数据块在写入临时文件 `.sharlayan.tmp` 前，同步喂给 `NewFileMd5Hasher`。
-4. 流结束时立即比对 `OldFileMd5` 与 `NewFileMd5`：
+4. **大文件三路并行 MD5 流水线（`>= 16 MiB` 自动启用，`AsyncMd5Hasher`）**：
+   - 当源文件体积 `>= 16 MiB` 时，`OriginMD5` 与 `ResultMD5` 自动卸载至两条独立后台线程，通过有界复用缓冲池（`4 × 1 MiB`，零额外堆分配，小窗口合批后派发）与主线程的 `读盘 + VCDIFF 解码 + Adler-32 + 写盘` 三路并行重叠；小于 `16 MiB` 的小文件保留内联串行计算以规避线程开销。
+   - 真实国服 `7.57 → 7.58` NVMe 实测下，单文件合并吞吐由 `~210 MiB/s` 提升至 **`~520 MiB/s`**（触及单流 MD5 硬件极限，提速 **`2.5×`**，`12.53 GiB` 的 `040000.win32.dat0` 由 `61.4s` 降至 `24.8s`），零安全性妥协。
+5. 流结束时立即比对 `OldFileMd5` 与 `NewFileMd5`：
    - 校验全部通过 -> `fsync` 临时文件 -> 原子 `rename` 替换目标文件 -> 同步写入本地快速校验元数据缓存；
    - 任一校验不匹配 -> 立即删除 `.sharlayan.tmp`，保留原文件完好无损，并将该文件标记为需单独全量重拉修复。
 
-### 3.2 存储介质自适应调度器（Storage-Aware Scheduler）
+### 3.2 「整理方案」（内置高速盘：`注重质量 / 注重速度`；MicroSD：`注重质量 / 注重效率`）：试探性原地合并、`O(1)` 早停路由与两阶段优先回溯修复
 
-通过解析 `/proc/mounts`（支持 `\040` 空格等八进制转义）并沿 `/sys/class/block/<dev>/slaves/*` 穿透 LUKS / LVM（`dm-*`）识别底层物理块设备特征：
+针对掌机 MicroSD 半双工闪存整文件写回耗时长（`50 GiB` `.dat` 整包写回约 `~24 分钟`）以及内置 SSD / SD 卡剩余空间不足 `14 GiB` 的痛点，Sharlayan 提供面向全介质可用的二选一「整理方案」（`AssetMergePreference`，默认「注重质量」，第二档在内置高速存储显示为「注重速度」、在 MicroSD / 可移动闪存显示为「注重效率」，向后兼容旧版 `config.json` 中的 `sdcard_direct_write`）：
 
-| 介质类型 | 识别特征 | 下载暂存目录 | 文件并发度 | I/O 与空间预检策略 |
+1. **「注重质量」（`Better`，默认 · 稳妥安全）**：
+   - 全程执行 §3.1 流式“一读三算” + `>= 16 MiB` 三路并行 MD5 流水线 + `.sharlayan.tmp` 原子替换（`100%` `OriginMD5` / `VCD_ADLER32` / `ResultMD5` 全校验）；MicroSD 场景默认借用内置 SSD `~/.cache/sharlayan/staging` 暂存 `.zip`。
+2. **「注重速度」（内置高速存储）/「注重效率」（MicroSD / 可移动闪存）（`Faster`）**：
+   - **小文件保护**：源文件 `< 16 MiB`（含 `.exe`、`.index`、`ffxivgame.ver`）在打开补丁流前自动分流至「注重质量」方案的原子替换与全量 MD5 校验。
+   - **单遍试探性 Phase 1 解码、`16 KiB` 脏区间合并与 `O(1)` 实时早停路由**：
+     - 流式单遍解析 `.delta`（免二次解压 `.zip`）：未改动的恒等 `COPY` 窗口零源盘读取跳过；变更窗口利用 `256 KiB` `pread64` 缓存解码、强验窗口级 `VCD_ADLER32` 并按上限 `4 MiB` 合并相邻脏区间（Extent Coalescing）。
+     - **尾部纯追加豁免（`win_start >= orig_size`）**：零旧字节备份开销，不计入覆写离散度与擦除块比例惩罚。
+     - **原区间覆写 `O(1)` 路由（`win_start < orig_size` 及文件收缩截断尾段）**：仅用 4 个栈变量实时合并相邻窗口并去重统计命中的 `8 MiB` 闪存擦除块；一旦触发 `overwrite_extents > 512`（防 MicroSD FTL 随机写 RMW 悬崖）、脏擦除块覆盖比 `> 25%`（`RemovableFlash`）/ `> 30%`（`NvmeSsd` / `StandardSsd`）或超出全局共享内存配额（`InPlaceMemoryBudget`，多 worker 共享 `512 MiB` 硬上限），立即释放内存槽并平滑回退至恒定低内存的一读三算原子替换；遇到 `Adler-32` 或 `DeltaMD5` 损坏则严格 Fail-Closed 报错不静默回退。
+   - **三条正确性与崩溃自愈铁律**：
+     1. **防 `COPY` 先写后读**：Phase 1 将全部变更窗口解码进内存并显式关闭只读源句柄后，Phase 2 才可打开目标文件写入；`WIN_VCD_TARGET` 通过源盘只读基线叠加二分定位内存脏区间精确还原。
+     2. **Undo Journal 先落盘**：Phase 2 先将原区间旧字节（含文件收缩时的截断尾段）流式写入 `<target>.sharlayan-journal.tmp`（含逐记录与整文件双层 CRC32 及 `SHARLAYAN_JNLEND` 尾标），完成 `fsync(journal) + fsync(parent_dir)` 后才执行 `pwrite64` 覆写与 `set_len`，目标文件 `fsync` 完成后才删除 journal；目标盘空间预检同步由 `~14 GiB` 降至 `~1.5 GiB`（`512 MiB` Journal 上限 + `1 GiB` 余量）。
+     3. **恢复顺序写死**：版本检查、更新执行与校验入口**一律先递归执行残留 `.sharlayan-journal.tmp` 幂等回滚自愈（未写完尾标的不完整 journal 直接清理，完整 journal 逐字节还原至 V1 原文件与原长度）→ 再执行 `game/.sharlayan-step-tx.json` 跳级事务对账**。
+3. **`VerifyIndex` 单表原子合并、私有双表封装互斥与两阶段优先回溯修复**：
+   - 近期原地合并未校验记录收拢于同一个 `VerifyIndex`（`~/.cache/sharlayan/verify-cn-<hash>.json`，单次 `.tmp` + `fsync` + `rename` 原子落盘，彻底消除双表不一致与旧版 JSON 缓存丢失）：`entries`（已校验 `stat + MD5` 指纹）与 `recent_unverified`（`{ rel_path, patched_at, to_v3 }`）作为私有字段由模块封装锁死互斥（加载时亦自动执行互斥自愈）。
+   - 凡经原地合并且跳过整文件 `ResultMD5` 的文件，调用 `VerifyIndex::record_inplace_skip_md5` 自动剔除 `entries` 旧指纹并写入 `recent_unverified`（`O(K)` 按近 `30` 天与最近 `5` 次 `to_v3` 版本自动裁剪；经校验通过、单文件修复或全量替换后自动晋升至 `entries` 并清除 `recent_unverified`）；`Fast` 校验绝不可能凭借 `stat` 元数据将未校验文件误判为干净。
+   - 用户打开「游戏资源修复」时，若 `VerifyIndex` 中存在 `recent_unverified` 记录，菜单首位默认推荐 **Phase 1「近期更新定向修复」**（`O(K)` 过滤清单，仅对近期修改文件做全量 MD5 校验与 CDN `apppc` 单文件修复，秒级排查更新异常），全部通过后再按需引导执行 **Phase 2「完整资源修复」（全盘深度校验）**。
+
+### 3.3 存储介质自适应调度器（Storage-Aware Scheduler）
+
+通过解析 `/proc/mounts`（支持 `\040` 空格等八进制转义）并沿 `/sys/class/block/<dev>/slaves/*` 穿透 LUKS / LVM（`dm-*`）识别底层物理块设备特征，并与「整理方案」（内置高速盘 `注重质量 / 注重速度`、MicroSD `注重质量 / 注重效率`）联动：
+
+| 介质类型与整理方案 | 识别特征 | 下载暂存目录 | 文件并发度 | I/O 与空间预检策略 |
 | :--- | :--- | :--- | :--- | :--- |
-| **MicroSD / USB 闪存（默认内置 SSD 暂存）** | `mmcblk*`（`device/type != MMC`）或可移动 USB 闪存（`sd*`），且 `sdcard_direct_write == false` | 内置 SSD 持久化缓存目录 `~/.cache/sharlayan/staging` | **严格单文件串行 (`concurrency = 1`)** | 8MB 顺序流式读写；双盘同时预检：内置盘按整条更新链待下载总体积 `peak` 校验（`ssd_free - peak <= 1 GiB` 阻断并提示开启 `SD 卡直接写入`，`1 ~ 5 GiB` 给出空间偏紧提示），目标 SD 卡同时校验 `估算净增量 + max(最大 .dat, 13 GiB) + 1 GiB` |
-| **MicroSD / USB 闪存（SD 卡直接写入）** | 同上，且偏好设置开启 `sdcard_direct_write == true` | 目标 SD 卡同分区 `.sharlayan-staging` | **严格单文件串行 (`concurrency = 1`)** | 跳过内置 SSD 暂存以降低内置盘空间占用与写入磨损（内置 SSD 剩余空间不足时的回退模式），目标盘统一预检暂存峰值 + 原子替换余量 |
-| **NVMe / 内置 SSD / 焊接 eMMC** | `nvme*`、内置 `sd*`（`rotational == 0 && !removable`）或内置 eMMC（`mmcblk*` 且 `device/type == MMC`） | 游戏目录同分区 `.sharlayan-staging`（支持同盘原子 `rename` + 父目录 `fsync`） | **校验 `min(CPU, 8)` / 补丁水合 `min(CPU, 4)`** | 全局一次下载（`0→100%`）后全局一次按目标文件分桶多核并行水合（`0→100%`，EMA 平滑速率），跑满多核性能且峰值内存可控 |
+| **MicroSD / USB 闪存 · 注重质量（默认）** | `mmcblk*`（`device/type != MMC`）或可移动 USB 闪存（`sd*`），方案为 `Better` | 内置 SSD 持久化缓存目录 `~/.cache/sharlayan/staging` | **严格单文件串行 (`concurrency = 1`)** | 8 MiB 顺序流式一读三算 + 并行 MD5；双盘同时预检：内置盘按待下载总体积 `peak` 校验（`ssd_free - peak <= 1 GiB` 阻断并提示切换至「注重效率」，`1 ~ 5 GiB` 提示偏紧），目标 SD 卡预检 `净增量 + max(最大 .dat, 13 GiB) + 1 GiB` |
+| **MicroSD / USB 闪存 · 注重效率** | 同上，方案为 `Faster` | 目标 SD 卡同分区 `.sharlayan-staging` | **严格单文件串行 (`concurrency = 1`)** | 免占内置 SSD 空间与磨损，对 `>= 16 MiB` 文件执行单遍试探性原地合并 + Undo Journal（超离散度/比例阈值自动回退一读三算），目标盘空间预检降至 `暂存 + 净增量 + 512 MiB + 1 GiB` |
+| **NVMe / 内置 SSD / 焊接 eMMC · 注重质量 / 注重速度** | `nvme*`、内置 `sd*`（`rotational == 0 && !removable`）或内置 eMMC（`mmcblk*` 且 `device/type == MMC`） | 游戏目录同分区 `.sharlayan-staging`（支持同盘原子 `rename` + 父目录 `fsync`） | **校验 `min(CPU, 8)` / 补丁水合 `min(CPU, 4)`** | 「注重质量」执行多核分桶三路并行一读三算（`~520 MiB/s`）；「注重速度」共享 `512 MiB` 全局内存配额执行试探性原地合并，适用于内置盘剩余空间不足 `14 GiB` 的低空间快速更新场景 |
 
 - **全局下载速率限制（`download_speed_limit_kbps`）**：
   - `LauncherConfig::download_speed_limit_kbps` 以 `kB/s` 为单位持久化（`0` 表示不限速）；流式下载器在读取网络分块时通过共享令牌桶（Token Bucket）平滑节流，在掌机边玩其他联机游戏或使用手机热点下载补丁时避免占满上/下行带宽。

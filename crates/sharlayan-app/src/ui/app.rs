@@ -44,15 +44,17 @@ use sharlayan_cn::updater::{
     bootstrap_sdo_runtime_components, build_patch_http_agent, check_cn_update_plan,
     default_verify_index_path, discover_cn_client_root, execute_cn_update_plan_with_control,
     install_cn_client_from_scratch, is_valid_cn_client_root, read_local_binary_version_summary,
-    repair_cn_damaged_files, verify_cn_client, DownloadControl, PatchStageProgress,
-    PatchUpdatePlan,
+    repair_cn_damaged_files, verify_cn_client, verify_cn_recent_unverified, DownloadControl,
+    PatchStageProgress, PatchUpdatePlan,
 };
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::browser::{
     is_gamescope_compositor, open_external_url, open_steam_onscreen_keyboard,
     try_pick_directory_native,
 };
-use sharlayan_core::config::{ControllerPromptStyle, LauncherConfig, SavedAuthSession};
+use sharlayan_core::config::{
+    AssetMergePreference, ControllerPromptStyle, LauncherConfig, SavedAuthSession,
+};
 use sharlayan_core::proton::{
     assemble_prefix_ff14_symlinks, default_sharlayan_prefix_dir, default_sharlayan_sdo_dir,
     discover_all_installed_protons, discover_proton_with_preference,
@@ -67,7 +69,7 @@ use sharlayan_core::storage::{
     detect_storage_kind, discover_external_cn_game_dirs, discover_partition_volumes,
     format_free_space_gb, statvfs_free_bytes, IoSchedulePolicy, StorageKind,
 };
-use sharlayan_core::verify::{VerifyIndex, VerifyMode};
+use sharlayan_core::verify::{current_unix_timestamp_secs, VerifyIndex, VerifyMode};
 use sharlayan_lan_auth::{
     classify_credential_channel, detect_lan_ipv4, CredentialChannel, EphemeralLanAuthV2Session,
     LanUiEvent, LanV2SessionResult, DEFAULT_PAIRING_TIMEOUT,
@@ -106,7 +108,7 @@ use crate::ui::views::preferences::{
 };
 use crate::ui::views::{
     set_svg_raster_scale, LocalAccountStepOutcome, LocalPasswordStepOutcome, PrefCategory,
-    PrefContextMenuKind, ProgressBentoState, ReinstallChallengeKey, UiMessage,
+    PrefContextMenuKind, ProgressBentoState, ReinstallChallengeKey, UiMessage, VerifyTaskKind,
     EMBEDDED_STEAM_GRID_ARTWORK,
 };
 
@@ -464,7 +466,7 @@ struct SharlayanGuiApp {
     is_sdcard_target: bool,
     proton_repairing: bool,
     verify_running: bool,
-    verify_deep_mode: bool,
+    verify_task_kind: VerifyTaskKind,
     steam_shortcut_status: SteamShortcutStatus,
     steam_shortcut_busy: bool,
     self_update_checking: bool,
@@ -688,7 +690,7 @@ impl SharlayanGuiApp {
             is_sdcard_target: false,
             proton_repairing: false,
             verify_running: false,
-            verify_deep_mode: false,
+            verify_task_kind: VerifyTaskKind::FastCheck,
             steam_shortcut_status: SteamShortcutStatus::NoSteamUserdata,
             steam_shortcut_busy: false,
             self_update_checking: false,
@@ -1296,7 +1298,7 @@ impl SharlayanGuiApp {
         }
 
         let root = client_root.clone();
-        let sdcard_direct_write = self.launcher_cfg.sdcard_direct_write;
+        let merge_pref = self.launcher_cfg.effective_asset_merge_preference();
         let (tx, rx) = mpsc::channel::<PatchWorkerMsg>();
         self.download_control.set_paused(false);
         self.download_control
@@ -1315,7 +1317,7 @@ impl SharlayanGuiApp {
             let threads = thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            let policy = IoSchedulePolicy::for_path_with_options(&root, threads, sdcard_direct_write);
+            let policy = IoSchedulePolicy::for_path_with_preference(&root, threads, merge_pref);
             let agent = build_patch_http_agent();
             let idx_path = default_verify_index_path(&root);
             let mut verify_index = VerifyIndex::load_from(&idx_path);
@@ -1366,7 +1368,7 @@ impl SharlayanGuiApp {
         self.launcher_cfg.game_root_path = Some(target_root.clone());
         self.save_config();
 
-        let sdcard_direct_write = self.launcher_cfg.sdcard_direct_write;
+        let merge_pref = self.launcher_cfg.effective_asset_merge_preference();
         let compat_dir = self
             .launcher_cfg
             .compat_data_path
@@ -1391,7 +1393,7 @@ impl SharlayanGuiApp {
                 .map(|n| n.get())
                 .unwrap_or(4);
             let policy =
-                IoSchedulePolicy::for_path_with_options(&target_root, threads, sdcard_direct_write);
+                IoSchedulePolicy::for_path_with_preference(&target_root, threads, merge_pref);
             let agent = build_patch_http_agent();
             let idx_path = default_verify_index_path(&target_root);
             let mut verify_index = VerifyIndex::load_from(&idx_path);
@@ -1617,33 +1619,20 @@ impl SharlayanGuiApp {
             }
 
             PrefContextMenuKind::GameRepair => {
-                items.push(PrefContextMenuItem {
-                    section_header_above: None,
-                    divider_above: false,
-                    label: "快速完整性校验".to_string(),
-                    sublabel: Some("约 2 秒校验全部文件大小与索引".to_string()),
-                    checked: false,
-                    dangerous: false,
-                    action: ContextMenuAction::RunFastVerify,
-                });
-                items.push(PrefContextMenuItem {
-                    section_header_above: None,
-                    divider_above: false,
-                    label: "完整资源修复".to_string(),
-                    sublabel: Some("全盘 MD5 校验并单文件修复异常资源".to_string()),
-                    checked: false,
-                    dangerous: false,
-                    action: ContextMenuAction::RunDeepRepair,
-                });
-                items.push(PrefContextMenuItem {
-                    section_header_above: None,
-                    divider_above: true,
-                    label: "重新安装游戏".to_string(),
-                    sublabel: None,
-                    checked: false,
-                    dangerous: true,
-                    action: ContextMenuAction::OpenReinstallModal,
-                });
+                let pending_recent_count = self
+                    .client_root
+                    .as_ref()
+                    .map(|root| {
+                        let idx_path = default_verify_index_path(root);
+                        let mut idx = VerifyIndex::load_from(&idx_path);
+                        idx.prune_recent_unverified(current_unix_timestamp_secs());
+                        idx.recent_unverified_len()
+                    })
+                    .unwrap_or(0);
+                items.extend(build_game_repair_menu_items(
+                    pending_recent_count,
+                    self.is_sdcard_target,
+                ));
             }
 
             PrefContextMenuKind::SteamShortcut => {
@@ -1700,6 +1689,14 @@ impl SharlayanGuiApp {
                         action: ContextMenuAction::SelectControllerStyle(style),
                     });
                 }
+            }
+
+            PrefContextMenuKind::AssetMergePreference => {
+                let cur_pref = self.launcher_cfg.effective_asset_merge_preference();
+                items.extend(build_asset_merge_preference_menu_items(
+                    cur_pref,
+                    self.is_sdcard_target,
+                ));
             }
         }
 
@@ -1857,11 +1854,14 @@ impl SharlayanGuiApp {
             ContextMenuAction::SelectDataCenter(area_id) => {
                 self.update(UiMessage::SelectDataCenter(area_id))
             }
+            ContextMenuAction::RunPhase1RecentRepair => self.update(UiMessage::StartVerify {
+                kind: VerifyTaskKind::Phase1RecentRepair,
+            }),
             ContextMenuAction::RunFastVerify => self.update(UiMessage::StartVerify {
-                deep_and_repair: false,
+                kind: VerifyTaskKind::FastCheck,
             }),
             ContextMenuAction::RunDeepRepair => self.update(UiMessage::StartVerify {
-                deep_and_repair: true,
+                kind: VerifyTaskKind::Phase2DeepRepair,
             }),
             ContextMenuAction::OpenReinstallModal => {
                 self.update(UiMessage::OpenReinstallConfirmModal)
@@ -1874,6 +1874,11 @@ impl SharlayanGuiApp {
             }
             ContextMenuAction::SelectControllerStyle(style) => {
                 self.launcher_cfg.controller_prompt_style = Some(style);
+                self.save_config();
+                Task::none()
+            }
+            ContextMenuAction::SelectAssetMergePreference(pref) => {
+                self.launcher_cfg.set_asset_merge_preference(pref);
                 self.save_config();
                 Task::none()
             }
@@ -1898,6 +1903,7 @@ impl SharlayanGuiApp {
             } else {
                 fs::remove_dir_all(&target)
             };
+            let _ = fs::remove_file(default_verify_index_path(&target));
             let _ = fs::create_dir_all(&target);
             self.verify_banner = "已清理受管客户端目录，切换至待安装状态。".to_string();
         } else {
@@ -2479,13 +2485,6 @@ impl SharlayanGuiApp {
                 open_steam_onscreen_keyboard();
                 focus_speed_limit_text_input()
             }
-            UiMessage::ToggleSdcardDirectWrite => {
-                if self.is_sdcard_target {
-                    self.launcher_cfg.sdcard_direct_write = !self.launcher_cfg.sdcard_direct_write;
-                    self.save_config();
-                }
-                Task::none()
-            }
             UiMessage::SelectWallpaperSlot(slot) => {
                 let clamped = slot.min(7);
                 self.focus = FocusId::PrefWallpaper(clamped);
@@ -2521,7 +2520,7 @@ impl SharlayanGuiApp {
                 Task::none()
             }
             UiMessage::RepairProtonPrefixPressed => self.start_proton_prefix_repair_task(),
-            UiMessage::StartVerify { deep_and_repair } => self.start_verify_task(deep_and_repair),
+            UiMessage::StartVerify { kind } => self.start_verify_task(kind),
             UiMessage::OpenReinstallConfirmModal => {
                 if self.patch_rx.is_some() || self.has_critical_background_task() {
                     self.verify_banner =
@@ -3727,7 +3726,9 @@ impl SharlayanGuiApp {
             },
             PrefCategory::NetworkAndUpdate => match idx {
                 0 => self.update(UiMessage::FocusSpeedLimitInput),
-                1 if self.is_sdcard_target => self.update(UiMessage::ToggleSdcardDirectWrite),
+                1 => self.update(UiMessage::OpenPrefContextMenu(
+                    PrefContextMenuKind::AssetMergePreference,
+                )),
                 _ => Task::none(),
             },
             PrefCategory::Personalization => match idx {
@@ -4128,7 +4129,7 @@ impl SharlayanGuiApp {
         )
     }
 
-    fn start_verify_task(&mut self, deep_and_repair: bool) -> Task<UiMessage> {
+    fn start_verify_task(&mut self, kind: VerifyTaskKind) -> Task<UiMessage> {
         let Some(ref client_root) = self
             .client_root
             .clone()
@@ -4148,15 +4149,20 @@ impl SharlayanGuiApp {
         }
 
         let root = client_root.clone();
-        let label = if deep_and_repair {
-            "正在执行全盘深度 MD5 校验与受损文件自动修复..."
-        } else {
-            "正在执行 2 秒快速元数据完整性校验..."
+        let faster_label = AssetMergePreference::Faster.display_label_for_sdcard(self.is_sdcard_target);
+        let label = match kind {
+            VerifyTaskKind::FastCheck => "正在执行 2 秒快速元数据完整性校验...".to_string(),
+            VerifyTaskKind::Phase1RecentRepair => {
+                format!("正在优先回溯校验近期「{faster_label}」更新修改过的资源文件并自动修复...")
+            }
+            VerifyTaskKind::Phase2DeepRepair => {
+                "正在执行全盘深度 MD5 校验与受损文件自动修复...".to_string()
+            }
         };
         self.verify_running = true;
-        self.verify_deep_mode = deep_and_repair;
+        self.verify_task_kind = kind;
         self.quit_hold_started_at = None;
-        self.verify_banner = label.to_string();
+        self.verify_banner = label;
         self.action_state = BottomActionState::Verifying;
         self.sanitize_dashboard_focus();
 
@@ -4166,48 +4172,92 @@ impl SharlayanGuiApp {
                     .map(|n| n.get())
                     .unwrap_or(4);
                 let policy = IoSchedulePolicy::for_path(&root, threads);
-                let mode = if deep_and_repair {
-                    VerifyMode::Deep
-                } else {
-                    VerifyMode::Fast
-                };
                 let idx_path = default_verify_index_path(&root);
                 let mut verify_index = VerifyIndex::load_from(&idx_path);
                 let agent = build_patch_http_agent();
                 let t0 = Instant::now();
 
-                let (remote, report) =
-                    verify_cn_client(&agent, &root, mode, &policy, &mut verify_index)?;
-                let _ = verify_index.save_to(&idx_path);
+                match kind {
+                    VerifyTaskKind::Phase1RecentRepair => {
+                        verify_index.prune_recent_unverified(current_unix_timestamp_secs());
+                        let (remote, report) = verify_cn_recent_unverified(
+                            &agent,
+                            &root,
+                            &policy,
+                            &mut verify_index,
+                        )?;
+                        let _ = verify_index.save_to(&idx_path);
 
-                if report.is_clean() {
-                    return Ok(format!(
-                        "✓ 校验全部通过！共检查 {} 个文件（耗时 {:.2}s）",
-                        report.total_files,
-                        t0.elapsed().as_secs_f64()
-                    ));
-                }
+                        if report.total_files == 0 {
+                            return Ok(
+                                "✓ 当前无待回溯的近期未校验文件；若需全量排查可选择「完整资源修复」。"
+                                    .to_string(),
+                            );
+                        }
+                        if report.is_clean() {
+                            return Ok(format!(
+                                "✓ 近期更新的 {} 个资源文件全部校验通过（耗时 {:.1}s）！若仍遇到资源异常，可再次打开「游戏资源修复」选择「完整资源修复」执行全盘深度校验。",
+                                report.total_files,
+                                t0.elapsed().as_secs_f64()
+                            ));
+                        }
 
-                if deep_and_repair {
-                    let fixed = repair_cn_damaged_files(
-                        &agent,
-                        &root,
-                        &remote,
-                        &report,
-                        &policy,
-                        &mut verify_index,
-                        |_| {},
-                    )?;
-                    let _ = verify_index.save_to(&idx_path);
-                    Ok(format!(
-                        "✓ 已自动修复 {fixed} 个受损/缺失文件（总耗时 {:.1}s）",
-                        t0.elapsed().as_secs_f64()
-                    ))
-                } else {
-                    Err(format!(
-                        "发现 {} 个异常文件，可在「游戏资源修复」中选择「完整资源修复」",
-                        report.issues.len()
-                    ))
+                        let fixed = repair_cn_damaged_files(
+                            &agent,
+                            &root,
+                            &remote,
+                            &report,
+                            &policy,
+                            &mut verify_index,
+                            |_| {},
+                        )?;
+                        let _ = verify_index.save_to(&idx_path);
+                        Ok(format!(
+                            "✓ 已定向定位并修复 {fixed} 个近期更新异常文件（总耗时 {:.1}s）！若仍有问题可继续执行「完整资源修复」。",
+                            t0.elapsed().as_secs_f64()
+                        ))
+                    }
+                    VerifyTaskKind::FastCheck | VerifyTaskKind::Phase2DeepRepair => {
+                        let deep_and_repair = matches!(kind, VerifyTaskKind::Phase2DeepRepair);
+                        let mode = if deep_and_repair {
+                            VerifyMode::Deep
+                        } else {
+                            VerifyMode::Fast
+                        };
+                        let (remote, report) =
+                            verify_cn_client(&agent, &root, mode, &policy, &mut verify_index)?;
+                        let _ = verify_index.save_to(&idx_path);
+
+                        if report.is_clean() {
+                            return Ok(format!(
+                                "✓ 校验全部通过！共检查 {} 个文件（耗时 {:.2}s）",
+                                report.total_files,
+                                t0.elapsed().as_secs_f64()
+                            ));
+                        }
+
+                        if deep_and_repair {
+                            let fixed = repair_cn_damaged_files(
+                                &agent,
+                                &root,
+                                &remote,
+                                &report,
+                                &policy,
+                                &mut verify_index,
+                                |_| {},
+                            )?;
+                            let _ = verify_index.save_to(&idx_path);
+                            Ok(format!(
+                                "✓ 已自动修复 {fixed} 个受损/缺失文件（总耗时 {:.1}s）",
+                                t0.elapsed().as_secs_f64()
+                            ))
+                        } else {
+                            Err(format!(
+                                "发现 {} 个异常文件，可在「游戏资源修复」中选择修复",
+                                report.issues.len()
+                            ))
+                        }
+                    }
                 }
             },
             UiMessage::VerifyFinished,
@@ -4367,7 +4417,9 @@ impl SharlayanGuiApp {
                             storage_free_space_footer: &self.storage_free_space_footer,
                             storage_migrating: self.storage_migrating,
                             is_sdcard_target: self.is_sdcard_target,
-                            sdcard_direct_write: self.launcher_cfg.sdcard_direct_write,
+                            asset_merge_preference: self
+                                .launcher_cfg
+                                .effective_asset_merge_preference(),
                             speed_limit_input: &self.speed_limit_input,
                             speed_limit_editing: self.speed_limit_editing,
                             proton_display_label: proton_label,
@@ -4499,22 +4551,36 @@ impl SharlayanGuiApp {
                             "请稍候...".to_string(),
                             String::new(),
                         )
-                    } else if self.verify_deep_mode {
-                        (
-                            "正在修复游戏资源",
-                            "正在执行全盘 MD5 深度校验并自动修复受损或缺失文件。".to_string(),
-                            None,
-                            "请稍候...".to_string(),
-                            String::new(),
-                        )
                     } else {
-                        (
-                            "正在校验游戏完整性",
-                            "正在执行快速元数据完整性校验...".to_string(),
-                            None,
-                            "请稍候...".to_string(),
-                            String::new(),
-                        )
+                        match self.verify_task_kind {
+                            VerifyTaskKind::Phase1RecentRepair => {
+                                let faster_label = AssetMergePreference::Faster
+                                    .display_label_for_sdcard(self.is_sdcard_target);
+                                (
+                                    "正在回溯修复近期更新资源",
+                                    format!(
+                                        "正在对近期「{faster_label}」合并的资源文件执行定向 MD5 校验与自动修复。"
+                                    ),
+                                    None,
+                                    "请稍候...".to_string(),
+                                    String::new(),
+                                )
+                            }
+                            VerifyTaskKind::Phase2DeepRepair => (
+                                "正在修复游戏资源",
+                                "正在执行全盘 MD5 深度校验并自动修复受损或缺失文件。".to_string(),
+                                None,
+                                "请稍候...".to_string(),
+                                String::new(),
+                            ),
+                            VerifyTaskKind::FastCheck => (
+                                "正在校验游戏完整性",
+                                "正在执行快速元数据完整性校验...".to_string(),
+                                None,
+                                "请稍候...".to_string(),
+                                String::new(),
+                            ),
+                        }
                     };
                     root_stack = root_stack.push(view_blocking_task_modal(
                         BlockingTaskModalProps {
@@ -5254,6 +5320,93 @@ fn default_fallback_routes() -> Vec<DataCenterRoute> {
     .collect()
 }
 
+fn build_asset_merge_preference_menu_items(
+    current: AssetMergePreference,
+    is_sdcard_target: bool,
+) -> Vec<PrefContextMenuItem> {
+    vec![
+        PrefContextMenuItem {
+            section_header_above: None,
+            divider_above: false,
+            label: AssetMergePreference::Better
+                .display_label_for_sdcard(is_sdcard_target)
+                .to_string(),
+            sublabel: None,
+            checked: current == AssetMergePreference::Better,
+            dangerous: false,
+            action: ContextMenuAction::SelectAssetMergePreference(AssetMergePreference::Better),
+        },
+        PrefContextMenuItem {
+            section_header_above: None,
+            divider_above: false,
+            label: AssetMergePreference::Faster
+                .display_label_for_sdcard(is_sdcard_target)
+                .to_string(),
+            sublabel: None,
+            checked: current == AssetMergePreference::Faster,
+            dangerous: false,
+            action: ContextMenuAction::SelectAssetMergePreference(AssetMergePreference::Faster),
+        },
+    ]
+}
+
+fn build_game_repair_menu_items(
+    pending_recent_count: usize,
+    is_sdcard_target: bool,
+) -> Vec<PrefContextMenuItem> {
+    let mut items = Vec::with_capacity(4);
+    if pending_recent_count > 0 {
+        let faster_label = AssetMergePreference::Faster.display_label_for_sdcard(is_sdcard_target);
+        items.push(PrefContextMenuItem {
+            section_header_above: None,
+            divider_above: false,
+            label: "近期更新定向修复（推荐）".to_string(),
+            sublabel: Some(format!(
+                "优先校验并单文件修复近期「{faster_label}」合并的 {pending_recent_count} 个资源文件"
+            )),
+            checked: false,
+            dangerous: false,
+            action: ContextMenuAction::RunPhase1RecentRepair,
+        });
+    }
+    items.push(PrefContextMenuItem {
+        section_header_above: None,
+        divider_above: false,
+        label: "快速完整性校验".to_string(),
+        sublabel: Some(if pending_recent_count > 0 {
+            "校验全部文件大小、索引及近期修改记录".to_string()
+        } else {
+            "约 2 秒校验全部文件大小与索引".to_string()
+        }),
+        checked: false,
+        dangerous: false,
+        action: ContextMenuAction::RunFastVerify,
+    });
+    items.push(PrefContextMenuItem {
+        section_header_above: None,
+        divider_above: false,
+        label: if pending_recent_count > 0 {
+            "完整资源修复（全盘深度校验）".to_string()
+        } else {
+            "完整资源修复".to_string()
+        },
+        sublabel: Some("全盘 MD5 校验并单文件修复异常资源".to_string()),
+        checked: false,
+        dangerous: false,
+        action: ContextMenuAction::RunDeepRepair,
+    });
+    items.push(PrefContextMenuItem {
+        section_header_above: None,
+        divider_above: true,
+        label: "重新安装游戏".to_string(),
+        sublabel: None,
+        checked: false,
+        dangerous: true,
+        action: ContextMenuAction::OpenReinstallModal,
+    });
+    items
+}
+
 fn reconcile_routes_one_way_maintenance(
     routes: &mut [DataCenterRoute],
     world_groups: &[sharlayan_cn::news::CnAreaWorldGroup],
@@ -5685,5 +5838,77 @@ mod tests {
         assert_eq!(FOCUS_OUTLINE_BLEED, 4.0);
         assert_eq!(compute_upper_panel_dimensions(960.0, 540.0), (944.0, 456.0));
         assert_eq!(compute_upper_panel_dimensions(960.0, 600.0), (944.0, 516.0));
+    }
+    #[test]
+    fn preferences_network_and_update_exposes_asset_merge_preference_and_two_phase_repair_menu() {
+        // 1. `网络与更新` exposes 2 interactive rows (`速度限制` + `整理方案`) on BOTH SSD and MicroSD
+        assert_eq!(
+            pref_item_count_for_category(PrefCategory::NetworkAndUpdate, false),
+            2
+        );
+        assert_eq!(
+            pref_item_count_for_category(PrefCategory::NetworkAndUpdate, true),
+            2
+        );
+
+        // 2. `整理方案` context menu renders clean labels without sublabels on both SSD and MicroSD
+        let ssd_better_items =
+            build_asset_merge_preference_menu_items(AssetMergePreference::Better, false);
+        assert_eq!(ssd_better_items.len(), 2);
+        assert_eq!(ssd_better_items[0].label, "注重质量");
+        assert!(ssd_better_items[0].sublabel.is_none());
+        assert!(ssd_better_items[0].checked);
+        assert_eq!(ssd_better_items[1].label, "注重速度");
+        assert!(ssd_better_items[1].sublabel.is_none());
+        assert!(!ssd_better_items[1].checked);
+
+        let sd_faster_items =
+            build_asset_merge_preference_menu_items(AssetMergePreference::Faster, true);
+        assert_eq!(sd_faster_items[0].label, "注重质量");
+        assert!(sd_faster_items[0].sublabel.is_none());
+        assert!(!sd_faster_items[0].checked);
+        assert_eq!(sd_faster_items[1].label, "注重效率");
+        assert!(sd_faster_items[1].sublabel.is_none());
+        assert!(sd_faster_items[1].checked);
+
+        // 3. `游戏资源修复` context menu prioritizes Phase 1 targeted repair when recent unverified entries exist
+        let clean_menu = build_game_repair_menu_items(0, false);
+        assert_eq!(clean_menu.len(), 3);
+        assert!(matches!(
+            clean_menu[0].action,
+            ContextMenuAction::RunFastVerify
+        ));
+        assert!(matches!(
+            clean_menu[1].action,
+            ContextMenuAction::RunDeepRepair
+        ));
+        assert!(matches!(
+            clean_menu[2].action,
+            ContextMenuAction::OpenReinstallModal
+        ));
+
+        let recent_menu_sd = build_game_repair_menu_items(7, true);
+        assert_eq!(recent_menu_sd.len(), 4);
+        assert!(matches!(
+            recent_menu_sd[0].action,
+            ContextMenuAction::RunPhase1RecentRepair
+        ));
+        let recent_sub = recent_menu_sd[0].sublabel.as_deref().unwrap_or("");
+        assert!(
+            recent_sub.contains("7 个资源文件") && recent_sub.contains("注重效率"),
+            "MicroSD repair sublabel must mention 注重效率, got: {recent_sub}"
+        );
+        assert!(matches!(
+            recent_menu_sd[1].action,
+            ContextMenuAction::RunFastVerify
+        ));
+        assert!(matches!(
+            recent_menu_sd[2].action,
+            ContextMenuAction::RunDeepRepair
+        ));
+        assert!(matches!(
+            recent_menu_sd[3].action,
+            ContextMenuAction::OpenReinstallModal
+        ));
     }
 }

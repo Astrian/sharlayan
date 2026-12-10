@@ -24,18 +24,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use sharlayan_core::config::AssetMergePreference;
 use sharlayan_core::md5::Md5Hasher;
 use sharlayan_core::patch::{
-    apply_xdelta3_file_1read3compute_with_hook, create_exclusive_patch_temp_file, sync_parent_dir,
-    write_verified_new_file_with_hook,
+    apply_xdelta3_auto_with_fallback, apply_xdelta3_file_1read3compute_with_hook,
+    create_exclusive_patch_temp_file, recover_all_pending_inplace_journals, sync_parent_dir,
+    write_verified_new_file_with_hook, AutoMergeOutcome, DEFAULT_INPLACE_MEMORY_CAP_BYTES,
+    InPlaceMemoryBudget, InPlaceMergeLimits,
 };
 use sharlayan_core::region::RegionProvider;
 use sharlayan_core::storage::{
     format_free_space_gb, statvfs_free_and_fsid, statvfs_free_bytes, IoSchedulePolicy, StorageKind,
 };
 use sharlayan_core::verify::{
-    compute_file_md5_upper, normalize_rel_path, verify_manifest_files, ManifestFileEntry,
-    VerifyIndex, VerifyMode, VerifyReport,
+    compute_file_md5_upper, current_unix_timestamp_secs, normalize_rel_path, verify_manifest_files,
+    verify_recent_unverified_manifest_files, ManifestFileEntry, VerifyIndex, VerifyMode,
+    VerifyReport,
 };
 
 use crate::cdn_auth::CdnAuthSigner;
@@ -213,6 +217,8 @@ pub struct PackageApplySummary {
     pub to_ver: String,
     pub version_view: String,
     pub delta_applied: usize,
+    pub inplace_applied: usize,
+    pub inplace_cow_fallbacks: usize,
     pub idempotent_skipped: usize,
     pub new_written: usize,
     pub deleted: usize,
@@ -838,6 +844,9 @@ pub fn check_cn_update_plan_with_endpoints(
     ver2_backup_url: &str,
 ) -> Result<PatchUpdatePlan, String> {
     let root = resolve_client_root(client_root);
+    // Invariant ③: ALWAYS roll back pending `.sharlayan-journal.tmp` files BEFORE reconciling
+    // `LocalVersion3.xml`, `ffxivgame.ver`, or `game/.sharlayan-step-tx.json`!
+    let _ = recover_all_pending_inplace_journals(&root)?;
     let game_dir = root.join("game");
     let provider = CnSdoProvider;
 
@@ -1006,6 +1015,9 @@ where
 
 /// Executes all planned patch steps, optionally using a pre-supplied [`CdnAuthSigner`]
 /// (used by offline Mock V3 CDN end-to-end QA tests).
+///
+/// Updates `verify_index` in-place (atomically evicting verified fingerprints into
+/// `recent_unverified` for files patched in-place without full `ResultMD5`).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_cn_update_plan_with_signer<F, S>(
     agent: &ureq::Agent,
@@ -1022,11 +1034,14 @@ where
     F: FnMut(&str),
     S: FnMut(PatchStageProgress),
 {
+    let root = resolve_client_root(client_root);
+    // Invariant ③: ALWAYS roll back pending `.sharlayan-journal.tmp` files first!
+    let _ = recover_all_pending_inplace_journals(&root)?;
+
     if plan.is_up_to_date() {
         return Ok(Vec::new());
     }
 
-    let root = resolve_client_root(client_root);
     fs::create_dir_all(&policy.staging_dir).map_err(|e| {
         format!(
             "failed creating staging directory {}: {e}",
@@ -1169,8 +1184,9 @@ where
     let is_full_scale_client =
         local_game_total_bytes >= 512 * 1024 * 1024 || total_plan_bytes >= 128 * 1024 * 1024;
     let merge_workers = effective_merge_concurrency(policy);
-    if let Some(space_warning) = evaluate_dual_disk_update_space_precheck(
+    if let Some(space_warning) = evaluate_dual_disk_update_space_precheck_for_preference(
         policy.storage_kind,
+        policy.merge_preference,
         separate_staging_disk,
         staging_stat.map(|(free, _)| free),
         target_stat.map(|(free, _)| free),
@@ -1343,7 +1359,8 @@ pub const INCREMENTAL_DAT_PEAK_FLOOR_BYTES: u64 = 13 * 1024 * 1024 * 1024;
 /// Minimum target-disk safety margin above peak staging + net delta + copy-on-write `.dat` temp space.
 pub const INCREMENTAL_TARGET_SAFETY_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Computes target-disk free space required to complete an incremental patch safely without `ENOSPC`.
+/// Computes target-disk free space required to complete an incremental patch safely without `ENOSPC`
+/// under `AssetMergePreference::Better` (atomic copy-on-write).
 pub fn compute_incremental_target_required_bytes(
     same_disk_remaining_staging: u64,
     estimated_net_delta_bytes: u64,
@@ -1351,22 +1368,64 @@ pub fn compute_incremental_target_required_bytes(
     merge_concurrency: usize,
     is_full_scale_client: bool,
 ) -> u64 {
-    if is_full_scale_client {
-        let cow_peak = largest_local_dat_bytes.max(INCREMENTAL_DAT_PEAK_FLOOR_BYTES);
-        same_disk_remaining_staging
-            .saturating_add(estimated_net_delta_bytes)
-            .saturating_add(cow_peak)
-            .saturating_add(INCREMENTAL_TARGET_SAFETY_MARGIN_BYTES)
-    } else {
-        let cow_peak = largest_local_dat_bytes.saturating_mul(merge_concurrency.max(1) as u64);
-        same_disk_remaining_staging
-            .saturating_add(estimated_net_delta_bytes)
-            .saturating_add(cow_peak)
-            .saturating_add(64 * 1024 * 1024)
+    compute_incremental_target_required_bytes_for_preference(
+        AssetMergePreference::Better,
+        same_disk_remaining_staging,
+        estimated_net_delta_bytes,
+        largest_local_dat_bytes,
+        merge_concurrency,
+        is_full_scale_client,
+    )
+}
+
+/// Computes target-disk free space required for `merge_preference` (`注重质量` Better vs `注重速度` Faster):
+/// - `Better`: reserves `max(largest_local_dat, 13 GiB) + 1 GiB` for full `.sharlayan.tmp` CoW.
+/// - `Faster`: Undo Journal only backs up overwritten bytes bounded by `DEFAULT_INPLACE_MEMORY_CAP_BYTES`
+///   (`512 MiB`) + `1 GiB` safety margin, reducing required target-disk headroom from `~14 GiB` to `~1.5 GiB`.
+pub fn compute_incremental_target_required_bytes_for_preference(
+    merge_preference: AssetMergePreference,
+    same_disk_remaining_staging: u64,
+    estimated_net_delta_bytes: u64,
+    largest_local_dat_bytes: u64,
+    merge_concurrency: usize,
+    is_full_scale_client: bool,
+) -> u64 {
+    match merge_preference {
+        AssetMergePreference::Better => {
+            if is_full_scale_client {
+                let cow_peak = largest_local_dat_bytes.max(INCREMENTAL_DAT_PEAK_FLOOR_BYTES);
+                same_disk_remaining_staging
+                    .saturating_add(estimated_net_delta_bytes)
+                    .saturating_add(cow_peak)
+                    .saturating_add(INCREMENTAL_TARGET_SAFETY_MARGIN_BYTES)
+            } else {
+                let cow_peak =
+                    largest_local_dat_bytes.saturating_mul(merge_concurrency.max(1) as u64);
+                same_disk_remaining_staging
+                    .saturating_add(estimated_net_delta_bytes)
+                    .saturating_add(cow_peak)
+                    .saturating_add(64 * 1024 * 1024)
+            }
+        }
+        AssetMergePreference::Faster => {
+            if is_full_scale_client {
+                let journal_peak = DEFAULT_INPLACE_MEMORY_CAP_BYTES;
+                same_disk_remaining_staging
+                    .saturating_add(estimated_net_delta_bytes)
+                    .saturating_add(journal_peak)
+                    .saturating_add(INCREMENTAL_TARGET_SAFETY_MARGIN_BYTES)
+            } else {
+                let journal_peak = (largest_local_dat_bytes / 4).max(4 * 1024 * 1024);
+                same_disk_remaining_staging
+                    .saturating_add(estimated_net_delta_bytes)
+                    .saturating_add(journal_peak)
+                    .saturating_add(64 * 1024 * 1024)
+            }
+        }
     }
 }
 
-/// Evaluates both staging-disk and target-disk space constraints before downloading patch archives.
+/// Evaluates both staging-disk and target-disk space constraints under `Better` (`注重质量`) mode.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_dual_disk_update_space_precheck(
     storage_kind: StorageKind,
@@ -1379,8 +1438,39 @@ pub fn evaluate_dual_disk_update_space_precheck(
     merge_concurrency: usize,
     is_full_scale_client: bool,
 ) -> Result<Option<String>, String> {
+    evaluate_dual_disk_update_space_precheck_for_preference(
+        storage_kind,
+        AssetMergePreference::Better,
+        separate_staging_disk,
+        staging_free_bytes,
+        target_free_bytes,
+        remaining_staging_bytes,
+        estimated_net_delta_bytes,
+        largest_local_dat_bytes,
+        merge_concurrency,
+        is_full_scale_client,
+    )
+}
+
+/// Evaluates both staging-disk and target-disk space constraints before downloading patch archives,
+/// adapting headroom and user guidance to `merge_preference` and `storage_kind`
+/// (`注重速度` on internal SSD vs `注重效率` on MicroSD / removable flash).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_dual_disk_update_space_precheck_for_preference(
+    storage_kind: StorageKind,
+    merge_preference: AssetMergePreference,
+    separate_staging_disk: bool,
+    staging_free_bytes: Option<u64>,
+    target_free_bytes: Option<u64>,
+    remaining_staging_bytes: u64,
+    estimated_net_delta_bytes: u64,
+    largest_local_dat_bytes: u64,
+    merge_concurrency: usize,
+    is_full_scale_client: bool,
+) -> Result<Option<String>, String> {
     const ONE_GIB: u64 = 1024 * 1024 * 1024;
     const FIVE_GIB: u64 = 5 * ONE_GIB;
+    let faster_label = AssetMergePreference::Faster.display_label_for_storage(storage_kind);
 
     let mut warning = None;
     if separate_staging_disk {
@@ -1395,7 +1485,7 @@ pub fn evaluate_dual_disk_update_space_precheck(
             {
                 if storage_kind == StorageKind::RemovableFlash {
                     return Err(format!(
-                        "内置 SSD 暂存空间不足：待下载补丁包总计 {}（需至少保留 1 GB 安全余量），当前内置缓存盘仅剩 {}。请前往「偏好设置 → 网络与更新」开启「SD 卡直接写入」后重试。",
+                        "内置 SSD 暂存空间不足：待下载补丁包总计 {}（需至少保留 1 GB 安全余量），当前内置缓存盘仅剩 {}。请前往「偏好设置 → 网络与更新」将「整理方案」切换为「{faster_label}」后重试。",
                         format_free_space_gb(remaining_staging_bytes),
                         format_free_space_gb(staging_free)
                     ));
@@ -1411,7 +1501,7 @@ pub fn evaluate_dual_disk_update_space_precheck(
                 && staging_free <= remaining_staging_bytes.saturating_add(FIVE_GIB)
             {
                 warning = Some(format!(
-                    "提示: 内置 SSD 缓存剩余空间偏紧（下载暂存需 {}，当前可用 {}），建议关注空间或在「偏好设置 → 网络与更新」开启「SD 卡直接写入」。",
+                    "提示: 内置 SSD 缓存剩余空间偏紧（下载暂存需 {}，当前可用 {}），建议关注空间或在「偏好设置 → 网络与更新」将「整理方案」切换为「{faster_label}」。",
                     format_free_space_gb(remaining_staging_bytes),
                     format_free_space_gb(staging_free)
                 ));
@@ -1430,7 +1520,8 @@ pub fn evaluate_dual_disk_update_space_precheck(
         target_free_bytes.or(staging_free_bytes)
     };
     if let Some(target_free) = effective_target_free {
-        let target_required = compute_incremental_target_required_bytes(
+        let target_required = compute_incremental_target_required_bytes_for_preference(
+            merge_preference,
             same_disk_staging,
             estimated_net_delta_bytes,
             largest_local_dat_bytes,
@@ -1440,11 +1531,18 @@ pub fn evaluate_dual_disk_update_space_precheck(
         if (remaining_staging_bytes > 0 || estimated_net_delta_bytes > 0)
             && target_free < target_required
         {
-            return Err(format!(
-                "游戏目标磁盘剩余空间不足：补丁水合与原子写回至少需要 {}（含最大资源分卷双份写回缓冲），当前目标盘仅剩 {}。",
-                format_free_space_gb(target_required),
-                format_free_space_gb(target_free)
-            ));
+            return match merge_preference {
+                AssetMergePreference::Better => Err(format!(
+                    "游戏目标磁盘剩余空间不足：「注重质量」方案补丁水合与原子写回至少需要 {}（含最大资源分卷双份写回缓冲），当前目标盘仅剩 {}。请清理磁盘空间，或前往「偏好设置 → 网络与更新」将「整理方案」切换为「{faster_label}」以启用省空间原地合并。",
+                    format_free_space_gb(target_required),
+                    format_free_space_gb(target_free)
+                )),
+                AssetMergePreference::Faster => Err(format!(
+                    "游戏目标磁盘剩余空间不足：「{faster_label}」方案原地合并与回滚日志至少需要 {}，当前目标盘仅剩 {}。",
+                    format_free_space_gb(target_required),
+                    format_free_space_gb(target_free)
+                )),
+            };
         }
     }
 
@@ -1762,6 +1860,7 @@ enum HydrateFileOp {
 
 struct TargetFileBucket {
     target_rel: String,
+    already_unverified_for_hop: bool,
     ops: Vec<HydrateFileOp>,
 }
 
@@ -1771,6 +1870,10 @@ enum VerifyIndexMutation {
         full_path: PathBuf,
         md5_upper: String,
     },
+    MarkInPlaceUnverified {
+        rel_path: String,
+        to_v3: String,
+    },
     Remove {
         rel_path: String,
     },
@@ -1778,6 +1881,8 @@ enum VerifyIndexMutation {
 
 struct BucketExecResult {
     delta_applied: usize,
+    inplace_applied: usize,
+    inplace_cow_fallbacks: usize,
     idempotent_skipped: usize,
     new_written: usize,
     deleted: usize,
@@ -1788,6 +1893,32 @@ struct BucketExecResult {
 enum WorkerUiEvent {
     Log(String),
     Stage(PatchStageProgress),
+}
+
+fn apply_verify_index_mutations(
+    mutations: Vec<VerifyIndexMutation>,
+    verify_index: &mut VerifyIndex,
+) {
+    let now_ts = current_unix_timestamp_secs();
+    for m in mutations {
+        match m {
+            VerifyIndexMutation::Record {
+                rel_path,
+                full_path,
+                md5_upper,
+            } => {
+                verify_index.record_known_file(&rel_path, &full_path, md5_upper);
+            }
+            VerifyIndexMutation::MarkInPlaceUnverified { rel_path, to_v3 } => {
+                // Encapsulated invariant: atomically evicts any verified fingerprint from
+                // `VerifyIndex` and records `{ rel_path, patched_at, to_v3 }` in `recent_unverified`!
+                verify_index.record_inplace_skip_md5(&rel_path, now_ts, &to_v3);
+            }
+            VerifyIndexMutation::Remove { rel_path } => {
+                verify_index.remove_file(&rel_path);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1813,6 +1944,7 @@ where
     let push_op = |buckets: &mut Vec<TargetFileBucket>,
                    map: &mut HashMap<String, usize>,
                    rel: &str,
+                   already_unverified: bool,
                    op: HydrateFileOp| {
         if let Some(&b_idx) = map.get(rel) {
             buckets[b_idx].ops.push(op);
@@ -1821,6 +1953,7 @@ where
             map.insert(rel.to_string(), b_idx);
             buckets.push(TargetFileBucket {
                 target_rel: rel.to_string(),
+                already_unverified_for_hop: already_unverified,
                 ops: vec![op],
             });
         }
@@ -1834,6 +1967,7 @@ where
                 &mut data_buckets,
                 &mut data_bucket_map,
                 del_rel,
+                false,
                 HydrateFileOp::Delete,
             );
         }
@@ -1850,6 +1984,9 @@ where
             let est_weight = fs::metadata(client_root.join(target_rel))
                 .map(|m| m.len())
                 .unwrap_or_else(|_| arch.entry_uncompressed_size(zip_delta_entry).unwrap_or(0));
+            let already_unverified = verify_index
+                .get_recent_unverified(target_rel)
+                .is_some_and(|e| e.to_v3 == edge.to);
             let op = HydrateFileOp::Delta {
                 zip_idx,
                 zip_entry: zip_delta_entry.clone(),
@@ -1859,9 +1996,15 @@ where
                 est_weight,
             };
             if is_deferred_version_marker(target_rel) {
-                push_op(&mut marker_buckets, &mut marker_bucket_map, target_rel, op);
+                push_op(&mut marker_buckets, &mut marker_bucket_map, target_rel, false, op);
             } else {
-                push_op(&mut data_buckets, &mut data_bucket_map, target_rel, op);
+                push_op(
+                    &mut data_buckets,
+                    &mut data_bucket_map,
+                    target_rel,
+                    already_unverified,
+                    op,
+                );
             }
         }
 
@@ -1875,9 +2018,9 @@ where
                 est_weight,
             };
             if is_deferred_version_marker(target_rel) {
-                push_op(&mut marker_buckets, &mut marker_bucket_map, target_rel, op);
+                push_op(&mut marker_buckets, &mut marker_bucket_map, target_rel, false, op);
             } else {
-                push_op(&mut data_buckets, &mut data_bucket_map, target_rel, op);
+                push_op(&mut data_buckets, &mut data_bucket_map, target_rel, false, op);
             }
         }
 
@@ -1886,6 +2029,7 @@ where
                 &mut data_buckets,
                 &mut data_bucket_map,
                 empty_rel,
+                false,
                 HydrateFileOp::Empty,
             );
         }
@@ -1896,11 +2040,16 @@ where
         to_ver: edge.to.clone(),
         version_view: edge.version_view.clone(),
         delta_applied: 0,
+        inplace_applied: 0,
+        inplace_cow_fallbacks: 0,
         idempotent_skipped: 0,
         new_written: 0,
         deleted: 0,
         fallback_seeks_total: 0,
     };
+
+    let inplace_limits = InPlaceMergeLimits::for_storage_kind(policy.storage_kind);
+    let inplace_budget = InPlaceMemoryBudget::default();
 
     // Phase A: Execute all non-marker file buckets across `1..=4` workers (`1` on MicroSD).
     if !data_buckets.is_empty() {
@@ -1917,6 +2066,9 @@ where
             let abort_ref = &abort_flag;
             let err_ref = &first_err;
             let col_ref = &collected;
+            let lim_ref = &inplace_limits;
+            let bdg_ref = &inplace_budget;
+            let to_v3 = edge.to.as_str();
 
             for worker_slot in 0..worker_count {
                 let tx = ui_tx.clone();
@@ -1934,7 +2086,10 @@ where
                             bucket,
                             client_root,
                             opened_zips,
+                            to_v3,
                             policy,
+                            lim_ref,
+                            bdg_ref,
                             tracker,
                             &tx,
                         ) {
@@ -1966,28 +2121,21 @@ where
             }
         });
 
-        if let Some(err) = first_err.into_inner().unwrap_or(None) {
-            return Err(err);
-        }
-
+        // Commit index/log mutations for any completed buckets BEFORE returning an error so
+        // files already modified in-place by sibling workers are never left stale in `VerifyIndex`!
         for res in collected.into_inner().unwrap_or_default() {
             summary.delta_applied += res.delta_applied;
+            summary.inplace_applied += res.inplace_applied;
+            summary.inplace_cow_fallbacks += res.inplace_cow_fallbacks;
             summary.idempotent_skipped += res.idempotent_skipped;
             summary.new_written += res.new_written;
             summary.deleted += res.deleted;
             summary.fallback_seeks_total += res.fallback_seeks;
-            for m in res.index_mutations {
-                match m {
-                    VerifyIndexMutation::Record {
-                        rel_path,
-                        full_path,
-                        md5_upper,
-                    } => verify_index.record_known_file(&rel_path, &full_path, md5_upper),
-                    VerifyIndexMutation::Remove { rel_path } => {
-                        verify_index.entries.remove(&rel_path);
-                    }
-                }
-            }
+            apply_verify_index_mutations(res.index_mutations, verify_index);
+        }
+
+        if let Some(err) = first_err.into_inner().unwrap_or(None) {
+            return Err(err);
         }
     }
 
@@ -2011,7 +2159,10 @@ where
                 bucket,
                 client_root,
                 opened_zips,
+                &edge.to,
                 policy,
+                &inplace_limits,
+                &inplace_budget,
                 tracker,
                 &ui_tx,
             )?;
@@ -2026,39 +2177,59 @@ where
         }
         for res in marker_results {
             summary.delta_applied += res.delta_applied;
+            summary.inplace_applied += res.inplace_applied;
+            summary.inplace_cow_fallbacks += res.inplace_cow_fallbacks;
             summary.idempotent_skipped += res.idempotent_skipped;
             summary.new_written += res.new_written;
             summary.deleted += res.deleted;
             summary.fallback_seeks_total += res.fallback_seeks;
-            for m in res.index_mutations {
-                match m {
-                    VerifyIndexMutation::Record {
-                        rel_path,
-                        full_path,
-                        md5_upper,
-                    } => verify_index.record_known_file(&rel_path, &full_path, md5_upper),
-                    VerifyIndexMutation::Remove { rel_path } => {
-                        verify_index.entries.remove(&rel_path);
-                    }
-                }
-            }
+            apply_verify_index_mutations(res.index_mutations, verify_index);
         }
     }
 
     Ok(summary)
 }
 
+fn verify_delta_entry_md5_ok(
+    arch: &PatchZipArchive,
+    zip_entry: &str,
+    exp_delta_md5: &Option<String>,
+) -> bool {
+    let Some(ref exp_d) = *exp_delta_md5 else {
+        return true;
+    };
+    let Ok(mut ds) = arch.open_entry_stream(zip_entry) else {
+        return false;
+    };
+    let mut h = Md5Hasher::new();
+    let mut b = vec![0u8; 64 * 1024];
+    loop {
+        match ds.read(&mut b) {
+            Ok(0) => break,
+            Ok(n) => h.update(&b[..n]),
+            Err(_) => return false,
+        }
+    }
+    h.finalize_upper_hex().eq_ignore_ascii_case(exp_d)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_single_target_bucket(
     worker_slot: usize,
     bucket: &TargetFileBucket,
     client_root: &Path,
     opened_zips: &[(PatchZipArchive, PatchDeltaDirectManifest)],
+    edge_to_v3: &str,
     policy: &IoSchedulePolicy,
+    inplace_limits: &InPlaceMergeLimits,
+    inplace_budget: &InPlaceMemoryBudget,
     tracker: &GlobalMergeTracker,
     ui_tx: &mpsc::Sender<WorkerUiEvent>,
 ) -> Result<BucketExecResult, String> {
     let mut out = BucketExecResult {
         delta_applied: 0,
+        inplace_applied: 0,
+        inplace_cow_fallbacks: 0,
         idempotent_skipped: 0,
         new_written: 0,
         deleted: 0,
@@ -2080,35 +2251,118 @@ fn execute_single_target_bucket(
             } => {
                 let (arch, _) = &opened_zips[*zip_idx];
                 let orig_mb = (*est_weight as f64) / (1024.0 * 1024.0);
+                let weight = *est_weight;
+
+                // Pre-apply crash-resume guard for `Faster` mode: if a previous interrupted run of
+                // this hop already patched `target_rel` in-place, confirm `ResultMD5` and skip!
+                if bucket.already_unverified_for_hop
+                    && !exp_res_md5.is_empty()
+                    && verify_delta_entry_md5_ok(arch, zip_entry, exp_delta_md5)
+                {
+                    let mut chk_buf = vec![0u8; 256 * 1024];
+                    if let Ok(cur_md5) = compute_file_md5_upper(&target_full, &mut chk_buf) {
+                        if cur_md5.eq_ignore_ascii_case(exp_res_md5) {
+                            let _ = ui_tx.send(WorkerUiEvent::Log(format!(
+                                "    ↻ 跳过已完成原地合并的文件: {target_rel}"
+                            )));
+                            out.idempotent_skipped += 1;
+                            out.index_mutations.push(VerifyIndexMutation::Record {
+                                rel_path: target_rel.clone(),
+                                full_path: target_full.clone(),
+                                md5_upper: cur_md5,
+                            });
+                            if let Some(st) = tracker.update_progress(worker_slot, 0, Some(weight)) {
+                                let _ = ui_tx.send(WorkerUiEvent::Stage(st));
+                            }
+                            continue;
+                        }
+                    }
+                }
+
                 let _ = ui_tx.send(WorkerUiEvent::Log(format!(
                     "    合并 {target_rel} ({orig_mb:.1} MiB)..."
                 )));
 
-                let raw_delta_stream = arch.open_entry_stream(zip_entry)?;
-                let checked_delta = DeltaMd5CheckedReader::new(
-                    raw_delta_stream,
-                    exp_delta_md5.clone(),
-                    target_rel,
-                );
-                let weight = *est_weight;
+                let use_faster_inplace = policy.merge_preference.is_faster()
+                    && !is_deferred_version_marker(target_rel);
 
-                match apply_xdelta3_file_1read3compute_with_hook(
-                    &target_full,
-                    checked_delta,
-                    &target_full,
-                    Some(exp_orig_md5.as_str()),
-                    Some(exp_res_md5.as_str()),
-                    policy.stream_buffer_bytes,
-                    |cur_orig_bytes| {
-                        if let Some(st) =
-                            tracker.update_progress(worker_slot, cur_orig_bytes.min(weight), None)
-                        {
+                let apply_outcome: Result<AutoMergeOutcome, String> = if use_faster_inplace {
+                    apply_xdelta3_auto_with_fallback(
+                        &target_full,
+                        || {
+                            let raw_s = arch.open_entry_stream(zip_entry)?;
+                            Ok(DeltaMd5CheckedReader::new(
+                                raw_s,
+                                exp_delta_md5.clone(),
+                                target_rel,
+                            ))
+                        },
+                        Some(exp_orig_md5.as_str()),
+                        Some(exp_res_md5.as_str()),
+                        policy.stream_buffer_bytes,
+                        inplace_limits,
+                        inplace_budget,
+                        |cur_orig_bytes| {
+                            if let Some(st) = tracker.update_progress(
+                                worker_slot,
+                                cur_orig_bytes.min(weight),
+                                None,
+                            ) {
+                                let _ = ui_tx.send(WorkerUiEvent::Stage(st));
+                            }
+                        },
+                    )
+                } else {
+                    let raw_delta_stream = arch.open_entry_stream(zip_entry)?;
+                    let checked_delta = DeltaMd5CheckedReader::new(
+                        raw_delta_stream,
+                        exp_delta_md5.clone(),
+                        target_rel,
+                    );
+                    apply_xdelta3_file_1read3compute_with_hook(
+                        &target_full,
+                        checked_delta,
+                        &target_full,
+                        Some(exp_orig_md5.as_str()),
+                        Some(exp_res_md5.as_str()),
+                        policy.stream_buffer_bytes,
+                        |cur_orig_bytes| {
+                            if let Some(st) = tracker.update_progress(
+                                worker_slot,
+                                cur_orig_bytes.min(weight),
+                                None,
+                            ) {
+                                let _ = ui_tx.send(WorkerUiEvent::Stage(st));
+                            }
+                        },
+                    )
+                    .map(|stats| AutoMergeOutcome::AtomicCow {
+                        stats,
+                        fallback_reason: None,
+                    })
+                };
+
+                match apply_outcome {
+                    Ok(AutoMergeOutcome::InPlaceFast(_)) => {
+                        out.delta_applied += 1;
+                        out.inplace_applied += 1;
+                        out.index_mutations
+                            .push(VerifyIndexMutation::MarkInPlaceUnverified {
+                                rel_path: target_rel.clone(),
+                                to_v3: edge_to_v3.to_string(),
+                            });
+                        if let Some(st) = tracker.update_progress(worker_slot, 0, Some(weight)) {
                             let _ = ui_tx.send(WorkerUiEvent::Stage(st));
                         }
-                    },
-                ) {
-                    Ok(stats) => {
+                    }
+                    Ok(AutoMergeOutcome::AtomicCow {
+                        stats,
+                        fallback_reason,
+                    }) => {
                         out.delta_applied += 1;
+                        if fallback_reason.is_some() {
+                            out.inplace_cow_fallbacks += 1;
+                        }
                         out.fallback_seeks += stats.fallback_seeks;
                         out.index_mutations.push(VerifyIndexMutation::Record {
                             rel_path: target_rel.clone(),
@@ -2122,29 +2376,7 @@ fn execute_single_target_bucket(
                     Err(err) => {
                         // Crash-resume idempotency: if a previous interrupted run already patched
                         // this file to `ResultMD5` AND `.delta` itself is untampered, verify & skip!
-                        let delta_ok = if let Some(ref exp_d) = exp_delta_md5 {
-                            if let Ok(mut ds) = arch.open_entry_stream(zip_entry) {
-                                let mut h = Md5Hasher::new();
-                                let mut b = vec![0u8; 64 * 1024];
-                                let mut ok = true;
-                                loop {
-                                    match ds.read(&mut b) {
-                                        Ok(0) => break,
-                                        Ok(n) => h.update(&b[..n]),
-                                        Err(_) => {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                ok && h.finalize_upper_hex().eq_ignore_ascii_case(exp_d)
-                            } else {
-                                false
-                            }
-                        } else {
-                            true
-                        };
-
+                        let delta_ok = verify_delta_entry_md5_ok(arch, zip_entry, exp_delta_md5);
                         if delta_ok && !exp_res_md5.is_empty() {
                             let mut chk_buf = vec![0u8; 256 * 1024];
                             if let Ok(cur_md5) = compute_file_md5_upper(&target_full, &mut chk_buf)
@@ -2292,11 +2524,14 @@ where
     F: FnMut(&str),
     H: FnMut(u64, u64, bool),
 {
+    let root = resolve_client_root(client_root);
+    let _ = recover_all_pending_inplace_journals(&root)?;
+
     let archive = PatchZipArchive::open(zip_path)?;
     let xml_bytes = archive.read_entry_to_vec("patch_delta_direct.dat")?;
     let xml_text = String::from_utf8_lossy(&xml_bytes);
     let manifest = parse_and_validate_patch_manifest_fail_closed(&xml_text)?;
-    let (m_bytes, m_files) = estimate_manifest_merge_weight(client_root, &archive, &manifest);
+    let (m_bytes, m_files) = estimate_manifest_merge_weight(&root, &archive, &manifest);
     let tracker = GlobalMergeTracker::new(m_bytes, m_files);
     let opened = vec![(archive, manifest)];
 
@@ -2318,7 +2553,7 @@ where
     };
 
     apply_step_archives_bucketed(
-        client_root,
+        &root,
         &opened,
         edge,
         policy,
@@ -2377,7 +2612,8 @@ pub fn commit_local_version3_xml(
     commit_res
 }
 
-/// Fetches `client_all_files_list.dat` and verifies the local client in `Fast` (`< 2s`) or `Deep` mode.
+/// Fetches `client_all_files_list.dat` and verifies the local client in `Fast` (`< 2s`) or `Deep` mode,
+/// automatically prioritizing & reconciling `recent_unverified` entries inside `verify_index`.
 pub fn verify_cn_client(
     agent: &ureq::Agent,
     client_root: &Path,
@@ -2385,14 +2621,67 @@ pub fn verify_cn_client(
     policy: &IoSchedulePolicy,
     verify_index: &mut VerifyIndex,
 ) -> Result<(RemoteAllFilesManifest, VerifyReport), String> {
-    let root = resolve_client_root(client_root);
-    let text = fetch_text_with_fallback(
+    verify_cn_client_with_endpoints(
         agent,
         CN_ALL_FILES_LIST_URL,
         CN_ALL_FILES_LIST_BACKUP_URL,
-    )?;
+        client_root,
+        mode,
+        policy,
+        verify_index,
+    )
+}
+
+pub fn verify_cn_client_with_endpoints(
+    agent: &ureq::Agent,
+    all_files_url: &str,
+    all_files_backup_url: &str,
+    client_root: &Path,
+    mode: VerifyMode,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+) -> Result<(RemoteAllFilesManifest, VerifyReport), String> {
+    let root = resolve_client_root(client_root);
+    let _ = recover_all_pending_inplace_journals(&root)?;
+    let text = fetch_text_with_fallback(agent, all_files_url, all_files_backup_url)?;
     let remote = parse_all_files_list(&text)?;
     let report = verify_manifest_files(&root, &remote.files, mode, policy, verify_index);
+    Ok((remote, report))
+}
+
+/// Phase 1 Targeted Priority Rollback Verification (`两阶段优先回溯修复` Phase 1):
+/// Hashes ONLY the recently in-place-patched unverified files tracked in `verify_index` against
+/// `client_all_files_list.dat`, promoting clean files to verified and surfacing damaged files in seconds.
+pub fn verify_cn_recent_unverified(
+    agent: &ureq::Agent,
+    client_root: &Path,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+) -> Result<(RemoteAllFilesManifest, VerifyReport), String> {
+    verify_cn_recent_unverified_with_endpoints(
+        agent,
+        CN_ALL_FILES_LIST_URL,
+        CN_ALL_FILES_LIST_BACKUP_URL,
+        client_root,
+        policy,
+        verify_index,
+    )
+}
+
+pub fn verify_cn_recent_unverified_with_endpoints(
+    agent: &ureq::Agent,
+    all_files_url: &str,
+    all_files_backup_url: &str,
+    client_root: &Path,
+    policy: &IoSchedulePolicy,
+    verify_index: &mut VerifyIndex,
+) -> Result<(RemoteAllFilesManifest, VerifyReport), String> {
+    let root = resolve_client_root(client_root);
+    let _ = recover_all_pending_inplace_journals(&root)?;
+    let text = fetch_text_with_fallback(agent, all_files_url, all_files_backup_url)?;
+    let remote = parse_all_files_list(&text)?;
+    let report =
+        verify_recent_unverified_manifest_files(&root, &remote.files, policy, verify_index);
     Ok((remote, report))
 }
 
@@ -2421,7 +2710,8 @@ where
     )
 }
 
-/// Repairs damaged or missing files, optionally using a pre-supplied [`CdnAuthSigner`].
+/// Repairs damaged or missing files, optionally using a pre-supplied [`CdnAuthSigner`],
+/// atomically recording verified MD5 fingerprints in `verify_index` (and clearing `recent_unverified`).
 #[allow(clippy::too_many_arguments)]
 pub fn repair_cn_damaged_files_with_signer<F>(
     agent: &ureq::Agent,
@@ -2903,7 +3193,7 @@ fn is_verified_on_disk(
     if !meta.file_type().is_file() || meta.len() != entry.size {
         return false;
     }
-    if let Some(cached) = verify_index.entries.get(&entry.rel_path) {
+    if let Some(cached) = verify_index.get_verified(&entry.rel_path) {
         if cached.dev == meta.dev()
             && cached.ino == meta.ino()
             && cached.size == entry.size
@@ -4477,5 +4767,84 @@ mod tests {
         clear_pending_step_commit_journal(&crash_root).unwrap();
         assert!(read_pending_step_commit_journal(&crash_root).is_none());
         let _ = fs::remove_dir_all(&crash_root);
+    }
+
+    #[test]
+    fn space_precheck_adapts_headroom_and_guidance_for_better_vs_faster() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        // Full-scale client with a 64 MiB incremental patch (`7.57 -> 7.58` scale) and 12.5 GiB largest `.dat`,
+        // where target disk only has 4 GiB free:
+        // 1a. NVMe `Better` (`注重质量`) requires ~14.1 GiB -> blocks & guides to `整理方案 -> 注重速度`!
+        let err_better = evaluate_dual_disk_update_space_precheck_for_preference(
+            StorageKind::NvmeSsd,
+            AssetMergePreference::Better,
+            false,
+            Some(4 * GIB),
+            Some(4 * GIB),
+            64 * MIB,
+            64 * MIB,
+            12 * GIB + 512 * MIB,
+            4,
+            true,
+        )
+        .expect_err("Better CoW mode must reject 4 GiB free target disk on full-scale client");
+        assert!(err_better.contains("游戏目标磁盘剩余空间不足"));
+        assert!(
+            err_better.contains("整理方案") && err_better.contains("注重速度"),
+            "NVMe Better space error must guide user to switch 整理方案 to 注重速度, got: {err_better}"
+        );
+
+        // 1b. MicroSD `Better` (`注重质量`) -> blocks & guides to `整理方案 -> 注重效率`!
+        let err_sd_better = evaluate_dual_disk_update_space_precheck_for_preference(
+            StorageKind::RemovableFlash,
+            AssetMergePreference::Better,
+            true,
+            Some(500 * MIB),
+            Some(40 * GIB),
+            64 * MIB,
+            64 * MIB,
+            12 * GIB + 512 * MIB,
+            1,
+            true,
+        )
+        .expect_err("MicroSD separate-SSD low space must guide to 注重效率");
+        assert!(
+            err_sd_better.contains("整理方案") && err_sd_better.contains("注重效率"),
+            "MicroSD space error must guide user to switch 整理方案 to 注重效率, got: {err_sd_better}"
+        );
+
+        // 2. `Faster` (`注重速度`) only reserves `512 MiB` Undo Journal peak + `1 GiB` margin + `128 MiB` staging/net (~1.625 GiB) -> PASSES on 4 GiB free!
+        let ok_faster = evaluate_dual_disk_update_space_precheck_for_preference(
+            StorageKind::NvmeSsd,
+            AssetMergePreference::Faster,
+            false,
+            Some(4 * GIB),
+            Some(4 * GIB),
+            64 * MIB,
+            64 * MIB,
+            12 * GIB + 512 * MIB,
+            4,
+            true,
+        )
+        .expect("Faster in-place mode must allow patching when 4 GiB free exceeds 1.625 GiB journal budget");
+        assert!(ok_faster.is_none());
+
+        // 3. `Faster` on MicroSD (`注重效率`) still fails closed when free space drops below `~1.625 GiB` (e.g. only 800 MiB free)!
+        let err_faster_low = evaluate_dual_disk_update_space_precheck_for_preference(
+            StorageKind::RemovableFlash,
+            AssetMergePreference::Faster,
+            false,
+            Some(800 * MIB),
+            Some(800 * MIB),
+            64 * MIB,
+            64 * MIB,
+            12 * GIB + 512 * MIB,
+            1,
+            true,
+        )
+        .expect_err("Faster mode must still reject dangerously full <1 GiB target disk");
+        assert!(err_faster_low.contains("「注重效率」方案原地合并与回滚日志至少需要"));
     }
 }

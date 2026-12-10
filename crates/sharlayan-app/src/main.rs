@@ -20,11 +20,11 @@ use sharlayan_cn::updater::{
     bootstrap_sdo_runtime_components, build_patch_http_agent, check_cn_update_plan,
     default_verify_index_path, discover_cn_client_root, execute_cn_update_plan,
     expand_compat_data_client_candidates, is_valid_cn_client_root, repair_cn_damaged_files,
-    resolve_client_root, verify_cn_client,
+    resolve_client_root, verify_cn_client, verify_cn_recent_unverified,
 };
 use sharlayan_cn::CnSdoProvider;
 use sharlayan_core::browser::is_gamescope_compositor;
-use sharlayan_core::config::{LauncherConfig, SavedAuthSession};
+use sharlayan_core::config::{AssetMergePreference, LauncherConfig, SavedAuthSession};
 use sharlayan_core::proton::{
     assemble_prefix_ff14_symlinks, default_sharlayan_game_bin_dir, default_sharlayan_prefix_dir,
     default_sharlayan_sdo_dir, discover_default_proton, discover_proton,
@@ -36,7 +36,9 @@ use sharlayan_core::steam_shortcut::{
     relaunch_steam_background,
 };
 use sharlayan_core::storage::IoSchedulePolicy;
-use sharlayan_core::verify::{FileIssueKind, VerifyIndex, VerifyMode};
+use sharlayan_core::verify::{
+    current_unix_timestamp_secs, FileIssueKind, VerifyIndex, VerifyMode,
+};
 use sharlayan_lan_auth::{
     detect_lan_ipv4, EphemeralLanAuthV2Session, LanUiEvent, LanV2SessionResult,
     DEFAULT_PAIRING_TIMEOUT,
@@ -115,8 +117,14 @@ fn print_help() {
     println!("  --once                (gui) 拉起游戏并退出后不再重新打开启动器界面");
     println!();
     println!("update / verify 选项:");
-    println!("  --check-only          (update) 仅对比远程 ver2.dat 规划最短补丁链路，不下载修改文件");
-    println!("  --deep                (verify) 强制执行全盘流式 MD5 深度校验 (MicroSD 自动限流单并发)");
+    println!(
+        "  --check-only          (update) 仅对比远程 ver2.dat 规划最短补丁链路，不下载修改文件"
+    );
+    println!("  --merge-pref <方案>   (update) 整理方案: better (注重质量，默认全量校验原子替换) | faster (内置盘为注重速度 / SD 卡为注重效率，原地合并省空间)");
+    println!("  --recent              (verify) 仅对近期原地合并（「注重速度」/「注重效率」）未校验的资源文件执行定向 MD5 回溯校验");
+    println!(
+        "  --deep                (verify) 强制执行全盘流式 MD5 深度校验 (MicroSD 自动限流单并发)"
+    );
     println!("  --repair              (verify) 对校验异常或缺失的文件自动签名拉取单文件修复");
     println!();
     println!("launch 选项:");
@@ -858,10 +866,21 @@ fn resolve_client_root_from_flags(
     Ok(resolved)
 }
 
+fn parse_cli_merge_preference(raw: &str) -> Result<AssetMergePreference, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "better" | "注重质量" => Ok(AssetMergePreference::Better),
+        "faster" | "注重速度" | "注重效率" => Ok(AssetMergePreference::Faster),
+        other => Err(format!(
+            "无效的 --merge-pref 整理方案 `{other}`（可选: better/注重质量 或 faster/注重速度/注重效率）"
+        )),
+    }
+}
+
 fn cmd_update(args: &[String]) -> Result<(), String> {
     let mut compat_data = None;
     let mut game_dir = None;
     let mut check_only = false;
+    let mut explicit_merge_pref = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -874,9 +893,14 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
             }
             "--game-dir" | "--game-root" => {
                 i += 1;
-                game_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--game-dir 缺少路径参数")?,
-                ));
+                game_dir = Some(PathBuf::from(args.get(i).ok_or("--game-dir 缺少路径参数")?));
+            }
+            "--merge-pref" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--merge-pref 缺少档位参数 (better|faster)")?;
+                explicit_merge_pref = Some(parse_cli_merge_preference(raw)?);
             }
             "--check-only" => check_only = true,
             other => return Err(format!("未知 update 选项 `{other}`")),
@@ -884,17 +908,24 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    let cfg = LauncherConfig::default_path()
+        .map(|p| LauncherConfig::load_from(&p))
+        .unwrap_or_default();
+    let merge_pref = explicit_merge_pref.unwrap_or_else(|| cfg.effective_asset_merge_preference());
     let client_root = resolve_client_root_from_flags(compat_data, game_dir)?;
     let threads = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let policy = IoSchedulePolicy::for_path(&client_root, threads);
+    let policy = IoSchedulePolicy::for_path_with_preference(&client_root, threads, merge_pref);
     let agent = build_patch_http_agent();
 
     println!(
-        "客户端目录: {} (存储介质: {:?}, 并发度: {}, 暂存区: {})",
+        "客户端目录: {} (存储介质: {:?}, 整理方案: {}, 并发度: {}, 暂存区: {})",
         client_root.display(),
         policy.storage_kind,
+        policy
+            .merge_preference
+            .display_label_for_storage(policy.storage_kind),
         policy.file_concurrency,
         policy.staging_dir.display()
     );
@@ -950,11 +981,13 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
     );
     for s in &summaries {
         println!(
-            "  • {} -> {} ({}) : 差分合并={} 项, 整包替换={} 项, 清理旧文件={} 项, 非顺序回退寻道={} 次",
+            "  • {} -> {} ({}) : 差分合并={} 项 (原地快速={}, 回退原子={}), 整包替换={} 项, 清理旧文件={} 项, 非顺序回退寻道={} 次",
             s.from_ver,
             s.to_ver,
             s.version_view,
             s.delta_applied,
+            s.inplace_applied,
+            s.inplace_cow_fallbacks,
             s.new_written,
             s.deleted,
             s.fallback_seeks_total
@@ -966,6 +999,7 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
 fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut compat_data = None;
     let mut game_dir = None;
+    let mut recent_only = false;
     let mut deep = false;
     let mut repair = false;
 
@@ -980,15 +1014,17 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
             }
             "--game-dir" | "--game-root" => {
                 i += 1;
-                game_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--game-dir 缺少路径参数")?,
-                ));
+                game_dir = Some(PathBuf::from(args.get(i).ok_or("--game-dir 缺少路径参数")?));
             }
+            "--recent" => recent_only = true,
             "--deep" => deep = true,
             "--repair" => repair = true,
             other => return Err(format!("未知 verify 选项 `{other}`")),
         }
         i += 1;
+    }
+    if recent_only && deep {
+        return Err("--recent 与 --deep 不能同时指定".to_string());
     }
 
     let client_root = resolve_client_root_from_flags(compat_data, game_dir)?;
@@ -1003,18 +1039,29 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     };
     let idx_path = default_verify_index_path(&client_root);
     let mut verify_index = VerifyIndex::load_from(&idx_path);
+    verify_index.prune_recent_unverified(current_unix_timestamp_secs());
     let agent = build_patch_http_agent();
 
     println!(
         "正在执行客户端{}校验 (目录: {}, 存储介质: {:?}, 并发度: {})...",
-        if deep { "深度全量 MD5 " } else { "快速元数据索引" },
+        if recent_only {
+            "近期更新定向回溯 MD5 "
+        } else if deep {
+            "深度全量 MD5 "
+        } else {
+            "快速元数据索引"
+        },
         client_root.display(),
         policy.storage_kind,
         policy.file_concurrency
     );
 
     let t0 = Instant::now();
-    let (remote, report) = verify_cn_client(&agent, &client_root, mode, &policy, &mut verify_index)?;
+    let (remote, report) = if recent_only {
+        verify_cn_recent_unverified(&agent, &client_root, &policy, &mut verify_index)?
+    } else {
+        verify_cn_client(&agent, &client_root, mode, &policy, &mut verify_index)?
+    };
     let elapsed = t0.elapsed();
     let _ = verify_index.save_to(&idx_path);
 
@@ -1029,7 +1076,15 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     );
 
     if report.is_clean() {
-        println!("✓ 所有客户端文件完整性校验通过！");
+        if recent_only && report.total_files == 0 {
+            let faster_label =
+                AssetMergePreference::Faster.display_label_for_storage(policy.storage_kind);
+            println!(
+                "✓ 当前无待回溯的近期「{faster_label}」合并记录（如需全盘检查可附加 `--deep`）。"
+            );
+        } else {
+            println!("✓ 所有受检客户端文件完整性校验通过！");
+        }
         return Ok(());
     }
 

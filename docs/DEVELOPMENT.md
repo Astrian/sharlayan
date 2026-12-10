@@ -72,11 +72,13 @@ sharlayan inspect <path/to/FF14>
 # 拉取国服四大区实时路由与开放状态
 sharlayan servers
 
-# 执行流式“一读三算”增量更新（支持 --check-only 仅规划跳版本路径）
+# 执行增量更新（默认读取偏好设置「整理方案」；支持 --merge-pref better|faster 与 --check-only）
 sharlayan update --game-dir <path/to/FF14>
+sharlayan update --game-dir <path/to/FF14> --merge-pref faster
 
-# 完整性校验：2 秒快速元数据校验（默认）或 多核全量 MD5 校验并自动修复损坏文件 (--deep --repair)
+# 完整性校验：2 秒快速元数据校验（默认）、Phase 1 近期更新定向回溯修复 (--recent --repair) 或 全盘 MD5 深度修复 (--deep --repair)
 sharlayan verify --game-dir <path/to/FF14>
+sharlayan verify --game-dir <path/to/FF14> --recent --repair
 sharlayan verify --game-dir <path/to/FF14> --deep --repair
 
 # 初始化独立 Proton Prefix 兼容层（只读提取官方 SdoLoginComServer.exe 修复版 .tlb 并编译 SdoComBridge.exe）

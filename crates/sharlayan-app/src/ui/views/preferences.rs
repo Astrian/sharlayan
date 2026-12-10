@@ -3,7 +3,7 @@
 //! Implements:
 //! - `165:5006`: 2-column Preferences split (`180 × 456` left `Categories list` + `756 × 456` right scrollable `body`)
 //! - `171:5755`: `游戏与环境` (`盛趣通行证`, `存储位置`, `PROTON 环境`, `高级`)
-//! - `171:5836`: `网络与更新` (`速度限制`, `资源整理优化 -> SD 卡直接写入`)
+//! - `171:5836`: `网络与更新` (`速度限制`, `资源整理优化 -> 整理方案`)
 //! - `180:6471`: `个性化` (`4 × 2` `主界面背景图片` grid with `bg_selected_corner` + `手柄按键提示`)
 //! - `180:6572`: `关于` (`关于 SHARLAYAN` + `关于《最终幻想 XIV》`)
 //! - `180:6672` / `181:348`: Floating `Context menu` overlay
@@ -22,7 +22,7 @@ use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Font, Length, Padding, Shadow,
     Theme, Vector,
 };
-use sharlayan_core::config::ControllerPromptStyle;
+use sharlayan_core::config::{AssetMergePreference, ControllerPromptStyle};
 
 use crate::ui::focus::FocusId;
 use crate::ui::mica::{mica_bento_card, DashboardMicaSet};
@@ -55,12 +55,14 @@ pub enum ContextMenuAction {
     SelectProtonAuto,
     SelectProtonNamed(String),
     SelectDataCenter(String),
+    RunPhase1RecentRepair,
     RunFastVerify,
     RunDeepRepair,
     OpenReinstallModal,
     ConfirmSteamShortcutWithRestart,
     ConfirmSteamShortcutDirectWrite,
     SelectControllerStyle(ControllerPromptStyle),
+    SelectAssetMergePreference(AssetMergePreference),
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +95,7 @@ pub struct PreferencesTabProps<'a> {
     pub storage_free_space_footer: &'a str,
     pub storage_migrating: bool,
     pub is_sdcard_target: bool,
-    pub sdcard_direct_write: bool,
+    pub asset_merge_preference: AssetMergePreference,
     pub speed_limit_input: &'a str,
     pub speed_limit_editing: bool,
     pub proton_display_label: &'a str,
@@ -112,16 +114,11 @@ pub struct PreferencesTabProps<'a> {
 }
 
 /// Authoritative interactive `FocusId::PrefItem(idx)` count per category, shared with `app.rs` & `focus.rs`.
-pub fn pref_item_count_for_category(cat: PrefCategory, is_sdcard_target: bool) -> usize {
+pub fn pref_item_count_for_category(cat: PrefCategory, _is_sdcard_target: bool) -> usize {
     match cat {
         PrefCategory::GameAndEnv => 8,
-        PrefCategory::NetworkAndUpdate => {
-            if is_sdcard_target {
-                2
-            } else {
-                1
-            }
-        }
+        // `速度限制` (`0`) + `整理方案` (`1`) are visible and interactive across ALL storage media!
+        PrefCategory::NetworkAndUpdate => 2,
         PrefCategory::Personalization => 1,
         PrefCategory::Information => 9,
     }
@@ -541,40 +538,37 @@ fn view_cat_network_and_update<'a>(
     .spacing(2.0)
     .width(Length::Fill);
 
-    let sd_row: Element<'a, UiMessage> = if props.is_sdcard_target {
-        view_interactive_pref_row(
-            p,
-            props.focus,
-            1,
-            "SD 卡直接写入",
-            false,
-            PrefRightWidget::Switch {
-                checked: props.sdcard_direct_write,
-                enabled: true,
-            },
-            UiMessage::ToggleSdcardDirectWrite,
-        )
+    let merge_pref_row: Element<'a, UiMessage> = view_interactive_pref_row(
+        p,
+        props.focus,
+        1,
+        "整理方案",
+        false,
+        PrefRightWidget::PlainText(
+            props
+                .asset_merge_preference
+                .display_label_for_sdcard(props.is_sdcard_target),
+        ),
+        UiMessage::OpenPrefContextMenu(PrefContextMenuKind::AssetMergePreference),
+    );
+
+    let merge_pref_footer = if props.is_sdcard_target {
+        "「注重质量」将会优先保证资源整理质量，并借助内置 SSD 优化资源整理速度；「注重效率」将会优先保证小体积补丁快速更新，同时优化内置 SSD 的空间占用与读写磨损，但可能偶发资源损坏的情况。"
     } else {
-        view_disabled_switch_row(p, "SD 卡直接写入", false)
+        "「注重质量」将会优先保证资源整理质量，并在此基础上优化整理速度；「注重速度」将会优先保证小体积补丁快速更新，但可能偶发资源损坏的情况。"
     };
 
-    let sd_footer = if props.is_sdcard_target {
-        "开启后，游戏下载和更新将直接写入 SD 卡，跳过内置 SSD 缓存。该选项可降低内置 SSD 的空间占用及读写磨损，但游戏安装和更新的耗时可能将显著增加。"
-    } else {
-        "此功能是为将游戏资源存储在 SD 卡的情况设计的。"
-    };
-
-    let sec_sdcard = column![
+    let sec_merge_pref = column![
         view_section_title(p, props.base_sans_font, "资源整理优化"),
         view_section_divider(p),
-        sd_row,
+        merge_pref_row,
         view_section_divider(p),
-        view_section_footer(p, sd_footer),
+        view_section_footer(p, merge_pref_footer),
     ]
     .spacing(2.0)
     .width(Length::Fill);
 
-    column![sec_speed, sec_sdcard]
+    column![sec_speed, sec_merge_pref]
         .spacing(28.0)
         .width(Length::Fill)
         .into()
@@ -977,30 +971,6 @@ fn view_disabled_pref_text_row<'a>(
     .align_y(Alignment::Center);
 
     with_focus_outline(inner, p, focused, 4.0)
-}
-
-fn view_disabled_switch_row<'a>(
-    p: PaletteTokens,
-    title: &'static str,
-    checked: bool,
-) -> Element<'a, UiMessage> {
-    let dim_title = Color {
-        a: 0.50,
-        ..p.text_primary
-    };
-    container(
-        row![
-            text(title).size(FONT_NEWS).color(dim_title),
-            horizontal_space(),
-            view_figma_switch_pill(p, checked, false),
-        ]
-        .align_y(Alignment::Center)
-        .width(Length::Fixed(BODY_CONTENT_WIDTH)),
-    )
-    .padding(Padding::from([FOCUS_OUTLINE_BLEED, STATIC_ROW_H_PAD]))
-    .height(Length::Fixed(35.0 + FOCUS_OUTLINE_BLEED * 2.0))
-    .align_y(Alignment::Center)
-    .into()
 }
 
 fn view_interactive_pref_row<'a>(

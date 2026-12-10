@@ -5,6 +5,8 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::config::AssetMergePreference;
+
 /// Physical storage class detected for the target game installation directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageKind {
@@ -20,7 +22,7 @@ pub enum StorageKind {
     Unknown,
 }
 
-/// Adaptive I/O and concurrency policy tailored to the underlying storage medium.
+/// Adaptive I/O, hydration, and concurrency policy tailored to the underlying storage medium.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IoSchedulePolicy {
     pub storage_kind: StorageKind,
@@ -30,28 +32,43 @@ pub struct IoSchedulePolicy {
     pub stream_buffer_bytes: usize,
     /// Directory where downloaded patch archives should be staged before applying.
     pub staging_dir: PathBuf,
+    /// Hydration & staging preference (`注重质量` Better vs `注重速度` Faster).
+    pub merge_preference: AssetMergePreference,
 }
 
 impl IoSchedulePolicy {
-    /// Computes the optimal I/O schedule policy for `target_dir` given `cpu_threads`.
+    /// Computes the optimal I/O schedule policy for `target_dir` given `cpu_threads` (defaulting to `Better`).
     pub fn for_path(target_dir: &Path, cpu_threads: usize) -> Self {
-        Self::for_path_with_options(target_dir, cpu_threads, false)
+        Self::for_path_with_preference(target_dir, cpu_threads, AssetMergePreference::Better)
     }
 
-    /// Computes the optimal I/O schedule policy for `target_dir`, honoring `sdcard_direct_write`
-    /// when targeting half-duplex removable flash media (e.g. MicroSD).
+    /// Computes the optimal I/O schedule policy for `target_dir` under `merge_preference` (`注重质量` / `注重速度`).
+    pub fn for_path_with_preference(
+        target_dir: &Path,
+        cpu_threads: usize,
+        merge_preference: AssetMergePreference,
+    ) -> Self {
+        let storage_kind = detect_storage_kind(target_dir);
+        Self::from_storage_kind_with_preference(
+            storage_kind,
+            target_dir,
+            cpu_threads,
+            merge_preference,
+        )
+    }
+
+    /// Backward-compatible constructor mapping `sdcard_direct_write` (`false -> Better`, `true -> Faster`).
     pub fn for_path_with_options(
         target_dir: &Path,
         cpu_threads: usize,
         sdcard_direct_write: bool,
     ) -> Self {
-        let storage_kind = detect_storage_kind(target_dir);
-        Self::from_storage_kind_with_options(
-            storage_kind,
-            target_dir,
-            cpu_threads,
-            sdcard_direct_write,
-        )
+        let pref = if sdcard_direct_write {
+            AssetMergePreference::Faster
+        } else {
+            AssetMergePreference::Better
+        };
+        Self::for_path_with_preference(target_dir, cpu_threads, pref)
     }
 
     pub fn from_storage_kind(
@@ -59,7 +76,12 @@ impl IoSchedulePolicy {
         target_dir: &Path,
         cpu_threads: usize,
     ) -> Self {
-        Self::from_storage_kind_with_options(storage_kind, target_dir, cpu_threads, false)
+        Self::from_storage_kind_with_preference(
+            storage_kind,
+            target_dir,
+            cpu_threads,
+            AssetMergePreference::Better,
+        )
     }
 
     pub fn from_storage_kind_with_options(
@@ -68,39 +90,61 @@ impl IoSchedulePolicy {
         cpu_threads: usize,
         sdcard_direct_write: bool,
     ) -> Self {
+        let pref = if sdcard_direct_write {
+            AssetMergePreference::Faster
+        } else {
+            AssetMergePreference::Better
+        };
+        Self::from_storage_kind_with_preference(storage_kind, target_dir, cpu_threads, pref)
+    }
+
+    pub fn from_storage_kind_with_preference(
+        storage_kind: StorageKind,
+        target_dir: &Path,
+        cpu_threads: usize,
+        merge_preference: AssetMergePreference,
+    ) -> Self {
         let clamped_threads = cpu_threads.clamp(1, 8);
         match storage_kind {
             StorageKind::RemovableFlash => Self {
                 storage_kind,
                 // Strictly serialize writes on half-duplex MicroSD to prevent I/O queue thrashing
-                // and write-speed collapse. When `sdcard_direct_write` is disabled (default),
-                // stage downloads in persistent internal SSD cache (`~/.cache/sharlayan/staging`)
-                // instead of RAM-backed `/tmp` so large patches survive reboots.
+                // and write-speed collapse. In `Better` (`注重质量`) mode, stage downloads in persistent
+                // internal SSD cache (`~/.cache/sharlayan/staging`); in `Faster` (`注重速度`) mode, stage
+                // directly on the target SD card so internal SSD consumes 0 bytes.
                 file_concurrency: 1,
                 stream_buffer_bytes: 8 * 1024 * 1024, // 8 MiB sequential buffer
-                staging_dir: if sdcard_direct_write {
+                staging_dir: if merge_preference.is_faster() {
                     target_dir.join(".sharlayan-staging")
                 } else {
                     default_persistent_staging_dir()
                 },
+                merge_preference,
             },
             StorageKind::RotationalHdd => Self {
                 storage_kind,
                 file_concurrency: 1,
                 stream_buffer_bytes: 8 * 1024 * 1024,
-                staging_dir: default_persistent_staging_dir(),
+                staging_dir: if merge_preference.is_faster() {
+                    target_dir.join(".sharlayan-staging")
+                } else {
+                    default_persistent_staging_dir()
+                },
+                merge_preference,
             },
             StorageKind::NvmeSsd => Self {
                 storage_kind,
                 file_concurrency: clamped_threads,
                 stream_buffer_bytes: 4 * 1024 * 1024, // 4 MiB per worker
                 staging_dir: target_dir.join(".sharlayan-staging"),
+                merge_preference,
             },
             StorageKind::StandardSsd | StorageKind::Unknown => Self {
                 storage_kind,
                 file_concurrency: (clamped_threads / 2).max(2),
                 stream_buffer_bytes: 4 * 1024 * 1024,
                 staging_dir: target_dir.join(".sharlayan-staging"),
+                merge_preference,
             },
         }
     }
@@ -584,6 +628,44 @@ mod tests {
             16,
         );
         assert_eq!(nvme_policy.file_concurrency, 8);
+        assert_eq!(nvme_policy.merge_preference, AssetMergePreference::Better);
+    }
+
+    #[test]
+    fn storage_policy_maps_merge_preference_across_nvme_and_microsd() {
+        let sd_root = Path::new("/run/media/Astrian/sdcard/ff14-cn");
+        let nvme_root = Path::new("/var/home/Astrian/Games/ff14-cn");
+
+        let sd_better = IoSchedulePolicy::from_storage_kind_with_preference(
+            StorageKind::RemovableFlash,
+            sd_root,
+            8,
+            AssetMergePreference::Better,
+        );
+        assert_eq!(sd_better.merge_preference, AssetMergePreference::Better);
+        assert_eq!(sd_better.staging_dir, default_persistent_staging_dir());
+        assert_eq!(sd_better.file_concurrency, 1);
+
+        let sd_faster = IoSchedulePolicy::from_storage_kind_with_preference(
+            StorageKind::RemovableFlash,
+            sd_root,
+            8,
+            AssetMergePreference::Faster,
+        );
+        assert_eq!(sd_faster.merge_preference, AssetMergePreference::Faster);
+        assert_eq!(sd_faster.staging_dir, sd_root.join(".sharlayan-staging"));
+        assert_eq!(sd_faster.file_concurrency, 1);
+
+        // NVMe SSD ALSO preserves `Faster` preference (no longer grayed out or ignored on SSD!)
+        let nvme_faster = IoSchedulePolicy::from_storage_kind_with_preference(
+            StorageKind::NvmeSsd,
+            nvme_root,
+            8,
+            AssetMergePreference::Faster,
+        );
+        assert_eq!(nvme_faster.merge_preference, AssetMergePreference::Faster);
+        assert_eq!(nvme_faster.staging_dir, nvme_root.join(".sharlayan-staging"));
+        assert_eq!(nvme_faster.file_concurrency, 8);
     }
 
     #[test]

@@ -4,13 +4,14 @@
 //! - **Deep Mode**: Streams full MD5 across all files using `IoSchedulePolicy` (`concurrency=1` on
 //!   half-duplex MicroSD `mmcblk*`, multi-core parallel workers on NVMe SSD).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -47,69 +48,261 @@ pub struct CachedFileFingerprint {
     pub md5_upper: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct VerifyIndex {
-    pub version: u32,
-    pub entries: BTreeMap<String, CachedFileFingerprint>,
+/// Maximum retention window (`30 days`) for `Faster` (`注重速度`) in-place modification entries.
+pub const RECENT_UNVERIFIED_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Maximum number of distinct `to_v3` patch versions retained in [`VerifyIndex`]'s `recent_unverified` table.
+pub const RECENT_UNVERIFIED_MAX_VERSIONS: usize = 5;
+
+/// Record tracking a file patched via `Faster` (`注重速度`) in-place merge that skipped full-file `ResultMD5`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentUnverifiedEntry {
+    pub rel_path: String,
+    pub patched_at: u64,
+    pub to_v3: String,
 }
 
-impl VerifyIndex {
-    pub fn load_from(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
-            .unwrap_or_else(|| Self {
-                version: 1,
-                entries: BTreeMap::new(),
-            })
+pub fn current_unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_dotted_v3_key(raw: &str) -> Vec<u64> {
+    raw.trim()
+        .split('.')
+        .map(|seg| seg.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+mod index_store {
+    use super::*;
+
+    /// Single-file atomic integrity & in-place modification index (`~/.cache/sharlayan/verify-cn-<hash>.json`).
+    ///
+    /// Encapsulation Invariants (enforced by private fields + `load_from` sanitization):
+    /// 1. **Strict Mutual Exclusion**: Any normalized `rel_path` can exist in `entries` (verified
+    ///    `stat + MD5` fingerprint) OR in `recent_unverified` (in-place patched without full `ResultMD5`),
+    ///    NEVER in both simultaneously.
+    /// 2. **No Split-Brain**: Both tables share a single `.tmp` + `fsync` + atomic `rename` commit.
+    /// 3. **100% Legacy JSON Compatibility**: `#[serde(default)]` seamlessly loads older `verify-cn-*.json`
+    ///    files lacking `recent_unverified`, and omits the field when empty.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct VerifyIndex {
+        pub version: u32,
+        #[serde(default)]
+        entries: BTreeMap<String, CachedFileFingerprint>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        recent_unverified: BTreeMap<String, RecentUnverifiedEntry>,
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed creating verify index dir: {e}"))?;
+    impl VerifyIndex {
+        pub fn load_from(path: &Path) -> Self {
+            let mut idx = fs::read_to_string(path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+                .unwrap_or_else(|| Self {
+                    version: 1,
+                    entries: BTreeMap::new(),
+                    recent_unverified: BTreeMap::new(),
+                });
+            if idx.version == 0 {
+                idx.version = 1;
+            }
+            idx.enforce_mutual_exclusion();
+            idx
+        }
+
+        pub fn save_to(&self, path: &Path) -> Result<(), String> {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed creating verify index dir: {e}"))?;
+                }
+            }
+            let json = serde_json::to_string(self)
+                .map_err(|e| format!("failed serializing verify index: {e}"))?;
+            let (mut f, tmp) = crate::patch::create_exclusive_patch_temp_file(path)?;
+            let res = (|| -> Result<(), String> {
+                use std::io::Write as _;
+                f.write_all(json.as_bytes())
+                    .map_err(|e| format!("failed writing verify index {}: {e}", tmp.display()))?;
+                f.sync_all()
+                    .map_err(|e| format!("failed syncing verify index {}: {e}", tmp.display()))?;
+                drop(f);
+                fs::rename(&tmp, path).map_err(|e| {
+                    format!("failed committing verify index {}: {e}", path.display())
+                })?;
+                crate::patch::sync_parent_dir(path);
+                Ok(())
+            })();
+            if res.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            res
+        }
+
+        /// Ensures any key present in `recent_unverified` is evicted from `entries` (fail-safe on load).
+        fn enforce_mutual_exclusion(&mut self) {
+            if self.recent_unverified.is_empty() {
+                return;
+            }
+            let normalized_recent: BTreeMap<String, RecentUnverifiedEntry> =
+                std::mem::take(&mut self.recent_unverified)
+                    .into_iter()
+                    .map(|(k, mut v)| {
+                        let norm = normalize_rel_path(&k);
+                        v.rel_path = norm.clone();
+                        (norm, v)
+                    })
+                    .collect();
+            for rel in normalized_recent.keys() {
+                self.entries.remove(rel);
+            }
+            self.recent_unverified = normalized_recent;
+        }
+
+        /// Looks up a trusted verified fingerprint for `rel_path`.
+        /// Always returns `None` if `rel_path` is tracked in `recent_unverified`.
+        pub fn get_verified(&self, rel_path: &str) -> Option<&CachedFileFingerprint> {
+            let norm = normalize_rel_path(rel_path);
+            if self.recent_unverified.contains_key(&norm) {
+                return None;
+            }
+            self.entries.get(&norm)
+        }
+
+        pub fn contains_verified(&self, rel_path: &str) -> bool {
+            self.get_verified(rel_path).is_some()
+        }
+
+        /// Records a verified `(stat + MD5)` fingerprint and atomically clears any `recent_unverified` record.
+        pub fn insert_verified_fingerprint(
+            &mut self,
+            rel_path: &str,
+            mut fp: CachedFileFingerprint,
+        ) {
+            if self.version == 0 {
+                self.version = 1;
+            }
+            let norm = normalize_rel_path(rel_path);
+            fp.md5_upper = fp.md5_upper.to_ascii_uppercase();
+            self.recent_unverified.remove(&norm);
+            self.entries.insert(norm, fp);
+        }
+
+        /// Stats `full_path` on disk, records its verified MD5 fingerprint, and clears any `recent_unverified` record.
+        pub fn record_known_file(&mut self, rel_path: &str, full_path: &Path, md5_upper: String) {
+            if let Ok(meta) = fs::metadata(full_path) {
+                self.insert_verified_fingerprint(
+                    rel_path,
+                    CachedFileFingerprint {
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                        size: meta.len(),
+                        mtime_sec: meta.mtime(),
+                        mtime_nsec: meta.mtime_nsec(),
+                        ctime_sec: meta.ctime(),
+                        ctime_nsec: meta.ctime_nsec(),
+                        md5_upper,
+                    },
+                );
             }
         }
-        let json = serde_json::to_string(self)
-            .map_err(|e| format!("failed serializing verify index: {e}"))?;
-        let (mut f, tmp) = crate::patch::create_exclusive_patch_temp_file(path)?;
-        let res = (|| -> Result<(), String> {
-            use std::io::Write as _;
-            f.write_all(json.as_bytes())
-                .map_err(|e| format!("failed writing verify index {}: {e}", tmp.display()))?;
-            f.sync_all()
-                .map_err(|e| format!("failed syncing verify index {}: {e}", tmp.display()))?;
-            drop(f);
-            fs::rename(&tmp, path)
-                .map_err(|e| format!("failed committing verify index {}: {e}", path.display()))?;
-            crate::patch::sync_parent_dir(path);
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        res
-    }
 
-    pub fn record_known_file(&mut self, rel_path: &str, full_path: &Path, md5_upper: String) {
-        if let Ok(meta) = fs::metadata(full_path) {
-            self.entries.insert(
-                normalize_rel_path(rel_path),
-                CachedFileFingerprint {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    size: meta.len(),
-                    mtime_sec: meta.mtime(),
-                    mtime_nsec: meta.mtime_nsec(),
-                    ctime_sec: meta.ctime(),
-                    ctime_nsec: meta.ctime_nsec(),
-                    md5_upper: md5_upper.to_ascii_uppercase(),
+        /// Marks `rel_path` as patched via `Faster` in-place merge without full-file `ResultMD5`:
+        /// atomically evicts any trusted fingerprint from `entries`, inserts into `recent_unverified`,
+        /// and prunes expired (`> 30 days`) or older (`> 5` versions) records in `O(K)`.
+        pub fn record_inplace_skip_md5(&mut self, rel_path: &str, patched_at: u64, to_v3: &str) {
+            if self.version == 0 {
+                self.version = 1;
+            }
+            let norm = normalize_rel_path(rel_path);
+            self.entries.remove(&norm);
+            self.recent_unverified.insert(
+                norm.clone(),
+                RecentUnverifiedEntry {
+                    rel_path: norm,
+                    patched_at,
+                    to_v3: to_v3.trim().to_string(),
                 },
             );
+            self.prune_recent_unverified(patched_at);
+        }
+
+        /// Removes `rel_path` from both `entries` and `recent_unverified` (e.g. when deleted by a patch manifest).
+        pub fn remove_file(&mut self, rel_path: &str) {
+            let norm = normalize_rel_path(rel_path);
+            self.entries.remove(&norm);
+            self.recent_unverified.remove(&norm);
+        }
+
+        pub fn recent_unverified_is_empty(&self) -> bool {
+            self.recent_unverified.is_empty()
+        }
+
+        pub fn recent_unverified_len(&self) -> usize {
+            self.recent_unverified.len()
+        }
+
+        pub fn has_recent_unverified(&self, rel_path: &str) -> bool {
+            self.recent_unverified
+                .contains_key(&normalize_rel_path(rel_path))
+        }
+
+        pub fn get_recent_unverified(&self, rel_path: &str) -> Option<&RecentUnverifiedEntry> {
+            self.recent_unverified.get(&normalize_rel_path(rel_path))
+        }
+
+        /// Enforces `<= 30 days` age window AND `<= 5` most recent distinct `to_v3` versions in `O(K)`.
+        /// Pruned entries are NOT added to `entries`, so Fast verify will still hash them normally.
+        pub fn prune_recent_unverified(&mut self, now_unix_sec: u64) {
+            self.recent_unverified.retain(|_, entry| {
+                now_unix_sec.saturating_sub(entry.patched_at) <= RECENT_UNVERIFIED_MAX_AGE_SECS
+            });
+
+            let mut ver_max_ts: HashMap<String, u64> = HashMap::new();
+            for entry in self.recent_unverified.values() {
+                ver_max_ts
+                    .entry(entry.to_v3.clone())
+                    .and_modify(|ts| *ts = (*ts).max(entry.patched_at))
+                    .or_insert(entry.patched_at);
+            }
+
+            if ver_max_ts.len() > RECENT_UNVERIFIED_MAX_VERSIONS {
+                let mut ranked: Vec<(String, u64)> = ver_max_ts.into_iter().collect();
+                ranked.sort_by(|(va, tsa), (vb, tsb)| {
+                    tsb.cmp(tsa)
+                        .then_with(|| parse_dotted_v3_key(vb).cmp(&parse_dotted_v3_key(va)))
+                        .then_with(|| vb.cmp(va))
+                });
+                let allowed: HashSet<String> = ranked
+                    .into_iter()
+                    .take(RECENT_UNVERIFIED_MAX_VERSIONS)
+                    .map(|(v, _)| v)
+                    .collect();
+                self.recent_unverified
+                    .retain(|_, entry| allowed.contains(&entry.to_v3));
+            }
+        }
+
+        pub(super) fn retain_recent_unverified_in_set(&mut self, valid_norm_paths: &HashSet<String>) {
+            self.recent_unverified
+                .retain(|rel, _| valid_norm_paths.contains(rel));
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_clear_verified_ctime(&mut self, rel_path: &str) {
+            if let Some(fp) = self.entries.get_mut(&normalize_rel_path(rel_path)) {
+                fp.ctime_sec = 0;
+                fp.ctime_nsec = 0;
+            }
         }
     }
 }
+
+pub use index_store::VerifyIndex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileIssueKind {
@@ -253,7 +446,7 @@ pub fn verify_manifest_files(
         let snap = StatSnapshot::from_metadata(&meta);
 
         if mode == VerifyMode::Fast {
-            if let Some(cached) = index.entries.get(&rel) {
+            if let Some(cached) = index.get_verified(&rel) {
                 let has_valid_ctime = cached.ctime_sec != 0 || cached.ctime_nsec != 0;
                 let ctime_matches = has_valid_ctime
                     && cached.ctime_sec == snap.ctime_sec
@@ -304,20 +497,23 @@ pub fn verify_manifest_files(
                 match hash_open_file_with_consistent_stat(&full_path, entry.size, &mut buf) {
                     Ok((actual_md5, verified_st)) => {
                         bytes_hashed += verified_st.size;
-                        index.entries.insert(
-                            entry.rel_path.clone(),
-                            CachedFileFingerprint {
-                                dev: verified_st.dev,
-                                ino: verified_st.ino,
-                                size: verified_st.size,
-                                mtime_sec: verified_st.mtime_sec,
-                                mtime_nsec: verified_st.mtime_nsec,
-                                ctime_sec: verified_st.ctime_sec,
-                                ctime_nsec: verified_st.ctime_nsec,
-                                md5_upper: actual_md5.clone(),
-                            },
-                        );
-                        if !actual_md5.eq_ignore_ascii_case(&entry.md5_upper) {
+                        let matches_manifest = actual_md5.eq_ignore_ascii_case(&entry.md5_upper);
+                        if matches_manifest || !index.has_recent_unverified(&entry.rel_path) {
+                            index.insert_verified_fingerprint(
+                                &entry.rel_path,
+                                CachedFileFingerprint {
+                                    dev: verified_st.dev,
+                                    ino: verified_st.ino,
+                                    size: verified_st.size,
+                                    mtime_sec: verified_st.mtime_sec,
+                                    mtime_nsec: verified_st.mtime_nsec,
+                                    ctime_sec: verified_st.ctime_sec,
+                                    ctime_nsec: verified_st.ctime_nsec,
+                                    md5_upper: actual_md5.clone(),
+                                },
+                            );
+                        }
+                        if !matches_manifest {
                             issues.push(FileVerifyIssue {
                                 rel_path: entry.rel_path,
                                 kind: FileIssueKind::Md5Mismatch {
@@ -368,20 +564,23 @@ pub fn verify_manifest_files(
                 match outcome {
                     Ok((actual_md5, verified_st)) => {
                         bytes_hashed += verified_st.size;
-                        index.entries.insert(
-                            entry.rel_path.clone(),
-                            CachedFileFingerprint {
-                                dev: verified_st.dev,
-                                ino: verified_st.ino,
-                                size: verified_st.size,
-                                mtime_sec: verified_st.mtime_sec,
-                                mtime_nsec: verified_st.mtime_nsec,
-                                ctime_sec: verified_st.ctime_sec,
-                                ctime_nsec: verified_st.ctime_nsec,
-                                md5_upper: actual_md5.clone(),
-                            },
-                        );
-                        if !actual_md5.eq_ignore_ascii_case(&entry.md5_upper) {
+                        let matches_manifest = actual_md5.eq_ignore_ascii_case(&entry.md5_upper);
+                        if matches_manifest || !index.has_recent_unverified(&entry.rel_path) {
+                            index.insert_verified_fingerprint(
+                                &entry.rel_path,
+                                CachedFileFingerprint {
+                                    dev: verified_st.dev,
+                                    ino: verified_st.ino,
+                                    size: verified_st.size,
+                                    mtime_sec: verified_st.mtime_sec,
+                                    mtime_nsec: verified_st.mtime_nsec,
+                                    ctime_sec: verified_st.ctime_sec,
+                                    ctime_nsec: verified_st.ctime_nsec,
+                                    md5_upper: actual_md5.clone(),
+                                },
+                            );
+                        }
+                        if !matches_manifest {
                             issues.push(FileVerifyIssue {
                                 rel_path: entry.rel_path,
                                 kind: FileIssueKind::Md5Mismatch {
@@ -407,6 +606,53 @@ pub fn verify_manifest_files(
         bytes_hashed,
         issues,
     }
+}
+
+/// Phase 1 Targeted Priority Rollback Verification (`两阶段优先回溯修复` Phase 1):
+/// - Filters `full_manifest` strictly to entries tracked in `index`'s `recent_unverified` table
+///   (removing any obsolete paths no longer present in `full_manifest`).
+/// - Runs full byte-level `VerifyMode::Deep` MD5 verification ONLY on those recently modified
+///   unverified files, promoting clean files into `entries` (and clearing `recent_unverified`)
+///   while retaining any damaged files in `recent_unverified` until single-file repair succeeds.
+pub fn verify_recent_unverified_manifest_files(
+    client_root: &Path,
+    full_manifest: &[ManifestFileEntry],
+    policy: &IoSchedulePolicy,
+    index: &mut VerifyIndex,
+) -> VerifyReport {
+    if index.recent_unverified_is_empty() {
+        return VerifyReport {
+            total_files: 0,
+            matched_via_stat_cache: 0,
+            hashed_files: 0,
+            bytes_hashed: 0,
+            issues: Vec::new(),
+        };
+    }
+
+    let manifest_paths: HashSet<String> = full_manifest
+        .iter()
+        .map(|e| normalize_rel_path(&e.rel_path))
+        .collect();
+    index.retain_recent_unverified_in_set(&manifest_paths);
+
+    let targeted: Vec<ManifestFileEntry> = full_manifest
+        .iter()
+        .filter(|e| index.has_recent_unverified(&e.rel_path))
+        .cloned()
+        .collect();
+
+    if targeted.is_empty() {
+        return VerifyReport {
+            total_files: 0,
+            matched_via_stat_cache: 0,
+            hashed_files: 0,
+            bytes_hashed: 0,
+            issues: Vec::new(),
+        };
+    }
+
+    verify_manifest_files(client_root, &targeted, VerifyMode::Deep, policy, index)
 }
 
 fn hash_open_file_with_consistent_stat(
@@ -633,9 +879,8 @@ mod tests {
         assert_eq!(rep0.hashed_files, 1);
 
         // Simulate legacy index entry with `ctime_sec = 0, ctime_nsec = 0` + same-size tampering with restored mtime!
-        let orig_entry = idx.entries.get("game/legacy.dat").unwrap().clone();
-        idx.entries.get_mut("game/legacy.dat").unwrap().ctime_sec = 0;
-        idx.entries.get_mut("game/legacy.dat").unwrap().ctime_nsec = 0;
+        let orig_entry = idx.get_verified("game/legacy.dat").unwrap().clone();
+        idx.test_clear_verified_ctime("game/legacy.dat");
 
         fs::write(&fpath, b"EVIL_BYTES").unwrap();
         unsafe {
@@ -659,7 +904,172 @@ mod tests {
             "ctime=0 entry must miss stat cache and force re-hash"
         );
         assert_eq!(rep_legacy.issues.len(), 1);
-        assert!(idx.entries["game/legacy.dat"].ctime_sec != 0);
+        assert!(idx.get_verified("game/legacy.dat").unwrap().ctime_sec != 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_index_merges_recent_unverified_enforces_mutual_exclusion_and_legacy_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "sharlayan-merged-verify-index-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("game")).unwrap();
+
+        // 1. Legacy JSON compatibility (`{"version":1,"entries":{...}}` without `recent_unverified`)
+        //    + load-time split-brain self-healing if a malformed file ever had a path in both maps!
+        let legacy_json_path = dir.join("legacy-verify.json");
+        fs::write(
+            &legacy_json_path,
+            r#"{"version":1,"entries":{"game/kept.dat":{"dev":1,"ino":2,"size":10,"mtime_sec":100,"mtime_nsec":0,"ctime_sec":100,"ctime_nsec":0,"md5_upper":"ABCD"}}}"#,
+        )
+        .unwrap();
+        let legacy_idx = VerifyIndex::load_from(&legacy_json_path);
+        assert!(legacy_idx.contains_verified("game/kept.dat"));
+        assert!(legacy_idx.recent_unverified_is_empty());
+
+        let split_json_path = dir.join("split-verify.json");
+        fs::write(
+            &split_json_path,
+            r#"{"version":1,"entries":{"game/conflict.dat":{"dev":1,"ino":2,"size":10,"mtime_sec":100,"mtime_nsec":0,"ctime_sec":100,"ctime_nsec":0,"md5_upper":"ABCD"}},"recent_unverified":{"game/conflict.dat":{"rel_path":"game/conflict.dat","patched_at":1800000000,"to_v3":"0.0.0.20"}}}"#,
+        )
+        .unwrap();
+        let healed_idx = VerifyIndex::load_from(&split_json_path);
+        assert!(
+            !healed_idx.contains_verified("game/conflict.dat"),
+            "load_from must evict any recent_unverified path from verified entries"
+        );
+        assert!(healed_idx.has_recent_unverified("game/conflict.dat"));
+
+        // 2. Test 30-day & 5-version automatic pruning + single-file atomic disk persistence
+        let mut idx_prune = VerifyIndex::default();
+        let t0 = 1_800_000_000u64;
+        idx_prune.record_inplace_skip_md5(r"game\ancient.dat", t0, "0.0.0.20");
+        assert!(idx_prune.has_recent_unverified("game/ancient.dat"));
+
+        let base_recent = t0 + RECENT_UNVERIFIED_MAX_AGE_SECS + 100;
+        // Insert 6 distinct recent versions (`0.0.0.25` ..= `0.0.0.30`) all within 30 days:
+        // `ancient.dat` must drop by age, and `0.0.0.25` must drop by the 5-version cap!
+        for step in 0..6u64 {
+            let ver = format!("0.0.0.{}", 25 + step);
+            let rel = format!("game/v{}.dat", 25 + step);
+            idx_prune.record_inplace_skip_md5(&rel, base_recent + step * 60, &ver);
+        }
+        assert!(
+            !idx_prune.has_recent_unverified("game/ancient.dat"),
+            ">30d entry must be pruned"
+        );
+        assert!(
+            !idx_prune.contains_verified("game/ancient.dat"),
+            "pruned unverified entry must NEVER become trusted in entries"
+        );
+        assert!(
+            !idx_prune.has_recent_unverified("game/v25.dat"),
+            "6th-oldest version must be pruned beyond 5-version cap"
+        );
+        for kept in 26..=30 {
+            assert!(
+                idx_prune.has_recent_unverified(&format!("game/v{kept}.dat")),
+                "recent version v{kept} within top 5 must be retained"
+            );
+        }
+        assert_eq!(idx_prune.recent_unverified_len(), 5);
+
+        let merged_file = dir.join("verify-merged.json");
+        idx_prune.save_to(&merged_file).unwrap();
+        let reloaded = VerifyIndex::load_from(&merged_file);
+        assert_eq!(reloaded, idx_prune);
+
+        // 3. Test strict mutual exclusion & Phase 1 targeted scan inside a single VerifyIndex
+        let clean_untouched = dir.join("game/untouched.dat");
+        let patched_ok = dir.join("game/patched_ok.dat");
+        let patched_bad = dir.join("game/patched_bad.dat");
+        fs::write(&clean_untouched, b"UNTOUCHED_CLEAN_DATA").unwrap();
+        fs::write(&patched_ok, b"PATCHED_OK_V2_PAYLOAD").unwrap();
+        fs::write(&patched_bad, b"PATCHED_CORRUPT_BYTES").unwrap();
+
+        let manifest = vec![
+            ManifestFileEntry {
+                rel_path: "game/untouched.dat".into(),
+                size: 20,
+                md5_upper: Md5Hasher::digest_upper_hex(b"UNTOUCHED_CLEAN_DATA"),
+            },
+            ManifestFileEntry {
+                rel_path: "game/patched_ok.dat".into(),
+                size: 21,
+                md5_upper: Md5Hasher::digest_upper_hex(b"PATCHED_OK_V2_PAYLOAD"),
+            },
+            ManifestFileEntry {
+                rel_path: "game/patched_bad.dat".into(),
+                size: 21,
+                md5_upper: Md5Hasher::digest_upper_hex(b"PATCHED_EXPECTED_GOOD"),
+            },
+        ];
+
+        let policy = IoSchedulePolicy::from_storage_kind(StorageKind::NvmeSsd, &dir, 2);
+        let mut idx = VerifyIndex::default();
+        // Pre-populate `patched_bad.dat` with a fake/stale "clean" MD5 matching `manifest`
+        // AND current `stat()` metadata, then record an in-place modification — proving
+        // `record_inplace_skip_md5` atomically evicts `entries` so Fast/Targeted verify never trusts `stat()`!
+        idx.record_known_file(
+            "game/untouched.dat",
+            &clean_untouched,
+            Md5Hasher::digest_upper_hex(b"UNTOUCHED_CLEAN_DATA"),
+        );
+        idx.record_known_file(
+            "game/patched_bad.dat",
+            &patched_bad,
+            Md5Hasher::digest_upper_hex(b"PATCHED_EXPECTED_GOOD"),
+        );
+        assert!(idx.contains_verified("game/patched_bad.dat"));
+
+        idx.record_inplace_skip_md5("game/patched_ok.dat", base_recent + 500, "0.0.0.31");
+        idx.record_inplace_skip_md5("game/patched_bad.dat", base_recent + 500, "0.0.0.31");
+        idx.record_inplace_skip_md5("game/deleted_obsolete.dat", base_recent + 500, "0.0.0.31");
+        assert!(
+            !idx.contains_verified("game/patched_bad.dat"),
+            "record_inplace_skip_md5 must immediately evict verified fingerprint"
+        );
+
+        // Phase 1 Targeted Check: hashes ONLY the 2 manifest files in `recent_unverified` (skipping `untouched.dat`!),
+        // promotes `patched_ok.dat` to `entries`, drops obsolete `deleted_obsolete.dat`, and retains `patched_bad.dat`!
+        let p1_rep = verify_recent_unverified_manifest_files(&dir, &manifest, &policy, &mut idx);
+        assert_eq!(
+            p1_rep.total_files, 2,
+            "Phase 1 must only check recent_unverified entries"
+        );
+        assert_eq!(p1_rep.hashed_files, 2);
+        assert_eq!(p1_rep.issues.len(), 1);
+        assert_eq!(p1_rep.issues[0].rel_path, "game/patched_bad.dat");
+        assert!(
+            !idx.has_recent_unverified("game/patched_ok.dat")
+                && idx.contains_verified("game/patched_ok.dat"),
+            "verified clean file must promote from recent_unverified into verified entries"
+        );
+        assert!(
+            !idx.has_recent_unverified("game/deleted_obsolete.dat"),
+            "obsolete non-manifest file must be pruned from recent_unverified"
+        );
+        assert!(
+            idx.has_recent_unverified("game/patched_bad.dat")
+                && !idx.contains_verified("game/patched_bad.dat"),
+            "unrepaired damaged file must remain exclusively in recent_unverified until repaired"
+        );
+
+        // Fix `patched_bad.dat` on disk and run Fast verify against the single `VerifyIndex`:
+        // `untouched.dat` & `patched_ok.dat` hit stat cache (2 hits), `patched_bad.dat` is hashed & promoted!
+        fs::write(&patched_bad, b"PATCHED_EXPECTED_GOOD").unwrap();
+        let fast_rep = verify_manifest_files(&dir, &manifest, VerifyMode::Fast, &policy, &mut idx);
+        assert!(fast_rep.is_clean());
+        assert_eq!(fast_rep.matched_via_stat_cache, 2);
+        assert_eq!(fast_rep.hashed_files, 1);
+        assert!(
+            idx.recent_unverified_is_empty(),
+            "recent_unverified must be completely empty once all files pass"
+        );
+        assert!(idx.contains_verified("game/patched_bad.dat"));
 
         let _ = fs::remove_dir_all(&dir);
     }

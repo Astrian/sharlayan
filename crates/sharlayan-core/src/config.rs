@@ -82,6 +82,54 @@ impl ControllerPromptStyle {
     }
 }
 
+/// User preference for patch hydration & storage staging (`网络与更新 -> 资源整理优化 -> 整理方案`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetMergePreference {
+    /// 「注重质量」 (default): 1-Read-3-Compute + pipelined dual-MD5 + atomic `.sharlayan.tmp` rename;
+    /// stages MicroSD `.zip` downloads on internal SSD (`~/.cache/sharlayan/staging`).
+    #[default]
+    Better,
+    /// 「注重速度」 (on internal high-speed storage) / 「注重效率」 (on MicroSD / removable flash):
+    /// Speculative 64-bit in-place delta merge with `O(1)` extent/erase-block early-abort fallback,
+    /// Undo Journal crash recovery, window `VCD_ADLER32` verification, and direct SD staging.
+    Faster,
+}
+
+impl AssetMergePreference {
+    /// Default display label (for internal high-speed storage such as NVMe / SATA SSD / eMMC).
+    pub fn display_label(self) -> &'static str {
+        self.display_label_for_sdcard(false)
+    }
+
+    /// Media-aware display label:
+    /// - Internal high-speed storage (`!is_sdcard_target`): `注重质量` / `注重速度`
+    /// - MicroSD / removable flash (`is_sdcard_target`): `注重质量` / `注重效率`
+    pub fn display_label_for_sdcard(self, is_sdcard_target: bool) -> &'static str {
+        match self {
+            Self::Better => "注重质量",
+            Self::Faster => {
+                if is_sdcard_target {
+                    "注重效率"
+                } else {
+                    "注重速度"
+                }
+            }
+        }
+    }
+
+    pub fn display_label_for_storage(
+        self,
+        storage_kind: crate::storage::StorageKind,
+    ) -> &'static str {
+        self.display_label_for_sdcard(storage_kind == crate::storage::StorageKind::RemovableFlash)
+    }
+
+    pub fn is_faster(self) -> bool {
+        matches!(self, Self::Faster)
+    }
+}
+
 /// Non-sensitive persistent user configuration (`~/.config/sharlayan/config.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LauncherConfig {
@@ -103,8 +151,12 @@ pub struct LauncherConfig {
     /// Download rate cap in `kB/s` (`0` = unlimited, matching `0 代表不作限制`).
     #[serde(default)]
     pub download_speed_limit_kbps: u64,
-    /// When true and target storage is `RemovableFlash` (SD card), write directly to SD card
-    /// skipping internal SSD staging (`SD 卡直接写入`).
+    /// Unified asset hydration & staging preference (`整理方案`: `注重质量` / `注重速度`).
+    /// When `None`, falls back to legacy `sdcard_direct_write` (`true -> Faster`, `false -> Better`).
+    #[serde(default)]
+    pub asset_merge_preference: Option<AssetMergePreference>,
+    /// Legacy boolean field retained for backward-compatible `config.json` deserialization
+    /// (`true` maps to [`AssetMergePreference::Faster`] when `asset_merge_preference` is unset).
     #[serde(default)]
     pub sdcard_direct_write: bool,
     /// Explicit Proton tool directory name (`None` or `"auto"` = `"自动"`).
@@ -123,6 +175,19 @@ impl LauncherConfig {
     pub fn effective_controller_style(&self) -> ControllerPromptStyle {
         self.controller_prompt_style
             .unwrap_or_else(ControllerPromptStyle::detect_default_for_host)
+    }
+
+    pub fn effective_asset_merge_preference(&self) -> AssetMergePreference {
+        self.asset_merge_preference.unwrap_or(if self.sdcard_direct_write {
+            AssetMergePreference::Faster
+        } else {
+            AssetMergePreference::Better
+        })
+    }
+
+    pub fn set_asset_merge_preference(&mut self, pref: AssetMergePreference) {
+        self.asset_merge_preference = Some(pref);
+        self.sdcard_direct_write = pref.is_faster();
     }
 
     pub fn default_path() -> Option<PathBuf> {
@@ -291,5 +356,81 @@ mod tests {
         assert_eq!(loaded.account_masked, "138****000");
         SavedAuthSession::clear_private(&tmp).unwrap();
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn config_asset_merge_preference_backward_compat_and_roundtrip() {
+        // 1. Empty legacy config defaults to Better (注重质量)
+        let empty: LauncherConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.effective_asset_merge_preference(), AssetMergePreference::Better);
+        assert_eq!(
+            empty.effective_asset_merge_preference().display_label(),
+            "注重质量"
+        );
+
+        // 2. Legacy `sdcard_direct_write = true` upgrades cleanly to Faster
+        //    (`注重速度` on internal SSD vs `注重效率` on MicroSD / RemovableFlash)
+        let legacy_true: LauncherConfig =
+            serde_json::from_str(r#"{"sdcard_direct_write": true}"#).unwrap();
+        assert_eq!(
+            legacy_true.effective_asset_merge_preference(),
+            AssetMergePreference::Faster
+        );
+        assert_eq!(
+            legacy_true
+                .effective_asset_merge_preference()
+                .display_label_for_storage(crate::storage::StorageKind::NvmeSsd),
+            "注重速度"
+        );
+        assert_eq!(
+            legacy_true
+                .effective_asset_merge_preference()
+                .display_label_for_storage(crate::storage::StorageKind::RemovableFlash),
+            "注重效率"
+        );
+
+        // 3. Legacy `sdcard_direct_write = false` stays Better
+        let legacy_false: LauncherConfig =
+            serde_json::from_str(r#"{"sdcard_direct_write": false}"#).unwrap();
+        assert_eq!(
+            legacy_false.effective_asset_merge_preference(),
+            AssetMergePreference::Better
+        );
+
+        // 4. Explicit `asset_merge_preference` takes precedence over legacy boolean,
+        //    and `set_asset_merge_preference` synchronizes both fields on atomic save/load.
+        let mut cfg: LauncherConfig = serde_json::from_str(
+            r#"{"asset_merge_preference": "better", "sdcard_direct_write": true}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.effective_asset_merge_preference(), AssetMergePreference::Better);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sharlayan-cfg-merge-pref-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        cfg.set_asset_merge_preference(AssetMergePreference::Faster);
+        assert!(cfg.sdcard_direct_write);
+        cfg.save_to(&tmp).unwrap();
+
+        let mut reloaded = LauncherConfig::load_from(&tmp);
+        assert_eq!(
+            reloaded.effective_asset_merge_preference(),
+            AssetMergePreference::Faster
+        );
+
+        reloaded.set_asset_merge_preference(AssetMergePreference::Better);
+        assert!(!reloaded.sdcard_direct_write);
+        reloaded.save_to(&tmp).unwrap();
+
+        let reloaded_better = LauncherConfig::load_from(&tmp);
+        assert_eq!(
+            reloaded_better.effective_asset_merge_preference(),
+            AssetMergePreference::Better
+        );
+        assert!(!reloaded_better.sdcard_direct_write);
+        let _ = fs::remove_file(&tmp);
     }
 }

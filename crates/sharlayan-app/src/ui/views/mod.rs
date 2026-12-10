@@ -100,6 +100,18 @@ pub enum PrefContextMenuKind {
     GameRepair,
     SteamShortcut,
     ControllerStyle,
+    AssetMergePreference,
+}
+
+/// Strategy requested when running client verification / two-phase resource repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyTaskKind {
+    /// `< 2s` metadata + `VerifyIndex::recent_unverified` check without automatic download repair.
+    FastCheck,
+    /// Phase 1 priority rollback: MD5-checks & repairs ONLY recent in-place unverified files.
+    Phase1RecentRepair,
+    /// Phase 2 full client Deep MD5 scan & single-file CDN repair.
+    Phase2DeepRepair,
 }
 
 /// One of the 8 gamepad keys used in the 5-key random sequence confirmation (`188:6956`).
@@ -364,11 +376,10 @@ pub enum UiMessage {
     ClosePrefOverlay,
     SpeedLimitInputChanged(String),
     FocusSpeedLimitInput,
-    ToggleSdcardDirectWrite,
     SelectWallpaperSlot(usize),
     RepairProtonPrefixPressed,
     StartVerify {
-        deep_and_repair: bool,
+        kind: VerifyTaskKind,
     },
     OpenReinstallConfirmModal,
     ReinstallKeyPressed(ReinstallChallengeKey),
