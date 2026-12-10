@@ -19,7 +19,8 @@ use sharlayan_core::region::DataCenterRoute;
 
 use crate::ui::focus::{DashboardTab, FocusId};
 use crate::ui::mica::{
-    mica_bento_card, mica_bento_card_with_overhang, mica_carousel_card, DashboardMicaSet,
+    compute_bento_news_top_margin, mica_bento_card, mica_bento_card_with_overhang,
+    mica_carousel_card, DashboardMicaSet,
 };
 use crate::ui::theme::{
     figma_controller_prompt_button_style, with_focus_outline, PaletteTokens, FONT_BODY, FONT_LG,
@@ -105,6 +106,8 @@ fn view_bento_news_tab<'a>(
         view_news_list_bento(props, p, false)
     };
 
+    let bento_top = compute_bento_news_top_margin(props.upper_panel_size.1 + 84.0);
+
     container(
         row![left_col, right_col, horizontal_space()]
             .spacing(8.0)
@@ -112,7 +115,7 @@ fn view_bento_news_tab<'a>(
             .height(Length::Fill),
     )
     .padding(Padding {
-        top: 8.0,
+        top: bento_top,
         right: 8.0,
         bottom: 0.0,
         left: 8.0,

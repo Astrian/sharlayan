@@ -91,6 +91,9 @@ impl DualModeMicaSurface {
 pub struct DashboardMicaSet {
     pub viewport_w: u32,
     pub viewport_h: u32,
+    /// Full-resolution wallpaper pre-cropped with a **bottom-right** anchor for `(viewport_w, viewport_h)`,
+    /// keeping right-aligned foreground characters intact on narrower `16:10` screens and pixel-aligned with Mica.
+    pub bg_cover: Option<image::Handle>,
     pub carousel: DualModeMicaSurface,
     pub carousel_footer: DualModeMicaSurface,
     pub quick_links: DualModeMicaSurface,
@@ -114,6 +117,16 @@ pub fn compute_upper_panel_dimensions(viewport_w: f32, viewport_h: f32) -> (f32,
     (upper_panel_w, upper_panel_h)
 }
 
+/// Computes the vertical top margin for the `456px`-tall Bento News cards so that:
+/// - On `16:9` (`540px`): returns `8px` (`8px` top + `8px` gap above the dock card).
+/// - On taller viewports like `16:10` (`600px`): vertically centers the Bento cards between the
+///   top edge and the floating dock card (`38px` top + `38px` above the dock card).
+pub fn compute_bento_news_top_margin(viewport_h: f32) -> f32 {
+    let vh = viewport_h.round().clamp(240.0, 1600.0);
+    let dock_top_y = vh - BOTTOM_BAR_MARGIN - BOTTOM_BAR_HEIGHT;
+    ((dock_top_y - 456.0) * 0.5).max(8.0).round()
+}
+
 /// Cached decoded wallpaper RGB field enabling fast `< 5ms` re-baking if viewport aspect changes
 /// (e.g. `16:9` `960×540` vs `16:10` `960×600` Steam Deck container).
 #[derive(Debug, Clone)]
@@ -121,6 +134,7 @@ pub struct MicaWallpaperSource {
     src_w: u32,
     src_h: u32,
     rgb: Arc<Vec<u8>>,
+    raw_bytes: Arc<Vec<u8>>,
 }
 
 impl MicaWallpaperSource {
@@ -157,16 +171,18 @@ impl MicaWallpaperSource {
             src_w,
             src_h,
             rgb: Arc::new(rgb),
+            raw_bytes: Arc::new(bg_bytes.to_vec()),
         })
     }
 
     /// Bakes all Dashboard Mica surfaces (`Carousel`, `QuickLinks`, `NewsList`, `SystemStat/Pref`,
-    /// and `BottomBar`) aligned 1:1 with `ContentFit::Cover` at `(viewport_w, viewport_h)`.
+    /// and `BottomBar`) aligned 1:1 with bottom-right anchored cover-crop at `(viewport_w, viewport_h)`.
     pub fn bake_dashboard_set(&self, viewport_w: f32, viewport_h: f32) -> DashboardMicaSet {
         let vw = viewport_w.round().clamp(320.0, 2560.0) as u32;
         let vh = viewport_h.round().clamp(240.0, 1600.0) as u32;
 
         let cover_rgb = self.rasterize_cover_rgb(vw, vh);
+        let bg_cover = self.bake_bottom_right_bg_handle(vw, vh);
 
         // 3-pass separable box blur:
         // - `r = 18` -> Gaussian sigma ≈ 18.5px logical (`37px` @2x) matching Figma `backdrop-blur-[20px]`
@@ -174,18 +190,19 @@ impl MicaWallpaperSource {
         let bento_blurred = gaussian_approx_blur_rgb(&cover_rgb, vw as usize, vh as usize, 18);
         let dock_blurred = gaussian_approx_blur_rgb(&cover_rgb, vw as usize, vh as usize, 10);
 
-        let carousel_rect = MicaRect::new(8.0, 8.0, 340.0, 160.0);
-        let carousel_footer_rect = MicaRect::new(8.0, 141.0, 340.0, 27.0);
+        let bento_top = compute_bento_news_top_margin(vh as f32);
+        let carousel_rect = MicaRect::new(8.0, bento_top, 340.0, 160.0);
+        let carousel_footer_rect = MicaRect::new(8.0, bento_top + 133.0, 340.0, 27.0);
         let bottom_cap_radii = Radius {
             top_left: 0.0,
             top_right: 0.0,
             bottom_right: RADIUS_MD,
             bottom_left: RADIUS_MD,
         };
-        let quick_links_rect = MicaRect::new(8.0, 176.0, 340.0, 288.0);
-        let news_list_rect = MicaRect::new(356.0, 8.0, 400.0, 456.0);
-        let news_list_compact_rect = MicaRect::new(356.0, 8.0, 400.0, 328.0);
-        let progress_bento_rect = MicaRect::new(356.0, 344.0, 400.0, 120.0);
+        let quick_links_rect = MicaRect::new(8.0, bento_top + 168.0, 340.0, 288.0);
+        let news_list_rect = MicaRect::new(356.0, bento_top, 400.0, 456.0);
+        let news_list_compact_rect = MicaRect::new(356.0, bento_top, 400.0, 328.0);
+        let progress_bento_rect = MicaRect::new(356.0, bento_top + 336.0, 400.0, 120.0);
 
         let (upper_panel_w, upper_panel_h) = compute_upper_panel_dimensions(vw as f32, vh as f32);
         let status_panel_rect = MicaRect::new(8.0, 8.0, upper_panel_w, upper_panel_h);
@@ -203,6 +220,7 @@ impl MicaWallpaperSource {
         DashboardMicaSet {
             viewport_w: vw,
             viewport_h: vh,
+            bg_cover,
             carousel: bake_dual_surface(
                 &bento_blurred,
                 vw,
@@ -286,7 +304,31 @@ impl MicaWallpaperSource {
         }
     }
 
-    /// Maps `self.rgb` onto `(dst_w, dst_h)` using exact `iced::ContentFit::Cover` center-crop math.
+    /// Produces a full-resolution background `image::Handle` cover-cropped with a **bottom-right**
+    /// anchor for `(dst_w, dst_h)` so right-side characters stay unclipped on `16:10` displays.
+    fn bake_bottom_right_bg_handle(&self, dst_w: u32, dst_h: u32) -> Option<image::Handle> {
+        let decoded = ::image::load_from_memory(&self.raw_bytes).ok()?;
+        let rgba = decoded.to_rgba8();
+        let (orig_w, orig_h) = rgba.dimensions();
+        if orig_w < 4 || orig_h < 4 || dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+
+        let sw = orig_w as f32;
+        let sh = orig_h as f32;
+        let dw = dst_w as f32;
+        let dh = dst_h as f32;
+        let scale = (dw / sw).max(dh / sh);
+        let crop_w = ((dw / scale).round() as u32).clamp(1, orig_w);
+        let crop_h = ((dh / scale).round() as u32).clamp(1, orig_h);
+        let crop_x = orig_w.saturating_sub(crop_w);
+        let crop_y = orig_h.saturating_sub(crop_h);
+
+        let cropped = ::image::imageops::crop_imm(&rgba, crop_x, crop_y, crop_w, crop_h).to_image();
+        Some(image::Handle::from_rgba(crop_w, crop_h, cropped.into_raw()))
+    }
+
+    /// Maps `self.rgb` onto `(dst_w, dst_h)` using **bottom-right anchored** cover-crop math.
     fn rasterize_cover_rgb(&self, dst_w: u32, dst_h: u32) -> Vec<f32> {
         let sw = self.src_w as f32;
         let sh = self.src_h as f32;
@@ -296,8 +338,8 @@ impl MicaWallpaperSource {
         let scale = (dw / sw).max(dh / sh);
         let vis_sw = dw / scale;
         let vis_sh = dh / scale;
-        let off_x = (sw - vis_sw) * 0.5;
-        let off_y = (sh - vis_sh) * 0.5;
+        let off_x = (sw - vis_sw).max(0.0);
+        let off_y = (sh - vis_sh).max(0.0);
 
         let mut out = vec![0.0_f32; (dst_w * dst_h * 3) as usize];
         for y in 0..dst_h {

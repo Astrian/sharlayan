@@ -4379,12 +4379,18 @@ impl SharlayanGuiApp {
         let p = self.palette();
         let controller_style = self.controller_style();
 
+        let active_bg = self
+            .mica_dashboard_set
+            .as_ref()
+            .and_then(|m| m.bg_cover.as_ref())
+            .or(self.m_def_bg_image.as_ref());
+
         let content: Element<'_, UiMessage> = match self.screen {
             ScreenMode::GoodToKnow => view_good_to_know(GoodToKnowProps {
                 palette: p,
                 base_sans_font: self.base_sans_font,
                 focus: self.focus,
-                bg_image: self.m_def_bg_image.as_ref(),
+                bg_image: active_bg,
             }),
 
             ScreenMode::Login => view_login(LoginViewProps {
@@ -4393,7 +4399,7 @@ impl SharlayanGuiApp {
                 base_sans_font: self.base_sans_font,
                 focus: self.focus,
                 active_rail: self.active_rail,
-                bg_image: self.m_def_bg_image.as_ref(),
+                bg_image: active_bg,
                 daoyu_qr_image: self.daoyu_qr_image.as_ref(),
                 daoyu_scanned_pending_confirm: self.daoyu_scanned_pending_confirm,
                 daoyu_expired: self.daoyu_expired,
@@ -4433,21 +4439,10 @@ impl SharlayanGuiApp {
                 let (steam_shortcut_label, steam_shortcut_disabled) =
                     self.steam_shortcut_row_state();
                 let (upd_row_title, upd_right_label, upd_busy) = self.launcher_update_row_labels();
-                let upper_panel_size = self
-                    .mica_dashboard_set
-                    .as_ref()
-                    .map(|m| {
-                        crate::ui::mica::compute_upper_panel_dimensions(
-                            m.viewport_w as f32,
-                            m.viewport_h as f32,
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        crate::ui::mica::compute_upper_panel_dimensions(
-                            self.logical_viewport.width,
-                            self.logical_viewport.height,
-                        )
-                    });
+                let upper_panel_size = crate::ui::mica::compute_upper_panel_dimensions(
+                    self.logical_viewport.width,
+                    self.logical_viewport.height,
+                );
 
                 let foreground = column![
                     view_upper_content(DashboardUpperProps {
@@ -4521,7 +4516,7 @@ impl SharlayanGuiApp {
 
                 let mut root_stack = stack![].width(Length::Fill).height(Length::Fill);
 
-                if let Some(bg_handle) = self.m_def_bg_image.as_ref().filter(|_| !p.is_dark) {
+                if let Some(bg_handle) = active_bg.filter(|_| !p.is_dark) {
                     root_stack = root_stack.push(
                         image(bg_handle.clone())
                             .width(Length::Fill)
