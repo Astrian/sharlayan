@@ -101,10 +101,11 @@ use crate::ui::views::login::{
     view_good_to_know, view_login, GoodToKnowProps, LoginViewProps, LOGIN_WIZARD_INPUT_ID,
 };
 use crate::ui::views::preferences::{
-    pref_item_count_for_category, view_blocking_task_modal, view_custom_storage_path_modal,
-    view_pref_context_menu_overlay, view_reinstall_confirm_modal, BlockingTaskModalProps,
-    ContextMenuAction, PrefContextMenuItem, PrefContextMenuModal, PreferencesTabProps,
-    PREF_BODY_SCROLL_ID, PREF_CUSTOM_PATH_INPUT_ID, PREF_SPEED_LIMIT_INPUT_ID,
+    pref_item_count_for_category, view_acknowledgements_modal, view_blocking_task_modal,
+    view_custom_storage_path_modal, view_pref_context_menu_overlay, view_reinstall_confirm_modal,
+    BlockingTaskModalProps, ContextMenuAction, PrefContextMenuItem, PrefContextMenuModal,
+    PreferencesTabProps, ACKNOWLEDGEMENTS_SCROLL_ID, PREF_BODY_SCROLL_ID,
+    PREF_CUSTOM_PATH_INPUT_ID, PREF_SPEED_LIMIT_INPUT_ID,
 };
 use crate::ui::views::{
     set_svg_raster_scale, LocalAccountStepOutcome, LocalPasswordStepOutcome, PrefCategory,
@@ -181,18 +182,49 @@ enum SelfUpdateWorkerMsg {
     Finished(Result<PathBuf, String>),
 }
 
-fn detect_system_cjk_sans_font() -> Font {
-    let mut mi_sans_dirs = vec![
-        PathBuf::from("/usr/local/share/fonts/MiSans"),
-        PathBuf::from("/usr/share/fonts/MiSans"),
-    ];
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        mi_sans_dirs.insert(0, home.join(".local/share/fonts/MiSans"));
+/// Loads bundled static TrueType `Noto Sans SC` font files (`usWeightClass = 400 / 700`, `glyf`)
+/// shipped inside an AppImage (`$APPDIR/usr/share/fonts/NotoSansSC`) or next to the executable
+/// (`../share/fonts/NotoSansSC`, `fonts/NotoSansSC`).
+fn load_bundled_cjk_sans_fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(appdir) = env::var_os("APPDIR").filter(|v| !v.is_empty()) {
+        candidate_dirs.push(PathBuf::from(appdir).join("usr/share/fonts/NotoSansSC"));
     }
-    for dir in mi_sans_dirs {
-        if dir.exists() {
-            return Font::with_name("MiSans");
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidate_dirs.push(exe_dir.join("../share/fonts/NotoSansSC"));
+            candidate_dirs.push(exe_dir.join("fonts/NotoSansSC"));
         }
+    }
+
+    const NOTO_SANS_SC_FILES: &[&str] = &["NotoSansSC-Regular.ttf", "NotoSansSC-Bold.ttf"];
+    const MAX_FONT_BYTES: u64 = 20 * 1024 * 1024;
+
+    for dir in candidate_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut loaded = Vec::new();
+        for name in NOTO_SANS_SC_FILES {
+            let path = dir.join(name);
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FONT_BYTES {
+                    if let Ok(bytes) = fs::read(&path) {
+                        loaded.push(std::borrow::Cow::Owned(bytes));
+                    }
+                }
+            }
+        }
+        if !loaded.is_empty() {
+            return loaded;
+        }
+    }
+    Vec::new()
+}
+
+fn detect_system_cjk_sans_font(has_bundled_noto_sans_sc: bool) -> Font {
+    if has_bundled_noto_sans_sc {
+        return Font::with_name("Noto Sans SC");
     }
     if Path::new("/usr/share/fonts/google-noto-sans-cjk-fonts").exists() {
         return Font::with_name("Noto Sans CJK SC");
@@ -309,9 +341,10 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
         ..Default::default()
     };
 
-    let base_sans_font = detect_system_cjk_sans_font();
+    let bundled_cjk_sans = load_bundled_cjk_sans_fonts();
+    let base_sans_font = detect_system_cjk_sans_font(!bundled_cjk_sans.is_empty());
 
-    iced::application(
+    let mut app = iced::application(
         SharlayanGuiApp::title,
         SharlayanGuiApp::update,
         SharlayanGuiApp::view,
@@ -321,10 +354,13 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
     .scale_factor(SharlayanGuiApp::scale_factor)
     .window(win_settings)
     .font(NOTO_SERIF_SC_BOLD_SUBSET)
-    .font(SHARLAYAN_SANS_ITALIC_SUBSET)
-    .default_font(base_sans_font)
-    .run_with(move || SharlayanGuiApp::new(gui_cfg, decision_for_app, base_sans_font))
-    .map_err(|e| format!("GUI 运行异常: {e}"))?;
+    .font(SHARLAYAN_SANS_ITALIC_SUBSET);
+    for font_bytes in bundled_cjk_sans {
+        app = app.font(font_bytes);
+    }
+    app.default_font(base_sans_font)
+        .run_with(move || SharlayanGuiApp::new(gui_cfg, decision_for_app, base_sans_font))
+        .map_err(|e| format!("GUI 运行异常: {e}"))?;
 
     let mut guard = shared_decision
         .lock()
@@ -455,6 +491,7 @@ struct SharlayanGuiApp {
     pref_context_menu: Option<PrefContextMenuModal>,
     reinstall_modal: Option<([ReinstallChallengeKey; 5], usize)>,
     custom_path_modal: Option<String>,
+    acknowledgements_modal: bool,
     speed_limit_input: String,
     speed_limit_editing: bool,
     storage_display_label: String,
@@ -666,9 +703,7 @@ impl SharlayanGuiApp {
             progress_bento: initial_bento,
             pending_update_plan: None,
             patch_rx: None,
-            download_control: DownloadControl::new(
-                speed_limit_input.parse::<u64>().unwrap_or(0),
-            ),
+            download_control: DownloadControl::new(speed_limit_input.parse::<u64>().unwrap_or(0)),
             patch_is_install: false,
             last_patch_ratio: 0.0,
             last_patch_bytes: (0, 0),
@@ -679,6 +714,7 @@ impl SharlayanGuiApp {
             pref_context_menu: None,
             reinstall_modal: None,
             custom_path_modal: None,
+            acknowledgements_modal: false,
             speed_limit_input,
             speed_limit_editing: false,
             storage_display_label: String::new(),
@@ -720,10 +756,9 @@ impl SharlayanGuiApp {
         ];
         if auto_check_on_boot {
             app.self_update_checking = true;
-            tasks.push(perform_blocking(
-                check_for_launcher_update,
-                |res| UiMessage::LauncherUpdateChecked { res, manual: false },
-            ));
+            tasks.push(perform_blocking(check_for_launcher_update, |res| {
+                UiMessage::LauncherUpdateChecked { res, manual: false }
+            }));
         }
         // Ensure slot 0 (`m_def.jpg`) thumbnail loads even if startup wallpaper is a custom `bg*` key
         if wallpaper_key_for_bg
@@ -840,18 +875,25 @@ impl SharlayanGuiApp {
             detect_steam_shortcut_status(self.launcher_cfg.steam_root_path.as_deref());
     }
 
-    fn steam_shortcut_right_label(&self) -> &'static str {
+    /// Returns `(right_label, disabled)` for the「添加到 Steam 游戏库」preference row.
+    fn steam_shortcut_row_state(&self) -> (&'static str, bool) {
+        if self.steam_shortcut_busy {
+            return ("正在写入", true);
+        }
+        if is_gamescope_compositor() {
+            return ("请先切换到桌面模式", true);
+        }
         match self.steam_shortcut_status {
-            SteamShortcutStatus::NoSteamUserdata => "未检测到 Steam",
-            SteamShortcutStatus::NotAdded { .. } => "",
+            SteamShortcutStatus::NoSteamUserdata => ("未检测到 Steam", true),
+            SteamShortcutStatus::NotAdded { .. } => ("", false),
             SteamShortcutStatus::Added {
                 exe_matches_current: true,
                 ..
-            } => "已添加",
+            } => ("已添加", false),
             SteamShortcutStatus::Added {
                 exe_matches_current: false,
                 ..
-            } => "路径待同步",
+            } => ("路径待同步", false),
         }
     }
 
@@ -867,8 +909,7 @@ impl SharlayanGuiApp {
             return ("检查启动器更新".to_string(), "正在检查".to_string(), true);
         }
         if let Some(ref cand) = self.available_self_update {
-            if cand.install_mode.can_self_update_in_place()
-                && has_embedded_release_signing_pubkey()
+            if cand.install_mode.can_self_update_in_place() && has_embedded_release_signing_pubkey()
             {
                 if !self.can_apply_self_update_now() {
                     return (
@@ -930,6 +971,7 @@ impl SharlayanGuiApp {
             || self.pref_context_menu.is_some()
             || self.reinstall_modal.is_some()
             || self.custom_path_modal.is_some()
+            || self.acknowledgements_modal
     }
 
     fn current_wizard_input_char_len(&self) -> usize {
@@ -1105,7 +1147,11 @@ impl SharlayanGuiApp {
         {
             self.action_state = BottomActionState::AwaitInstall;
             self.progress_bento = ProgressBentoState::AwaitDownload;
-        } else if let Some(plan) = self.pending_update_plan.as_ref().filter(|p| !p.is_up_to_date()) {
+        } else if let Some(plan) = self
+            .pending_update_plan
+            .as_ref()
+            .filter(|p| !p.is_up_to_date())
+        {
             let target_ver = plan
                 .steps
                 .last()
@@ -2457,10 +2503,18 @@ impl SharlayanGuiApp {
                 }
                 Task::none()
             }
+            UiMessage::OpenAcknowledgementsModal => {
+                self.pref_context_menu = None;
+                self.reinstall_modal = None;
+                self.custom_path_modal = None;
+                self.acknowledgements_modal = true;
+                Task::none()
+            }
             UiMessage::ClosePrefOverlay => {
                 self.pref_context_menu = None;
                 self.reinstall_modal = None;
                 self.custom_path_modal = None;
+                self.acknowledgements_modal = false;
                 unfocus_all_text_inputs()
             }
             UiMessage::SpeedLimitInputChanged(raw) => {
@@ -3258,7 +3312,9 @@ impl SharlayanGuiApp {
                         downloaded_bytes,
                         total_bytes,
                         bytes_per_sec,
-                    } => latest_self_upd_prog = Some((downloaded_bytes, total_bytes, bytes_per_sec)),
+                    } => {
+                        latest_self_upd_prog = Some((downloaded_bytes, total_bytes, bytes_per_sec))
+                    }
                     SelfUpdateWorkerMsg::Finished(res) => self_upd_done = Some(res),
                 }
             }
@@ -3552,6 +3608,27 @@ impl SharlayanGuiApp {
             };
         }
 
+        // 2.5. Acknowledgements modal intercepts Up/Down/RightStick scroll & Back/Confirm
+        if self.acknowledgements_modal {
+            return match act {
+                GamepadAction::Move(FocusDir::Up) | GamepadAction::RightStick(FocusDir::Up) => {
+                    scrollable::scroll_by(
+                        scrollable::Id::new(ACKNOWLEDGEMENTS_SCROLL_ID),
+                        scrollable::AbsoluteOffset { x: 0.0, y: -72.0 },
+                    )
+                }
+                GamepadAction::Move(FocusDir::Down)
+                | GamepadAction::RightStick(FocusDir::Down) => scrollable::scroll_by(
+                    scrollable::Id::new(ACKNOWLEDGEMENTS_SCROLL_ID),
+                    scrollable::AbsoluteOffset { x: 0.0, y: 72.0 },
+                ),
+                GamepadAction::Back | GamepadAction::Menu | GamepadAction::Confirm => {
+                    self.update(UiMessage::ClosePrefOverlay)
+                }
+                _ => Task::none(),
+            };
+        }
+
         // 3. Preferences Context Menu intercepts D-Pad Up/Down, Confirm, Back
         if let Some(ref mut modal) = self.pref_context_menu {
             return match act {
@@ -3716,7 +3793,7 @@ impl SharlayanGuiApp {
                     PrefContextMenuKind::GameRepair,
                 )),
                 7 => {
-                    if self.steam_shortcut_busy {
+                    if self.steam_shortcut_row_state().1 {
                         Task::none()
                     } else {
                         self.update(UiMessage::SteamShortcutRowPressed)
@@ -3746,15 +3823,16 @@ impl SharlayanGuiApp {
                     }
                 }
                 1 => self.update(UiMessage::ToggleAutoCheckLauncherUpdate),
+                5 => self.update(UiMessage::OpenAcknowledgementsModal),
                 other => {
                     let url = match other {
                         2 => "https://github.com/Astrian/sharlayan",
                         3 => "https://github.com/Astrian/sharlayan/blob/main/README.md",
                         4 => "https://github.com/Astrian/sharlayan/blob/main/UNLICENSE",
-                        5 => "https://ff.web.sdo.com/",
-                        6 => "https://ff14risingstones.web.sdo.com/pc/index.html#/post",
-                        7 => "https://ff.web.sdo.com/web8/index.html#/newstab/newscont/217463",
-                        8 => "https://space.bilibili.com/6655514",
+                        6 => "https://ff.web.sdo.com/",
+                        7 => "https://ff14risingstones.web.sdo.com/pc/index.html#/post",
+                        8 => "https://ff.web.sdo.com/web8/index.html#/newstab/newscont/217463",
+                        9 => "https://space.bilibili.com/6655514",
                         _ => return Task::none(),
                     };
                     self.update(UiMessage::OpenExternalUrl(url.to_string()))
@@ -3809,9 +3887,7 @@ impl SharlayanGuiApp {
                     Task::none()
                 }
             }
-            BottomActionState::DownloadError { is_install: true } => {
-                self.prompt_or_begin_install()
-            }
+            BottomActionState::DownloadError { is_install: true } => self.prompt_or_begin_install(),
             BottomActionState::DownloadError { is_install: false }
             | BottomActionState::AssetMergeError => {
                 if let Some(plan) = self.pending_update_plan.clone() {
@@ -3941,29 +4017,15 @@ impl SharlayanGuiApp {
     }
 
     fn handle_steam_shortcut_row_pressed(&mut self) -> Task<UiMessage> {
-        if self.steam_shortcut_busy {
+        if self.steam_shortcut_busy || is_gamescope_compositor() {
             return Task::none();
         }
         self.refresh_steam_shortcut_telemetry();
-        if matches!(self.steam_shortcut_status, SteamShortcutStatus::NoSteamUserdata) {
-            self.verify_banner = "未在当前系统中检测到已登录过的 Steam 用户目录 (userdata)。".to_string();
+        if matches!(
+            self.steam_shortcut_status,
+            SteamShortcutStatus::NoSteamUserdata
+        ) {
             return Task::none();
-        }
-
-        // Under Steam Gaming Mode (`gamescope`), NEVER invoke `steam -shutdown` (it terminates gamescope!).
-        if is_gamescope_compositor() {
-            return match self.steam_shortcut_status {
-                SteamShortcutStatus::Added {
-                    exe_matches_current: true,
-                    ..
-                } => self.start_steam_shortcut_install_task(false),
-                _ => {
-                    self.verify_banner =
-                        "当前处于 Steam 游戏模式，请切换至桌面模式添加快捷方式（避免中断当前会话）。"
-                            .to_string();
-                    Task::none()
-                }
-            };
         }
 
         if is_steam_client_running()
@@ -4032,10 +4094,9 @@ impl SharlayanGuiApp {
             return self.start_self_update_apply_task(cand);
         }
         self.self_update_checking = true;
-        perform_blocking(
-            check_for_launcher_update,
-            |res| UiMessage::LauncherUpdateChecked { res, manual: true },
-        )
+        perform_blocking(check_for_launcher_update, |res| {
+            UiMessage::LauncherUpdateChecked { res, manual: true }
+        })
     }
 
     fn start_self_update_apply_task(&mut self, cand: ReleaseUpdateCandidate) -> Task<UiMessage> {
@@ -4369,7 +4430,8 @@ impl SharlayanGuiApp {
                     Some(self.verify_banner.as_str())
                 };
 
-                let steam_shortcut_label = self.steam_shortcut_right_label();
+                let (steam_shortcut_label, steam_shortcut_disabled) =
+                    self.steam_shortcut_row_state();
                 let (upd_row_title, upd_right_label, upd_busy) = self.launcher_update_row_labels();
                 let upper_panel_size = self
                     .mica_dashboard_set
@@ -4426,11 +4488,13 @@ impl SharlayanGuiApp {
                             proton_repairing: self.proton_repairing,
                             selected_dc_name: self.selected_area_name(),
                             steam_shortcut_label,
-                            steam_shortcut_busy: self.steam_shortcut_busy,
+                            steam_shortcut_disabled,
                             launcher_update_row_title: upd_row_title,
                             launcher_update_right_label: upd_right_label,
                             launcher_update_busy: upd_busy,
-                            auto_check_launcher_update: self.launcher_cfg.auto_check_launcher_update,
+                            auto_check_launcher_update: self
+                                .launcher_cfg
+                                .auto_check_launcher_update,
                             controller_style,
                             wallpaper_thumbs: &self.wallpaper_thumbs,
                             selected_wallpaper_slot: self.selected_wallpaper_slot,
@@ -4498,17 +4562,21 @@ impl SharlayanGuiApp {
                     root_stack =
                         root_stack.push(view_custom_storage_path_modal(custom_val.as_str(), p));
                 }
+                if self.acknowledgements_modal {
+                    root_stack =
+                        root_stack.push(view_acknowledgements_modal(self.base_sans_font, p));
+                }
                 if self.has_blocking_task_modal() {
                     let pulse_phase = (self.modal_pulse_tick as f32) * 0.08;
-                    let (title, detail, ratio, left_txt, right_txt) = if self.self_update_applying
-                    {
+                    let (title, detail, ratio, left_txt, right_txt) = if self.self_update_applying {
                         let ver = self
                             .available_self_update
                             .as_ref()
                             .map(|c| c.version.as_str())
                             .unwrap_or("新版本");
-                        let detail =
-                            format!("正在下载并校验 Sharlayan v{ver}，更新完成后将自动重启启动器。");
+                        let detail = format!(
+                            "正在下载并校验 Sharlayan v{ver}，更新完成后将自动重启启动器。"
+                        );
                         match self.self_update_progress {
                             Some((r, ref l, ref rt)) => {
                                 ("正在更新 Sharlayan", detail, Some(r), l.clone(), rt.clone())
@@ -5611,7 +5679,11 @@ mod tests {
 
         let payload_dat = vec![0x5Au8; 384 * 1024];
         let payload_sdo = b"SDO_LOGIN_RUNTIME_DLL".to_vec();
-        fs::write(src.join("game/sqpack/ffxiv/000000.win32.dat0"), &payload_dat).unwrap();
+        fs::write(
+            src.join("game/sqpack/ffxiv/000000.win32.dat0"),
+            &payload_dat,
+        )
+        .unwrap();
         fs::write(src.join("sdo/sdologin/sdologin.dll"), &payload_sdo).unwrap();
 
         // 1. Directly exercise `copy_dir_recursive_with_progress` (the cross-mount 4 MiB streaming path!)
@@ -5728,7 +5800,10 @@ mod tests {
         reconcile_routes_one_way_maintenance(&mut routes, &groups);
 
         // 1. Closed DC (`server.json` `open = 0`) MUST stay closed even if a sub-world reports `running = true`!
-        assert!(!routes[0].is_open, "closed DC must never be reopened by partial world running state");
+        assert!(
+            !routes[0].is_open,
+            "closed DC must never be reopened by partial world running state"
+        );
         assert_eq!(routes[0].status_label, "停机维护");
 
         // 2. Open DC (`server.json` `open = 1`) with 0 running worlds MUST be forced to `维护中`!
@@ -5821,11 +5896,7 @@ mod tests {
             assert!(!advance_reinstall_challenge_step(&seq, &mut matched, k));
         }
         assert_eq!(matched, 4);
-        assert!(advance_reinstall_challenge_step(
-            &seq,
-            &mut matched,
-            seq[4]
-        ));
+        assert!(advance_reinstall_challenge_step(&seq, &mut matched, seq[4]));
         assert_eq!(matched, 5);
 
         // 3. Figma UI convention layout constants (`960x540` 16:9 & `960x600` 16:10)
@@ -5839,6 +5910,7 @@ mod tests {
         assert_eq!(compute_upper_panel_dimensions(960.0, 540.0), (944.0, 456.0));
         assert_eq!(compute_upper_panel_dimensions(960.0, 600.0), (944.0, 516.0));
     }
+
     #[test]
     fn preferences_network_and_update_exposes_asset_merge_preference_and_two_phase_repair_menu() {
         // 1. `网络与更新` exposes 2 interactive rows (`速度限制` + `整理方案`) on BOTH SSD and MicroSD

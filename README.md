@@ -63,5 +63,12 @@ sharlayan/
 - 本仓库仅包含启动器自身逻辑与协议适配代码，**不包含任何盛趣或 Square Enix 的专有二进制文件、图标资产或密钥**。
 - 严禁在日志、配置或测试固件中硬编码或明文输出任何用户账号、密码、Cookie、Session Ticket 或 `sndaID` 凭据。
 
+## 致谢与第三方资产声明
+
+- **Noto Sans SC / Noto Serif SC**：AppImage 发行包默认无衬线字体（静态 TrueType）与引导页标题衬线字体子集基于 Google **Noto Sans SC / Noto Serif SC**（SIL Open Font License 1.1）。
+- **Kenney Input Prompts**：手柄按键提示图标基于 Kenney **Input Prompts**（CC0 1.0）。
+- **Remix Icon**：界面与局域网辅助登录页图标基于 **Remix Icon**（Apache-2.0）。
+- 完整第三方资产声明与开源依赖清单参见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)，亦可在应用内「设置 → 信息 → 致谢」中查看。
+
 ## （不）授权
-本项目使用「不授权」（Unlicense）开源协议，这意味着这个项目的代码已在共有领域，任何人可以修改、重分发和销售此代码及其产物。[了解详情...](./UNLICENSE)
+本项目原创源码使用「不授权」（Unlicense）开源协议，这意味着你可以自由修改、重分发和销售本项目的原创源码及其产物（第三方图标、字体与开源依赖仍各自遵循 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) 所列原协议）。[了解详情...](./UNLICENSE)

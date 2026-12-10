@@ -371,6 +371,7 @@ pub enum UiMessage {
     SelectPrefCategory(PrefCategory),
     HoverPrefItem(usize),
     OpenPrefContextMenu(PrefContextMenuKind),
+    OpenAcknowledgementsModal,
     HoverContextMenuItem(usize),
     ActivateContextMenuItem(usize),
     ClosePrefOverlay,

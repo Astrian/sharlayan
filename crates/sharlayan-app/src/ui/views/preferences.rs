@@ -39,6 +39,7 @@ use crate::ui::views::{
 pub const PREF_BODY_SCROLL_ID: &str = "sharlayan-pref-body-scroll";
 pub const PREF_SPEED_LIMIT_INPUT_ID: &str = "sharlayan-pref-speed-limit-input";
 pub const PREF_CUSTOM_PATH_INPUT_ID: &str = "sharlayan-pref-custom-path-input";
+pub const ACKNOWLEDGEMENTS_SCROLL_ID: &str = "sharlayan-acknowledgements-scroll";
 
 const BODY_CONTENT_WIDTH: f32 = 628.0;
 const ROW_INNER_H_PAD: f32 = 4.0;
@@ -102,7 +103,7 @@ pub struct PreferencesTabProps<'a> {
     pub proton_repairing: bool,
     pub selected_dc_name: &'a str,
     pub steam_shortcut_label: &'a str,
-    pub steam_shortcut_busy: bool,
+    pub steam_shortcut_disabled: bool,
     pub launcher_update_row_title: String,
     pub launcher_update_right_label: String,
     pub launcher_update_busy: bool,
@@ -120,7 +121,7 @@ pub fn pref_item_count_for_category(cat: PrefCategory, _is_sdcard_target: bool) 
         // `速度限制` (`0`) + `整理方案` (`1`) are visible and interactive across ALL storage media!
         PrefCategory::NetworkAndUpdate => 2,
         PrefCategory::Personalization => 1,
-        PrefCategory::Information => 9,
+        PrefCategory::Information => 10,
     }
 }
 
@@ -417,8 +418,14 @@ fn view_cat_game_and_env<'a>(
     .spacing(2.0)
     .width(Length::Fill);
 
-    let steam_shortcut_row: Element<'a, UiMessage> = if props.steam_shortcut_busy {
-        view_disabled_pref_text_row(p, props.focus, 7, "添加到 Steam 游戏库", "正在写入")
+    let steam_shortcut_row: Element<'a, UiMessage> = if props.steam_shortcut_disabled {
+        view_disabled_pref_text_row(
+            p,
+            props.focus,
+            7,
+            "添加到 Steam 游戏库",
+            props.steam_shortcut_label,
+        )
     } else {
         let right_widget = if props.steam_shortcut_label.is_empty() {
             PrefRightWidget::ActionArrow
@@ -795,6 +802,16 @@ fn view_cat_information<'a>(
             ),
         ),
         view_section_divider(p),
+        view_interactive_pref_row(
+            p,
+            props.focus,
+            5,
+            "致谢",
+            false,
+            PrefRightWidget::ActionArrow,
+            UiMessage::OpenAcknowledgementsModal,
+        ),
+        view_section_divider(p),
         view_section_footer(
             p,
             "Sharlayan 是面向 Linux 掌机的第三方《最终幻想 XIV》国服原生启动器，遵循零注入、零插件的纯净客户端原则，与 Square Enix 及盛趣游戏无关联。",
@@ -809,7 +826,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            5,
+            6,
             "国服官方网站",
             false,
             PrefRightWidget::ActionArrow,
@@ -819,7 +836,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            6,
+            7,
             "石之家官方社区",
             false,
             PrefRightWidget::ActionArrow,
@@ -831,7 +848,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            7,
+            8,
             "最终幻想 XIV 用户协议",
             false,
             PrefRightWidget::ActionArrow,
@@ -843,7 +860,7 @@ fn view_cat_information<'a>(
         view_interactive_pref_row(
             p,
             props.focus,
-            8,
+            9,
             "哔哩哔哩",
             false,
             PrefRightWidget::ActionArrow,
@@ -877,7 +894,7 @@ fn view_section_title<'a>(
     label: &'a str,
 ) -> Element<'a, UiMessage> {
     let medium_sans = Font {
-        weight: Weight::Medium,
+        weight: Weight::Bold,
         ..base_sans_font
     };
     container(
@@ -1435,6 +1452,179 @@ pub fn view_custom_storage_path_modal<'a>(
             }),
     )
     .on_press(UiMessage::SwallowModalClick)
+    .into()
+}
+
+/// Scrollable Acknowledgements modal listing fonts and open-source projects used by Sharlayan.
+pub fn view_acknowledgements_modal<'a>(
+    base_sans_font: Font,
+    p: PaletteTokens,
+) -> Element<'a, UiMessage> {
+    let bold_font = Font {
+        weight: Weight::Bold,
+        ..base_sans_font
+    };
+
+    struct AckEntry {
+        name: &'static str,
+        license: &'static str,
+        desc: &'static str,
+    }
+    struct AckSection {
+        title: &'static str,
+        entries: &'static [AckEntry],
+    }
+
+    const SECTIONS: &[AckSection] = &[
+        AckSection {
+            title: "字体与图标资产",
+            entries: &[
+                AckEntry {
+                    name: "Noto Sans SC",
+                    license: "Google · SIL Open Font License 1.1",
+                    desc: "界面默认无衬线中英文字体（静态 TrueType）",
+                },
+                AckEntry {
+                    name: "Noto Serif SC",
+                    license: "Google · SIL Open Font License 1.1",
+                    desc: "引导页与标题衬线字体子集",
+                },
+                AckEntry {
+                    name: "Kenney Input Prompts",
+                    license: "Kenney · CC0 1.0 Universal",
+                    desc: "Steam Deck / Xbox 掌机手柄按键提示图标",
+                },
+                AckEntry {
+                    name: "Remix Icon",
+                    license: "Remix Design Studio · Apache-2.0",
+                    desc: "原生启动器与局域网辅助登录页图标集",
+                },
+            ],
+        },
+        AckSection {
+            title: "Rust 核心与界面依赖",
+            entries: &[
+                AckEntry { name: "iced", license: "MIT", desc: "跨平台原生 GUI 框架与布局引擎" },
+                AckEntry { name: "resvg / tiny-skia", license: "MIT / Apache-2.0", desc: "SVG 矢量图标与窗口图标光栅化" },
+                AckEntry { name: "ureq", license: "MIT / Apache-2.0", desc: "同步 HTTP/TLS 客户端" },
+                AckEntry { name: "serde / serde_json", license: "MIT / Apache-2.0", desc: "配置、清单与协议 JSON 序列化" },
+                AckEntry { name: "x25519-dalek", license: "BSD-3-Clause", desc: "局域网辅助登录双向 ECDH 密钥协商" },
+                AckEntry { name: "chacha20poly1305 / sha2 / hkdf", license: "MIT / Apache-2.0", desc: "AEAD 通道加密、密钥派生与文件校验" },
+                AckEntry { name: "ring", license: "ISC / OpenSSL", desc: "底层密码学原语" },
+                AckEntry { name: "qrcode", license: "MIT / Apache-2.0", desc: "叨鱼扫码与局域网配对二维码生成" },
+                AckEntry { name: "image / png", license: "MIT / Apache-2.0", desc: "壁纸 Mica 烘焙与图片解码" },
+                AckEntry { name: "flate2 / crc32fast / adler2", license: "MIT / Apache-2.0", desc: "补丁解压与 VCDIFF 窗口校验" },
+                AckEntry { name: "zeroize / rand / base64 / libc / urlencoding", license: "MIT / Apache-2.0", desc: "敏感凭据内存清零与系统底层封装" },
+            ],
+        },
+        AckSection {
+            title: "局域网辅助登录前端 (web/lan-auth)",
+            entries: &[
+                AckEntry { name: "WebJSX", license: "MIT", desc: "轻量级 Web Components 响应式渲染" },
+                AckEntry { name: "UnoCSS", license: "MIT", desc: "原子化 CSS 样式引擎" },
+                AckEntry { name: "Remix Icon", license: "Apache-2.0", desc: "移动端界面图标集" },
+                AckEntry { name: "Vite", license: "MIT", desc: "前端构建工具" },
+                AckEntry { name: "Biome", license: "MIT / Apache-2.0", desc: "代码检查与格式化" },
+            ],
+        },
+    ];
+
+    let mut list_col = column![].spacing(12.0).width(Length::Fill);
+    for (sec_idx, section) in SECTIONS.iter().enumerate() {
+        if sec_idx > 0 {
+            list_col = list_col.push(view_section_divider(p));
+        }
+        list_col = list_col.push(
+            text(section.title)
+                .font(bold_font)
+                .size(FONT_NEWS)
+                .color(p.text_primary),
+        );
+        for entry in section.entries {
+            let entry_row = column![
+                row![
+                    text(entry.name).font(bold_font).size(FONT_XS).color(p.text_primary),
+                    horizontal_space(),
+                    text(entry.license).size(FONT_XS).color(p.text_muted),
+                ]
+                .spacing(8.0)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+                text(entry.desc).size(FONT_XS).color(p.text_secondary),
+            ]
+            .spacing(2.0)
+            .width(Length::Fill);
+            list_col = list_col.push(entry_row);
+        }
+    }
+
+    list_col = list_col.push(view_section_divider(p));
+    list_col = list_col.push(
+        text("完整第三方声明与许可协议详见发行包内的 THIRD_PARTY_NOTICES.md。")
+            .size(FONT_XS)
+            .color(p.text_muted),
+    );
+
+    let scroll_list = scrollable(container(list_col).padding(Padding {
+        top: 2.0,
+        right: 12.0,
+        bottom: 6.0,
+        left: 2.0,
+    }))
+    .id(scrollable::Id::new(ACKNOWLEDGEMENTS_SCROLL_ID))
+    .direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new().width(6.0).scroller_width(6.0),
+    ))
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let close_btn = button(
+        container(text("关闭 (B)").size(FONT_NEWS).color(Color::WHITE))
+            .padding(Padding::from([6.0, 18.0])),
+    )
+    .style(figma_primary_button_style(p))
+    .on_press(UiMessage::ClosePrefOverlay);
+
+    let card = mouse_area(
+        container(
+            column![
+                row![
+                    text("致谢").font(bold_font).size(FONT_LG).color(p.text_primary),
+                    horizontal_space(),
+                    text("上下键 / 右摇杆 / 滚轮滚动")
+                        .size(FONT_XS)
+                        .color(p.text_muted),
+                ]
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+                view_section_divider(p),
+                scroll_list,
+                view_section_divider(p),
+                row![horizontal_space(), close_btn].align_y(Alignment::Center),
+            ]
+            .spacing(10.0)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .padding(20.0)
+        .width(Length::Fixed(520.0))
+        .height(Length::Fixed(396.0))
+        .style(floating_modal_card_style(p)),
+    )
+    .on_press(UiMessage::SwallowModalClick);
+
+    mouse_area(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(p.bg_overlay)),
+                ..Default::default()
+            }),
+    )
+    .on_press(UiMessage::ClosePrefOverlay)
     .into()
 }
 

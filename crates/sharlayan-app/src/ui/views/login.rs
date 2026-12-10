@@ -511,7 +511,7 @@ fn view_lan_right_column<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiMessag
 fn view_wizard_right_column<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiMessage> {
     let p = props.palette;
     let semibold_sans = Font {
-        weight: Weight::Semibold,
+        weight: Weight::Bold,
         ..props.base_sans_font
     };
     let input_focused = props.focus == FocusId::LoginFormInput;
