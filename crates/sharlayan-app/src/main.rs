@@ -290,9 +290,7 @@ fn cmd_gui_supervisor(args: &[String]) -> Result<(), String> {
             }
             "--game-dir" | "--game-root" => {
                 i += 1;
-                flags.game_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--game-dir 缺少路径参数")?,
-                ));
+                flags.game_dir = Some(PathBuf::from(args.get(i).ok_or("--game-dir 缺少路径参数")?));
             }
             "--steam-root" => {
                 i += 1;
@@ -533,10 +531,7 @@ fn supervisor_launch_game_blocking(
     Ok(())
 }
 
-fn ensure_sdo_runtime_and_symlinks(
-    compat_data: &Path,
-    game_dir: &Path,
-) -> Result<PathBuf, String> {
+fn ensure_sdo_runtime_and_symlinks(compat_data: &Path, game_dir: &Path) -> Result<PathBuf, String> {
     let sdo_dir = default_sharlayan_sdo_dir();
     let game_root = resolve_client_root(game_dir);
     let has_local_sdo = game_root
@@ -553,10 +548,7 @@ fn ensure_sdo_runtime_and_symlinks(
 }
 
 fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
-    let handoff_path = PathBuf::from(
-        args.first()
-            .ok_or("--internal-gui-once 缺少交接路径参数")?,
-    );
+    let handoff_path = PathBuf::from(args.first().ok_or("--internal-gui-once 缺少交接路径参数")?);
 
     let mut compat_data: Option<PathBuf> = None;
     let mut game_dir: Option<PathBuf> = None;
@@ -573,9 +565,7 @@ fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
             }
             "--game-dir" | "--game-root" => {
                 i += 1;
-                game_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--game-dir 缺少路径参数")?,
-                ));
+                game_dir = Some(PathBuf::from(args.get(i).ok_or("--game-dir 缺少路径参数")?));
             }
             "--lan-ip" => {
                 i += 1;
@@ -1154,9 +1144,7 @@ fn parse_launch_flags(args: &[String]) -> Result<LaunchFlags, String> {
             }
             "--game-dir" | "--game-root" => {
                 i += 1;
-                flags.game_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--game-dir 缺少路径参数")?,
-                ));
+                flags.game_dir = Some(PathBuf::from(args.get(i).ok_or("--game-dir 缺少路径参数")?));
             }
             "--steam-root" => {
                 i += 1;
@@ -1237,18 +1225,21 @@ fn resolve_environment(
     let mut staged_cfg = cfg.clone();
     let (compat_data, game_dir) = resolve_paths_and_persist_guards(flags, &mut staged_cfg, env_cd);
 
-    let proton =
-        if let Some(ref sr) = flags.steam_root.clone().or_else(|| staged_cfg.steam_root_path.clone()) {
-            discover_proton(sr).ok_or_else(|| {
-                format!(
-                    "在 {} 下未找到可用的 Proton 与 SteamLinuxRuntime",
-                    sr.display()
-                )
-            })?
-        } else {
-            discover_proton_with_preference(staged_cfg.preferred_proton_name.as_deref())
-                .ok_or_else(|| "未能在默认 Steam 路径探测到 Proton 与 SteamLinuxRuntime".to_string())?
-        };
+    let proton = if let Some(ref sr) = flags
+        .steam_root
+        .clone()
+        .or_else(|| staged_cfg.steam_root_path.clone())
+    {
+        discover_proton(sr).ok_or_else(|| {
+            format!(
+                "在 {} 下未找到可用的 Proton 与 SteamLinuxRuntime",
+                sr.display()
+            )
+        })?
+    } else {
+        discover_proton_with_preference(staged_cfg.preferred_proton_name.as_deref())
+            .ok_or_else(|| "未能在默认 Steam 路径探测到 Proton 与 SteamLinuxRuntime".to_string())?
+    };
 
     *cfg = staged_cfg;
     Ok((proton, compat_data, game_dir))
@@ -1267,7 +1258,9 @@ fn cmd_prepare_compat(args: &[String]) -> Result<(), String> {
         let _ = cfg.save_to(p);
     }
 
-    println!("正在准备兼容层组件 (检查 SDO 组件 + 软链接组装 + 只读提取 TYPELIB + 编译 SdoComBridge)...");
+    println!(
+        "正在准备兼容层组件 (检查 SDO 组件 + 软链接组装 + 只读提取 TYPELIB + 编译 SdoComBridge)..."
+    );
     let prefix_ff14_root = ensure_sdo_runtime_and_symlinks(&compat_data, &game_dir)?;
     let prepared = prepare_prefix_compat(&proton, &compat_data, &prefix_ff14_root)?;
     println!("✓ 独立兼容类型库 : {}", prepared.tlb_path.display());
@@ -1648,7 +1641,11 @@ mod tests {
         fs::create_dir_all(&empty_steam_compat).unwrap();
         fs::create_dir_all(valid_client.join("game")).unwrap();
         fs::write(valid_client.join("game/ffxiv_dx11.exe"), b"MZ_STUB").unwrap();
-        fs::write(valid_client.join("game/ffxivgame.ver"), b"2026.12.01.0000.0000").unwrap();
+        fs::write(
+            valid_client.join("game/ffxivgame.ver"),
+            b"2026.12.01.0000.0000",
+        )
+        .unwrap();
 
         // 1. Blank `STEAM_COMPAT_DATA_PATH` injected by Steam shortcut MUST NOT pollute `cfg.compat_data_path`!
         let mut cfg = LauncherConfig::default();
@@ -1670,11 +1667,8 @@ mod tests {
             game_root_path: Some(valid_client.clone()),
             ..LauncherConfig::default()
         };
-        let (resolved_cd2, resolved_gd2) = resolve_paths_and_persist_guards(
-            &flags,
-            &mut cfg_with_game,
-            Some(empty_steam_compat),
-        );
+        let (resolved_cd2, resolved_gd2) =
+            resolve_paths_and_persist_guards(&flags, &mut cfg_with_game, Some(empty_steam_compat));
         assert_eq!(resolved_cd2, default_sharlayan_prefix_dir());
         assert_eq!(resolved_gd2, valid_client);
         assert!(cfg_with_game.compat_data_path.is_none());
@@ -1696,10 +1690,7 @@ mod tests {
 
     #[test]
     fn handoff_reader_enforces_0600_shreds_and_unlinks_immediately() {
-        let dir = env::temp_dir().join(format!(
-            "sharlayan-handoff-test-{}",
-            std::process::id()
-        ));
+        let dir = env::temp_dir().join(format!("sharlayan-handoff-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1724,7 +1715,10 @@ mod tests {
         .unwrap();
         fs::set_permissions(&secure, fs::Permissions::from_mode(0o600)).unwrap();
         let action = read_and_shred_handoff(&secure).unwrap();
-        assert!(!secure.exists(), "handoff file must be unlinked immediately");
+        assert!(
+            !secure.exists(),
+            "handoff file must be unlinked immediately"
+        );
         match action {
             Some(SupervisorNextAction::LaunchGame { area_id, ticket }) => {
                 assert_eq!(area_id, "8");

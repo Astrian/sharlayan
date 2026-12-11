@@ -46,3 +46,10 @@
     - **三条正确性与崩溃恢复铁律**：① **防 `COPY` 先写后读**：Phase 1 必须将全部变更窗口解码进内存槽并关闭只读句柄后，Phase 2 才可打开目标文件覆写；② **Journal 先落盘**：`<target>.sharlayan-journal.tmp` 写完必须先 `fsync(journal) + fsync(parent_dir)` 再写目标文件，目标文件 `fsync` 完成后才删 journal；③ **恢复顺序写死**：启动/重放时必须**先执行残留 `.sharlayan-journal.tmp` 回滚自愈 → 再执行 `game/.sharlayan-step-tx.json` 跳级事务对账**
     - 增加全局原地合并内存预算配额（多并发 worker 共享上限 `512 MiB ~ 1 GiB`），拿不到配额时平滑回退至恒定低内存的一读三算流式合并，保护掌机 16 GB 共享内存
     - 对应调整合并前目标盘空间预检逻辑，并保留 `config.json` 中 `sdcard_direct_write` 字段的反序列化向后兼容
+- [ ] MicroSD 场景「注重质量（`better`）」单向内置 SSD 暂存中转优化（消除半双工读写抢占）
+  - **背景**：在半双工 MicroSD 卡上运行 `better` 模式时，同盘边读旧 `.dat` 边写 `.sharlayan.tmp` 会引发严重读写互抢掉速（模拟 SDHCI 实测 `7.57 → 7.59` 单步超 2 小时未完成；同期 `faster` 原地差分实测两步共 `851.5s`，SD 卡仅读 `3.11 GiB` / 写 `664.2 MiB`）
+  - **单向中转流水线（逐文件处理，无需先拷贝旧文件到 SSD）**：
+    1. **阶段 A（SD 纯顺序读 → NVMe 合并落盘）**：从 MicroSD 纯顺序读取旧 `.dat`（此时 SD 卡零写入），流式完成 `OriginMD5` + `XDelta3` 合并 + `ResultMD5`，将合并产物写入内置 NVMe 的 `~/.cache/sharlayan/staging/<file>.merged`
+    2. **阶段 B（校验通过 → SD 纯顺序回写 + 同盘原子替换）**：`ResultMD5` 校验通过后，从 NVMe 纯顺序拷贝回 MicroSD 的 `.sharlayan.tmp`（此时 SD 卡零读取），`fsync` 后同盘原子 `rename` 覆盖旧文件，并立即删除 NVMe 暂存文件
+  - **空间预检与自动降级**：单文件峰值仅占内置 NVMe `1× 单文件体积`（最大 `.dat` 约 `13 GiB`）；合并前若内置 NVMe 剩余空间不足（`ssd_free < expected_size + 2 GiB`，例如 64 GB Steam Deck），自动无感回退至现有同盘 `.sharlayan.tmp` 流程
+  - **安全与定位边界**：回写阶段仍保持 `.sharlayan.tmp` + 同盘原子替换，断电绝不损坏旧文件；与「注重效率（`faster`）」保持清晰分工（`better` 全量双 MD5 + 零原地改写、`faster` 极低写放大与最短耗时）
