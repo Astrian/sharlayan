@@ -125,6 +125,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 3. 按 `<iplist type="...">` 对目标 `<origin><url_path>` 进行网宿 CDN 时间戳签名并附带 `Referer` 请求头：
    - **Type 2（当前国服启用）**：`hex_ts = lower_hex(unix_epoch_sec)`，`sig = lower_hex(MD5(cdn_key + url_path + hex_ts))`，签名 URL 为 `<origin>/<sig>/<hex_ts><url_path>`。
    - **Type 1（备用格式）**：`ym_ts = UTC+8 "%Y%m%d%H%M"`，`sig = lower_hex(MD5(cdn_key + ym_ts + url_path))`，签名 URL 为 `<origin>/<ym_ts>/<sig><url_path>`。
+   - **Fail-Closed**：遇到未识别的 `<iplist type>` 时直接报错拒绝签名，绝不回退为未签名 URL（避免静默绕过 CDN 防盗链）。
 
 ### 3.5 增量 `.zip` 包内结构与 `patch_delta_direct.dat`
 

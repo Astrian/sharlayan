@@ -203,7 +203,14 @@ impl CdnAuthSigner {
                 preimage.zeroize();
                 format!("{origin}/{ym_ts}/{sig}{url_path}{query_suffix}")
             }
-            _ => raw_url.to_string(),
+            other => {
+                // Fail closed: returning `raw_url` here would silently downgrade to an unsigned
+                // request, bypassing the CDN anti-leech contract on any unrecognized `iplist`
+                // type. Refuse instead of emitting a URL we cannot sign.
+                return Err(format!(
+                    "unsupported CDN auth type `{other}`; refusing to emit an unsigned URL (fail-closed)"
+                ));
+            }
         };
 
         Ok(SignedCdnRequest {
@@ -578,5 +585,23 @@ mod tests {
         let err = CdnAuthSigner::from_v3ctrl_xml_with_spki(&bad_xml, "100001900", TEST_SPKI)
             .unwrap_err();
         assert!(err.contains("non-ASCII"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn unknown_auth_type_fails_closed_instead_of_emitting_an_unsigned_url() {
+        for auth_type in [0u8, 3, 9, 255] {
+            let signer =
+                CdnAuthSigner::new_for_testing(auth_type, "0123456789abcdef", "");
+            let err = signer
+                .sign_url_at(
+                    "https://ff14.jijiagames.com/v3client/build/100001900/8847/diff/test.dat",
+                    0x674b_0000,
+                )
+                .expect_err("unknown auth type must fail closed");
+            assert!(
+                err.contains("unsupported CDN auth type"),
+                "auth_type {auth_type} returned unexpected error: {err}"
+            );
+        }
     }
 }
