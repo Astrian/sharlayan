@@ -955,15 +955,23 @@ impl SharlayanGuiApp {
             )
     }
 
+    /// Hot restarting into a new launcher binary is unsafe while a gameplay-asset workflow
+    /// owns the download/merge pipeline. A paused patch download still holds that pipeline, so
+    /// it must block the restart just like an active download.
+    fn self_update_blocked_by_action(action: &BottomActionState) -> bool {
+        matches!(
+            action,
+            BottomActionState::CountingResources
+                | BottomActionState::Downloading { .. }
+                | BottomActionState::DownloadPaused { .. }
+                | BottomActionState::Launching
+        )
+    }
+
     fn can_apply_self_update_now(&self) -> bool {
         !self.self_update_applying
             && !self.has_critical_background_task()
-            && !matches!(
-                self.action_state,
-                BottomActionState::CountingResources
-                    | BottomActionState::Downloading { .. }
-                    | BottomActionState::Launching
-            )
+            && !Self::self_update_blocked_by_action(&self.action_state)
     }
 
     fn has_active_pref_overlay(&self) -> bool {
@@ -5516,6 +5524,36 @@ mod tests {
             compute_dc_overall_indicator(&routes),
             DcOverallIndicator::Red
         );
+    }
+
+    #[test]
+    fn paused_patch_download_blocks_self_update_hot_restart() {
+        for is_install in [true, false] {
+            assert!(
+                SharlayanGuiApp::self_update_blocked_by_action(
+                    &BottomActionState::DownloadPaused { is_install }
+                ),
+                "DownloadPaused {{ is_install: {is_install} }} must block self-update"
+            );
+        }
+        assert!(SharlayanGuiApp::self_update_blocked_by_action(
+            &BottomActionState::Downloading {
+                ratio_0_to_1: 0.5,
+                dock_text: "50%".into(),
+            }
+        ));
+        assert!(SharlayanGuiApp::self_update_blocked_by_action(
+            &BottomActionState::CountingResources
+        ));
+        assert!(SharlayanGuiApp::self_update_blocked_by_action(
+            &BottomActionState::Launching
+        ));
+        assert!(!SharlayanGuiApp::self_update_blocked_by_action(
+            &BottomActionState::Ready
+        ));
+        assert!(!SharlayanGuiApp::self_update_blocked_by_action(
+            &BottomActionState::DownloadError { is_install: false }
+        ));
     }
 
     #[test]
