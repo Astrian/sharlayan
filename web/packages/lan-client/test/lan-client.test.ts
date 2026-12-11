@@ -355,6 +355,39 @@ describe("@sharlayan/lan-client URL parsing & optical key pinning", () => {
 		)
 	})
 
+	it("aborts with fatal BUNDLE_HASH_MISMATCH when the handshake omits bundleHash despite a #bh pin", async () => {
+		const pinnedPk = bytesToBase64Url(
+			x25519.getPublicKey(new Uint8Array(32).fill(6)),
+		)
+		const session = createLanSession(
+			{
+				baseUrl: "http://192.168.1.10:51234",
+				pairToken: "tok-missing-bh",
+				serverPublicKeyB64Url: pinnedPk,
+				bundleHash: "expected_bundle_hash",
+			},
+			{
+				fetchImpl: async () =>
+					new Response(
+						JSON.stringify({
+							ok: true,
+							serverPublicKey: pinnedPk,
+							ttlSeconds: 180,
+						}),
+						{ status: 200, headers: { "Content-Type": "application/json" } },
+					),
+			},
+		)
+
+		await assert.rejects(
+			() => session.connect(),
+			(err: unknown) =>
+				isLanAuthError(err) &&
+				err.code === "BUNDLE_HASH_MISMATCH" &&
+				err.tier === "fatal",
+		)
+	})
+
 	it("maps HTTP 409 Conflict to fatal SESSION_LOCKED", async () => {
 		const pinnedPk = bytesToBase64Url(
 			x25519.getPublicKey(new Uint8Array(32).fill(4)),

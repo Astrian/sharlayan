@@ -164,18 +164,25 @@ export class LanAuthSession {
 				)
 			}
 
-			if (
-				this.pairing.bundleHash &&
-				hs.bundleHash &&
-				hs.bundleHash !== this.pairing.bundleHash
-			) {
-				throw new LanAuthError(
-					"前端静态资源完整性指纹校验不一致，请回到掌机重新扫描二维码",
-					{
-						code: "BUNDLE_HASH_MISMATCH",
-						tier: "fatal",
-					},
-				)
+			if (this.pairing.bundleHash) {
+				if (!hs.bundleHash) {
+					throw new LanAuthError(
+						"握手响应缺少前端静态资源完整性指纹，连接已中止，请回到掌机重新扫描二维码",
+						{
+							code: "BUNDLE_HASH_MISMATCH",
+							tier: "fatal",
+						},
+					)
+				}
+				if (hs.bundleHash !== this.pairing.bundleHash) {
+					throw new LanAuthError(
+						"前端静态资源完整性指纹校验不一致，请回到掌机重新扫描二维码",
+						{
+							code: "BUNDLE_HASH_MISMATCH",
+							tier: "fatal",
+						},
+					)
+				}
 			}
 
 			// Zeroize ephemeral private scalar immediately after handshake succeeds
