@@ -74,7 +74,7 @@
 针对掌机 MicroSD 半双工闪存整文件写回耗时长（`50 GiB` `.dat` 整包写回约 `~24 分钟`）以及内置 SSD / SD 卡剩余空间不足 `14 GiB` 的痛点，Sharlayan 提供面向全介质可用的二选一「整理方案」（`AssetMergePreference`，默认「注重质量」，第二档在内置高速存储显示为「注重速度」、在 MicroSD / 可移动闪存显示为「注重效率」，向后兼容旧版 `config.json` 中的 `sdcard_direct_write`）：
 
 1. **「注重质量」（`Better`，默认 · 稳妥安全）**：
-   - 全程执行 §3.1 流式“一读三算” + `>= 16 MiB` 三路并行 MD5 流水线 + `.sharlayan.tmp` 原子替换（`100%` `OriginMD5` / `VCD_ADLER32` / `ResultMD5` 全校验）；MicroSD 场景默认借用内置 SSD `~/.cache/sharlayan/staging` 暂存 `.zip`。
+   - 全程执行 §3.1 流式“一读三算” + `>= 16 MiB` 三路并行 MD5 流水线 + `.sharlayan.tmp` 原子替换（`100%` `OriginMD5` / `VCD_ADLER32` / `ResultMD5` 全校验）；MicroSD 场景默认借用内置 SSD `~/.cache/sharlayan/staging` 暂存 `.zip`，并对合并产物执行单向 SSD 中转——阶段 A：SD 纯顺序读旧 `.dat`（零写入），双 MD5 校验通过后落盘 `staging/*.merged`；阶段 B：SSD 纯顺序回写 SD 侧 `.sharlayan.tmp`（零读取）+ `fsync` + 同盘原子 `rename` 后立即删除暂存，两阶段 SD 卡读写零重叠；合并前 `ssd_free < 单文件体积 + 2 GiB`（如 64 GB Steam Deck）或暂存与目标同盘时无感回退现有同盘 `.sharlayan.tmp` 流程，消除半双工读写抢占。
 2. **「注重速度」（内置高速存储）/「注重效率」（MicroSD / 可移动闪存）（`Faster`）**：
    - **小文件保护**：源文件 `< 16 MiB`（含 `.exe`、`.index`、`ffxivgame.ver`）在打开补丁流前自动分流至「注重质量」方案的原子替换与全量 MD5 校验。
    - **单遍试探性 Phase 1 解码、`16 KiB` 脏区间合并与 `O(1)` 实时早停路由**：
