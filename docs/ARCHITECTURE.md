@@ -162,7 +162,7 @@
 
 在掌机上运行《最终幻想 XIV》期间，如果启动器 GUI 窗口驻留在后台，其 `wgpu` Vulkan 交换链与纹理缓存不仅白占 `80~150 MB` 显存/内存，还可能在 `gamescope` 下引发多窗口焦点抢占。Sharlayan 采用双阶段进程模型（`crates/sharlayan-app/src/main.rs`）：
 
-1. **轻量守护父进程（`sharlayan [gui]`）**：仅持有标准库栈内存（游戏运行期间实测常驻内存 **`~6.4 MB` RSS**、`0.0%` CPU），以 `--internal-gui-once <0600-handoff-path>` 拉起 GUI 子进程并阻塞等待。
+1. **轻量守护父进程（`sharlayan [gui]`）**：仅持有标准库栈内存（游戏运行期间实测常驻内存 **`~6.4 MB` RSS**、`0.0%` CPU），以 `--internal-gui-once <0600-handoff-path>` 拉起 GUI 子进程并阻塞等待。该参数是父子进程内部契约而非公开写文件入口：交接路径必须位于当前 euid 拥有的 `0700` 运行时目录（`$XDG_RUNTIME_DIR` 或 `$TMPDIR/sharlayan-runtime-<euid>`）内、文件名匹配 `sharlayan-handoff-*.json` 且不是符号链接，否则子进程直接拒绝启动。
 2. **GUI 子进程（`iced 0.13` + `wgpu`）**：负责登录、资讯浏览、大区选择与补丁更新。当玩家按下 `[A] 启动游戏` 时，先用本地持久化会话向盛趣 CAS 换取**全新单次登录 `ticket`**，将启动参数写入 `0600` 权限临时交接文件后**进程 100% 退出**，彻底释放 GPU/Wayland/evdev 资源。
 3. **交接与闭环回收**：父进程读取交接文件后**第一时间 `unlink` 删除磁盘文件**并擦除内存敏感凭据，拉起 Proton 内的瞬态 `SdoComBridge.exe` 与 `ffxiv_dx11.exe`；当玩家退出游戏后，父进程自动重新拉起 GUI 子进程（若玩家主动关闭启动器窗口则父进程直接退出）。
 

@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use sharlayan_core::config::SavedAuthSession;
 use sharlayan_core::region::{mask_account, SensitiveTicket};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::CN_GAME_APP_ID;
 
@@ -202,6 +202,8 @@ impl QrBitmap {
 pub struct QrLoginChallenge {
     code_key: String,
     guid: String,
+    // The QR image encodes only the public scan challenge (no ticket/session key) and must stay
+    // alive for terminal/GUI rendering, so it is deliberately excluded from `Zeroize`.
     #[zeroize(skip)]
     pub bitmap: QrBitmap,
     #[zeroize(skip)]
@@ -590,7 +592,8 @@ impl SdoCasClient {
                 return Err(e);
             }
         };
-        let static_url = format!(
+        // The query string carries the dynamic code verbatim: scrub the heap copy on drop.
+        let static_url = Zeroizing::new(format!(
             "{}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
             self.base_url,
             urlencoding::encode(acc),
@@ -598,7 +601,7 @@ impl SdoCasClient {
             urlencoding::encode(&guid),
             urlencoding::encode(SDO_SERVICE_URL),
             Self::common_query(area_id)
-        );
+        ));
         let res = match self.get_cas_json_with_cookie_capture(&static_url, None) {
             Ok((env, castgc)) => {
                 if env.return_code == 0 {
@@ -646,6 +649,8 @@ impl SdoCasClient {
             url.push_str("&inputUserId=");
             url.push_str(&urlencoding::encode(acc));
         }
+        // The dynamic code appears in the query string; zeroize the heap copy on drop.
+        let url = Zeroizing::new(url);
 
         let (env, castgc) = self.get_cas_json_with_cookie_capture(&url, None)?;
         if env.return_code != 0 {
@@ -683,7 +688,8 @@ impl SdoCasClient {
         }
 
         let guid = self.fetch_guid(area_id)?;
-        let url = format!(
+        // Static passwords travel in the query string; zeroize the heap copy on drop.
+        let url = Zeroizing::new(format!(
             "{}/authen/staticLogin.json?encryptFlag=0&inputUserId={}&password={}&guid={}&accountDomain=1&autoLoginFlag=1&autoLoginKeepTime=14&isSupportGeetest=0&keepLoginFlag=1&serviceUrl={}&{}",
             self.base_url,
             urlencoding::encode(trimmed_acc),
@@ -691,7 +697,7 @@ impl SdoCasClient {
             urlencoding::encode(&guid),
             urlencoding::encode(SDO_SERVICE_URL),
             Self::common_query(area_id)
-        );
+        ));
         let (env, castgc) = self.get_cas_json_with_cookie_capture(&url, None)?;
         if env.return_code != 0 {
             return Err(extract_cas_error(&env));

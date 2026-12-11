@@ -389,6 +389,15 @@ fn sweep_orphan_compat_artifacts(compat_dir: &Path) {
 
 fn is_valid_pe_executable(path: &Path) -> bool {
     use std::io::Read as _;
+
+    // Mirrors the `qa.yml` deep assertion for the companion bridge: i386 (`0x014C`) PE32
+    // (`0x010B`) with a non-empty .NET CLR runtime directory. A bare `MZ` prefix proves nothing
+    // about a loadable assembly, so refuse anything that does not match the csc.exe output shape.
+    const CLR_DIR_INDEX: usize = 14;
+    const PE32_OPT_HEADER_MAGIC: u16 = 0x010B;
+    const I386_MACHINE: u16 = 0x014C;
+    const CLR_HEADER_MIN_SIZE: u32 = 0x48;
+
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -398,8 +407,63 @@ fn is_valid_pe_executable(path: &Path) -> bool {
     let Ok(mut f) = fs::File::open(path) else {
         return false;
     };
-    let mut mz = [0u8; 2];
-    f.read_exact(&mut mz).is_ok() && &mz == b"MZ"
+    let mut header = [0u8; 4096];
+    let Ok(read_len) = f.read(&mut header) else {
+        return false;
+    };
+    let header = &header[..read_len];
+    if header.len() < 0x40 {
+        return false;
+    }
+    let le_u16 = |off: usize| -> Option<u16> {
+        header
+            .get(off..off + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let le_u32 = |off: usize| -> Option<u32> {
+        header
+            .get(off..off + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+
+    if !header.starts_with(b"MZ") {
+        return false;
+    }
+    let Some(pe_off) = le_u32(0x3C).map(|v| v as usize) else {
+        return false;
+    };
+    if pe_off > header.len().saturating_sub(4) {
+        return false;
+    }
+    if &header[pe_off..pe_off + 4] != b"PE\0\0" {
+        return false;
+    }
+    let Some(opt) = pe_off.checked_add(24) else {
+        return false;
+    };
+    let Some(clr_dir) = opt.checked_add(96 + CLR_DIR_INDEX * 8) else {
+        return false;
+    };
+    if clr_dir > header.len().saturating_sub(8) {
+        return false;
+    }
+    let Some(machine) = le_u16(pe_off + 4) else {
+        return false;
+    };
+    let Some(opt_magic) = le_u16(opt) else {
+        return false;
+    };
+    let Some(clr_rva) = le_u32(clr_dir) else {
+        return false;
+    };
+    let Some(clr_size) = le_u32(clr_dir + 4) else {
+        return false;
+    };
+
+    machine == I386_MACHINE
+        && opt_magic == PE32_OPT_HEADER_MAGIC
+        && clr_rva > 0
+        && clr_size >= CLR_HEADER_MIN_SIZE
 }
 
 fn write_ephemeral_handoff_file(path: &Path, ticket: &SensitiveTicket) -> Result<(), String> {
@@ -556,6 +620,66 @@ mod tests {
         assert!(!hang_handoff.exists(), "handoff secret must be shredded & unlinked on timeout");
         assert!(!hang_status.exists());
         assert!(sleep_child.try_wait().unwrap().is_some(), "timed-out bridge child must be reaped");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pe_validation_requires_i386_pe32_with_clr_directory_not_just_mz_prefix() {
+        let base =
+            std::env::temp_dir().join(format!("sharlayan-pe-validate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let write = |name: &str, bytes: &[u8]| -> PathBuf {
+            let path = base.join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+
+        // Minimal synthetic csc.exe output: `MZ` + PE32/i386 + a `0x48`-byte CLR directory.
+        let mut valid = vec![0u8; 1024];
+        valid[0..2].copy_from_slice(b"MZ");
+        valid[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        let nt = 0x80usize;
+        valid[nt..nt + 4].copy_from_slice(b"PE\0\0");
+        valid[nt + 4..nt + 6].copy_from_slice(&0x014Cu16.to_le_bytes());
+        let opt = nt + 24;
+        valid[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes());
+        let clr = opt + 96 + 14 * 8;
+        valid[clr..clr + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+        valid[clr + 4..clr + 8].copy_from_slice(&0x48u32.to_le_bytes());
+        assert!(
+            is_valid_pe_executable(&write("valid.exe", &valid)),
+            "i386 PE32 CLR assembly must pass"
+        );
+
+        let mut mz_only = vec![0u8; 1024];
+        mz_only[0..2].copy_from_slice(b"MZ");
+        assert!(
+            !is_valid_pe_executable(&write("mz-only.exe", &mz_only)),
+            "bare MZ prefix must be rejected"
+        );
+
+        let mut wrong_machine = valid.clone();
+        wrong_machine[nt + 4..nt + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert!(
+            !is_valid_pe_executable(&write("amd64.exe", &wrong_machine)),
+            "non-i386 image must be rejected"
+        );
+
+        let mut wrong_magic = valid.clone();
+        wrong_magic[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        assert!(
+            !is_valid_pe_executable(&write("pe32plus.exe", &wrong_magic)),
+            "PE32+ optional header must be rejected"
+        );
+
+        let mut no_clr = valid.clone();
+        no_clr[clr..clr + 8].fill(0);
+        assert!(
+            !is_valid_pe_executable(&write("no-clr.exe", &no_clr)),
+            "missing CLR runtime directory must be rejected"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

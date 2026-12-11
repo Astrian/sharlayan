@@ -169,7 +169,6 @@ pub struct RemoteVer2Manifest {
     pub backup_base_url: String,
     pub min_version: String,
     pub must_version: String,
-    pub max_version: String,
     pub edges: Vec<PatchEdge>,
 }
 
@@ -339,8 +338,8 @@ struct RawVer2Area {
     min: String,
     #[serde(default)]
     must: String,
-    #[serde(default)]
-    max: String,
+    // `max` / `back` are tolerated by serde but intentionally not parsed: neither drives an
+    // update decision (`must` is authoritative and background pre-download is not implemented).
 }
 
 #[derive(Deserialize)]
@@ -571,7 +570,6 @@ pub fn parse_ver2_dat(json_text: &str) -> Result<RemoteVer2Manifest, String> {
         backup_base_url: raw.backup_base_url.trim_end_matches('/').to_string(),
         min_version: area.min.clone(),
         must_version: area.must.clone(),
-        max_version: area.max.clone(),
         edges,
     })
 }
@@ -3699,6 +3697,22 @@ mod tests {
     use flate2::Compression;
     use sharlayan_core::storage::StorageKind;
 
+    #[test]
+    fn parse_ver2_dat_tolerates_unused_max_and_back_area_fields() {
+        let json = r#"{
+            "baseUrl": "https://example.test/diff/",
+            "backupBaseUrl": "https://backup.test/diff/",
+            "areas": [{ "min": "0.0.0.19", "must": "0.0.0.30", "max": "0.0.0.40", "back": "0.0.0.35" }],
+            "packages": []
+        }"#;
+        let manifest = parse_ver2_dat(json).expect("max/back must be tolerated");
+        assert_eq!(manifest.base_url, "https://example.test/diff");
+        assert_eq!(manifest.backup_base_url, "https://backup.test/diff");
+        assert_eq!(manifest.min_version, "0.0.0.19");
+        assert_eq!(manifest.must_version, "0.0.0.30");
+        assert!(manifest.edges.is_empty());
+    }
+
     fn build_synthetic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
@@ -4493,7 +4507,16 @@ mod tests {
                             .and_then(|l| l.split_whitespace().nth(1))
                             .unwrap_or("/");
                         let clean_path = raw_path.split('?').next().unwrap_or(raw_path);
-                        if let Some(body) = routes.get(clean_path) {
+                        // Type-2 CDN signing prepends `/<md5>/<hex_ts>` to the path; the mock
+                        // serves the unsigned tail after stripping those two segments.
+                        let signed_tail = clean_path
+                            .splitn(4, '/')
+                            .nth(3)
+                            .map(|tail| format!("/{tail}"));
+                        let body = routes
+                            .get(clean_path)
+                            .or_else(|| signed_tail.as_ref().and_then(|k| routes.get(k)));
+                        if let Some(body) = body {
                             let hdr = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
@@ -4538,7 +4561,8 @@ mod tests {
 
         let policy = IoSchedulePolicy::from_storage_kind(StorageKind::NvmeSsd, &client_root, 4);
         let ctl = DownloadControl::default();
-        let test_signer = CdnAuthSigner::new_for_testing(0, "", "");
+        let test_signer =
+            CdnAuthSigner::new_for_testing(2, "0123456789abcdefFEDCBA9876543210", "");
         let mut v_idx = VerifyIndex::default();
         let mut noop_log = |_: &str| {};
         let err = execute_cn_update_plan_with_signer(

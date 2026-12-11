@@ -88,7 +88,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   `https://v3launcher.jijiagames.com/v3launcher/build/ver2data/100001900/8847/-1/ver2.dat`
 - **格式**：UTF-8 明文 JSON：
   - `baseUrl` / `backupBaseUrl`：`https://ff14.jijiagames.com/v3client/build/100001900/8847/diff`
-  - `areas[0]`：定义当前允许的最低可增量更新版本 `min`（如 `0.0.0.19`）、当前必须达到的正式版本 `must`（如 `0.0.0.30`）、最大版本 `max`、后台预下载目标版本 `back`（Sharlayan 仅解析保留该字段以兼容结构，不执行后台静默预下载，更新目标严格对齐 `must`）。
+  - `areas[0]`：定义当前允许的最低可增量更新版本 `min`（如 `0.0.0.19`）、当前必须达到的正式版本 `must`（如 `0.0.0.30`）、最大版本 `max`、后台预下载目标版本 `back`。Sharlayan 仅解析 `min` / `must` 驱动更新决策；`max` 与 `back` 由 serde 容忍但**不解析、不保留**（不执行后台静默预下载，更新目标严格对齐 `must`）。
   - `packages[]`：有向图形式的补丁包边列表（支持跳版本合并包，如 `0.0.0.9 -> 0.0.0.11`）：
     - `from`：起始版本
     - `to`：目标版本
@@ -125,6 +125,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 3. 按 `<iplist type="...">` 对目标 `<origin><url_path>` 进行网宿 CDN 时间戳签名并附带 `Referer` 请求头：
    - **Type 2（当前国服启用）**：`hex_ts = lower_hex(unix_epoch_sec)`，`sig = lower_hex(MD5(cdn_key + url_path + hex_ts))`，签名 URL 为 `<origin>/<sig>/<hex_ts><url_path>`。
    - **Type 1（备用格式）**：`ym_ts = UTC+8 "%Y%m%d%H%M"`，`sig = lower_hex(MD5(cdn_key + ym_ts + url_path))`，签名 URL 为 `<origin>/<ym_ts>/<sig><url_path>`。
+   - **Fail-Closed**：遇到未识别的 `<iplist type>` 时直接报错拒绝签名，绝不回退为未签名 URL（避免静默绕过 CDN 防盗链）。
 
 ### 3.5 增量 `.zip` 包内结构与 `patch_delta_direct.dat`
 
@@ -160,6 +161,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 - **瞬态桥接生命周期与冷启动超时（真机实测约束）**：
   - 宿主确保 `C:\FF14Compat` 目录权限收敛为 `0700`（拒绝符号链接并在启动前自动清扫并覆写残留孤儿 `handoff-*.dat`）。`SdoComBridge.exe` 通过该目录下 `0600` 权限临时文件接收两行凭据载荷 `ticket\nsnda_id`，读取进内存后在 `CoRegisterClassObject` 就绪前**立即全零覆写并 `unlink` 删除交接文件**；待游戏调用 `SDOLGetModule` 取走凭据（宿主据此记录 `LaunchOutcome.handoff_confirmed`）或**自桥接报告 `ready` 起 `60` 秒空闲超时**后自动退出并回收子进程，不在后台常驻；`SdoComBridge.exe` 的 `--timeout-sec` 默认值与宿主传参均为 `60`，宿主侧对交接确认同样设 `60` 秒上限。
   - 在外置 MicroSD 卡首次冷启动 `SteamLinuxRuntime_4`（`pressure-vessel` 容器解压挂载）+ Proton `wineserver` 时，初始化耗时可能超过 30 秒，因此宿主等待 `SdoComBridge.exe` 就绪的超时阈值需设为 **`90` 秒**（自子进程 `spawn` 起算）。
+  - Wine Mono `csc.exe` 产出（或复用的）`SdoComBridge.exe` 必须通过与 `qa.yml` 同口径的深度校验：DOS `MZ` 头 + `PE\0\0` 签名 + `i386 (0x014C)` 机器类型 + `PE32 (0x010B)` 可选头 + 非空 `.NET CLR` 运行时目录（RVA > 0 且大小 ≥ `0x48`）。仅匹配前 2 字节 `MZ` 不足以证明其可被加载，校验失败即按编译失败处理并删除产物。
 
 ### 4.2 Wine / Proton 跨位数 COM 编组缺陷（5003 错误根因与无侵入修复）
 
