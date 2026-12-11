@@ -88,7 +88,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
   `https://v3launcher.jijiagames.com/v3launcher/build/ver2data/100001900/8847/-1/ver2.dat`
 - **格式**：UTF-8 明文 JSON：
   - `baseUrl` / `backupBaseUrl`：`https://ff14.jijiagames.com/v3client/build/100001900/8847/diff`
-  - `areas[0]`：定义当前允许的最低可增量更新版本 `min`（如 `0.0.0.19`）、当前必须达到的正式版本 `must`（如 `0.0.0.30`）、最大版本 `max`、后台预下载目标版本 `back`（Sharlayan 仅解析保留该字段以兼容结构，不执行后台静默预下载，更新目标严格对齐 `must`）。
+  - `areas[0]`：定义当前允许的最低可增量更新版本 `min`（如 `0.0.0.19`）、当前必须达到的正式版本 `must`（如 `0.0.0.30`）、最大版本 `max`、后台预下载目标版本 `back`。Sharlayan 仅解析 `min` / `must` 驱动更新决策；`max` 与 `back` 由 serde 容忍但**不解析、不保留**（不执行后台静默预下载，更新目标严格对齐 `must`）。
   - `packages[]`：有向图形式的补丁包边列表（支持跳版本合并包，如 `0.0.0.9 -> 0.0.0.11`）：
     - `from`：起始版本
     - `to`：目标版本

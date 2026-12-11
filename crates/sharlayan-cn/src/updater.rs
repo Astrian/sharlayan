@@ -169,7 +169,6 @@ pub struct RemoteVer2Manifest {
     pub backup_base_url: String,
     pub min_version: String,
     pub must_version: String,
-    pub max_version: String,
     pub edges: Vec<PatchEdge>,
 }
 
@@ -339,8 +338,8 @@ struct RawVer2Area {
     min: String,
     #[serde(default)]
     must: String,
-    #[serde(default)]
-    max: String,
+    // `max` / `back` are tolerated by serde but intentionally not parsed: neither drives an
+    // update decision (`must` is authoritative and background pre-download is not implemented).
 }
 
 #[derive(Deserialize)]
@@ -567,7 +566,6 @@ pub fn parse_ver2_dat(json_text: &str) -> Result<RemoteVer2Manifest, String> {
         backup_base_url: raw.backup_base_url.trim_end_matches('/').to_string(),
         min_version: area.min.clone(),
         must_version: area.must.clone(),
-        max_version: area.max.clone(),
         edges,
     })
 }
@@ -3679,6 +3677,22 @@ mod tests {
     use flate2::write::DeflateEncoder;
     use flate2::Compression;
     use sharlayan_core::storage::StorageKind;
+
+    #[test]
+    fn parse_ver2_dat_tolerates_unused_max_and_back_area_fields() {
+        let json = r#"{
+            "baseUrl": "https://example.test/diff/",
+            "backupBaseUrl": "https://backup.test/diff/",
+            "areas": [{ "min": "0.0.0.19", "must": "0.0.0.30", "max": "0.0.0.40", "back": "0.0.0.35" }],
+            "packages": []
+        }"#;
+        let manifest = parse_ver2_dat(json).expect("max/back must be tolerated");
+        assert_eq!(manifest.base_url, "https://example.test/diff");
+        assert_eq!(manifest.backup_base_url, "https://backup.test/diff");
+        assert_eq!(manifest.min_version, "0.0.0.19");
+        assert_eq!(manifest.must_version, "0.0.0.30");
+        assert!(manifest.edges.is_empty());
+    }
 
     fn build_synthetic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
