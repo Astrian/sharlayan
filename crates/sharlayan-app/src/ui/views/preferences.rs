@@ -1480,9 +1480,14 @@ pub fn view_acknowledgements_modal<'a>(
             title: "字体与图标资产",
             entries: &[
                 AckEntry {
+                    name: "Allo",
+                    license: "Josh Puckett · SIL Open Font License 1.1",
+                    desc: "界面拉丁文、等宽数字与符号字形（与 Noto Sans SC 静态合成为 Sharlayan UI Sans）",
+                },
+                AckEntry {
                     name: "Noto Sans SC",
                     license: "Google · SIL Open Font License 1.1",
-                    desc: "界面默认无衬线中英文字体（静态 TrueType）",
+                    desc: "界面中文无衬线字形（与 Allo 静态合成为 Sharlayan UI Sans）",
                 },
                 AckEntry {
                     name: "Noto Serif SC",

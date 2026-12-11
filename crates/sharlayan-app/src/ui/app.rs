@@ -231,49 +231,66 @@ enum SelfUpdateWorkerMsg {
     Finished(Result<PathBuf, String>),
 }
 
-/// Loads bundled static TrueType `Noto Sans SC` font files (`usWeightClass = 400 / 700`, `glyf`)
-/// shipped inside an AppImage (`$APPDIR/usr/share/fonts/NotoSansSC`) or next to the executable
-/// (`../share/fonts/NotoSansSC`, `fonts/NotoSansSC`).
-fn load_bundled_cjk_sans_fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
-    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+/// Loads bundled static TrueType UI sans fonts (`usWeightClass = 400 / 700`, `glyf`) shipped
+/// inside an AppImage (`$APPDIR/usr/share/fonts/...`) or next to the executable
+/// (`../share/fonts/...`, `fonts/...`).
+///
+/// Prefers `Sharlayan UI Sans` (Allo Latin + Noto Sans SC CJK static synthesis), falling back to
+/// plain `Noto Sans SC` when only the legacy directory is present.
+fn load_bundled_cjk_sans_fonts() -> (Option<&'static str>, Vec<std::borrow::Cow<'static, [u8]>>) {
+    const BUNDLED_FAMILIES: &[(&str, &str, &[&str])] = &[
+        (
+            "Sharlayan UI Sans",
+            "SharlayanUISans",
+            &["SharlayanUISans-Regular.ttf", "SharlayanUISans-Bold.ttf"],
+        ),
+        (
+            "Noto Sans SC",
+            "NotoSansSC",
+            &["NotoSansSC-Regular.ttf", "NotoSansSC-Bold.ttf"],
+        ),
+    ];
+    const MAX_FONT_BYTES: u64 = 20 * 1024 * 1024;
+
+    let mut base_dirs: Vec<PathBuf> = Vec::new();
     if let Some(appdir) = env::var_os("APPDIR").filter(|v| !v.is_empty()) {
-        candidate_dirs.push(PathBuf::from(appdir).join("usr/share/fonts/NotoSansSC"));
+        base_dirs.push(PathBuf::from(appdir).join("usr/share/fonts"));
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            candidate_dirs.push(exe_dir.join("../share/fonts/NotoSansSC"));
-            candidate_dirs.push(exe_dir.join("fonts/NotoSansSC"));
+            base_dirs.push(exe_dir.join("../share/fonts"));
+            base_dirs.push(exe_dir.join("fonts"));
         }
     }
 
-    const NOTO_SANS_SC_FILES: &[&str] = &["NotoSansSC-Regular.ttf", "NotoSansSC-Bold.ttf"];
-    const MAX_FONT_BYTES: u64 = 20 * 1024 * 1024;
-
-    for dir in candidate_dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-        let mut loaded = Vec::new();
-        for name in NOTO_SANS_SC_FILES {
-            let path = dir.join(name);
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FONT_BYTES {
-                    if let Ok(bytes) = fs::read(&path) {
-                        loaded.push(std::borrow::Cow::Owned(bytes));
+    for &(family_name, subdir, files) in BUNDLED_FAMILIES {
+        for base in &base_dirs {
+            let dir = base.join(subdir);
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut loaded = Vec::new();
+            for name in files {
+                let path = dir.join(name);
+                if let Ok(meta) = fs::metadata(&path) {
+                    if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FONT_BYTES {
+                        if let Ok(bytes) = fs::read(&path) {
+                            loaded.push(std::borrow::Cow::Owned(bytes));
+                        }
                     }
                 }
             }
-        }
-        if !loaded.is_empty() {
-            return loaded;
+            if !loaded.is_empty() {
+                return (Some(family_name), loaded);
+            }
         }
     }
-    Vec::new()
+    (None, Vec::new())
 }
 
-fn detect_system_cjk_sans_font(has_bundled_noto_sans_sc: bool) -> Font {
-    if has_bundled_noto_sans_sc {
-        return Font::with_name("Noto Sans SC");
+fn detect_system_cjk_sans_font(bundled_family: Option<&'static str>) -> Font {
+    if let Some(family) = bundled_family {
+        return Font::with_name(family);
     }
     if Path::new("/usr/share/fonts/google-noto-sans-cjk-fonts").exists() {
         return Font::with_name("Noto Sans CJK SC");
@@ -390,8 +407,8 @@ pub fn run_gui_once(gui_cfg: GuiLaunchConfig) -> Result<GuiExitDecision, String>
         ..Default::default()
     };
 
-    let bundled_cjk_sans = load_bundled_cjk_sans_fonts();
-    let base_sans_font = detect_system_cjk_sans_font(!bundled_cjk_sans.is_empty());
+    let (bundled_sans_family, bundled_cjk_sans) = load_bundled_cjk_sans_fonts();
+    let base_sans_font = detect_system_cjk_sans_font(bundled_sans_family);
 
     let mut app = iced::application(
         SharlayanGuiApp::title,

@@ -22,11 +22,17 @@ All third-party icons, fonts, and open-source libraries bundled in this reposito
 - **Usage**: Native launcher UI icons (`crates/sharlayan-app/assets/icons/`) and LAN Companion Auth mobile UI icons (`web/lan-auth/`).
 - **License Text**: http://www.apache.org/licenses/LICENSE-2.0
 
+### Allo
+- **Author**: Josh Puckett
+- **Source**: https://allo.joshpuckett.me / https://github.com/joshpuckett/allo
+- **License**: SIL Open Font License, Version 1.1 (`OFL-1.1`)
+- **Usage**: Latin glyphs, tabular numerals, arrows, and GPOS kerning statically instantiated (`ROND=30, opsz=14, ss01/ss03/ss05/tnum`) and merged with Noto Sans SC into the `Sharlayan UI Sans` AppImage bundle.
+
 ### Noto Sans SC & Noto Serif SC
 - **Copyright**: Copyright Google LLC
 - **Source**: https://fonts.google.com/noto
 - **License**: SIL Open Font License, Version 1.1 (`OFL-1.1`)
-- **Usage**: Embedded display serif bold subset (`NotoSerifSC-Bold-Subset.ttf`) and AppImage bundled static TrueType CJK sans-serif fonts (`NotoSansSC-Regular.ttf`, `NotoSansSC-Bold.ttf`).
+- **Usage**: Embedded display serif bold subset (`NotoSerifSC-Bold-Subset.ttf`) and CJK sans-serif glyphs merged into the `Sharlayan UI Sans` static TrueType bundle (`SharlayanUISans-Regular.ttf`, `SharlayanUISans-Bold.ttf`).
 
 ---
 

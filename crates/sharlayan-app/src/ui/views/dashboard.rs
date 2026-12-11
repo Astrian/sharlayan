@@ -757,6 +757,15 @@ fn resolve_news_tag_svg(item: &CnNewsItem) -> Option<(SvgIcon, f32)> {
     }
 }
 
+/// Returns `true` when `s` starts with a fullwidth CJK opening punctuation mark whose glyph
+/// carries ~0.48em of leading left whitespace (e.g. `《`, `【`, `「`, `『`, `（`).
+fn starts_with_cjk_open_punct(s: &str) -> bool {
+    matches!(
+        s.chars().next(),
+        Some('《' | '【' | '「' | '『' | '（' | '〈' | '［' | '｛')
+    )
+}
+
 fn view_news_line_row<'a>(
     p: PaletteTokens,
     item: &'a CnNewsItem,
@@ -775,8 +784,17 @@ fn view_news_line_row<'a>(
     };
 
     let tag_opt = resolve_news_tag_svg(item);
+    let hanging_open_punct = tag_opt.is_none() && starts_with_cjk_open_punct(&item.title);
+    // Optical hanging alignment: fullwidth opening marks (`《`, `【`, `「`, ...) carry ~0.48em
+    // (~6.7px at 14px) of leading left whitespace. Compensate via the column gap so the first
+    // visible stroke aligns cleanly with regular lines (`12/1~12/3`, `最终幻想14`, `FAN FESTIVAL`).
+    let (row_gap, body_w) = if hanging_open_punct {
+        (0.5_f32, 324.5_f32)
+    } else {
+        (7.0_f32, 318.0_f32)
+    };
     let tag_w = tag_opt.map(|(_, w)| w + 4.0).unwrap_or(0.0);
-    let avail_title_px = 321.0 - tag_w - if selected_with_tag { 6.0 } else { 0.0 };
+    let avail_title_px = body_w - tag_w - if selected_with_tag { 6.0 } else { 0.0 };
     let max_units = ((avail_title_px / 7.1).floor() as usize).max(12);
     let title_trunc = truncate_visual_units(&item.title, max_units);
 
@@ -795,11 +813,11 @@ fn view_news_line_row<'a>(
     let main_370 = row![
         date_or_new,
         container(body_row)
-            .width(Length::Fixed(321.0))
+            .width(Length::Fixed(body_w))
             .height(Length::Fixed(19.0))
             .align_y(Alignment::Center),
     ]
-    .spacing(4.0)
+    .spacing(row_gap)
     .width(Length::Fixed(370.0))
     .height(Length::Fixed(19.0))
     .align_y(Alignment::Center);
