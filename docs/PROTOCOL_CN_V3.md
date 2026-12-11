@@ -158,8 +158,8 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 在拉起 `ffxiv_dx11.exe` 前，启动器需完成会话准备（对应官方 `LoginGame("100001900", "", "sdo\\sdologin", metaAreaId)`），确保 COM 服务端持有当前账号针对目标 `AreaID` 的有效 `token` 与 `sndaID`。
 
 - **瞬态桥接生命周期与冷启动超时（真机实测约束）**：
-  - 宿主确保 `C:\FF14Compat` 目录权限收敛为 `0700`（拒绝符号链接并在启动前自动清扫并覆写残留孤儿 `handoff-*.dat`）。`SdoComBridge.exe` 通过该目录下 `0600` 权限临时文件接收两行凭据载荷 `ticket\nsnda_id`，读取进内存后在 `CoRegisterClassObject` 就绪前**立即全零覆写并 `unlink` 删除交接文件**；待游戏调用 `SDOLGetModule` 取走凭据（宿主据此记录 `LaunchOutcome.handoff_confirmed`）或 `60` 秒空闲超时后自动退出并回收子进程，不在后台常驻。
-  - 在外置 MicroSD 卡首次冷启动 `SteamLinuxRuntime_4`（`pressure-vessel` 容器解压挂载）+ Proton `wineserver` 时，初始化耗时可能超过 30 秒，因此宿主等待 `SdoComBridge.exe` 就绪的超时阈值需设为 **`90` 秒**。
+  - 宿主确保 `C:\FF14Compat` 目录权限收敛为 `0700`（拒绝符号链接并在启动前自动清扫并覆写残留孤儿 `handoff-*.dat`）。`SdoComBridge.exe` 通过该目录下 `0600` 权限临时文件接收两行凭据载荷 `ticket\nsnda_id`，读取进内存后在 `CoRegisterClassObject` 就绪前**立即全零覆写并 `unlink` 删除交接文件**；待游戏调用 `SDOLGetModule` 取走凭据（宿主据此记录 `LaunchOutcome.handoff_confirmed`）或**自桥接报告 `ready` 起 `60` 秒空闲超时**后自动退出并回收子进程，不在后台常驻；`SdoComBridge.exe` 的 `--timeout-sec` 默认值与宿主传参均为 `60`，宿主侧对交接确认同样设 `60` 秒上限。
+  - 在外置 MicroSD 卡首次冷启动 `SteamLinuxRuntime_4`（`pressure-vessel` 容器解压挂载）+ Proton `wineserver` 时，初始化耗时可能超过 30 秒，因此宿主等待 `SdoComBridge.exe` 就绪的超时阈值需设为 **`90` 秒**（自子进程 `spawn` 起算）。
 
 ### 4.2 Wine / Proton 跨位数 COM 编组缺陷（5003 错误根因与无侵入修复）
 

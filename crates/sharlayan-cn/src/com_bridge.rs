@@ -168,6 +168,9 @@ pub fn launch_cn_game(
 
     let win_handoff = format!(r"C:\FF14Compat\{handoff_filename}");
     let win_status = format!(r"C:\FF14Compat\{status_filename}");
+    // Idle timeout is counted from the bridge's `ready` status; keep it at the documented
+    // 60s so credential residency cannot double (`docs/PROTOCOL_CN_V3.md` §4.1).
+    // `compat/SdoComBridge.cs` defaults to the same value.
     let bridge_args = [
         "--handoff",
         win_handoff.as_str(),
@@ -176,7 +179,7 @@ pub fn launch_cn_game(
         "--status",
         win_status.as_str(),
         "--timeout-sec",
-        "120",
+        "60",
     ];
 
     let mut bridge_child = proton

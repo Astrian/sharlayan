@@ -57,7 +57,7 @@
 
 官方传统更新器处理单个 `.dat` 文件通常产生约 `3× 读 + 1× 写` 的磁盘流量（合并前/后独立 MD5 + 整文件重建），且单线程串行执行。Sharlayan 将其压缩为极限的 `1× 顺序读 + 1× 顺序写`，并在大文件上进一步把双 MD5 卸载至独立流水线线程：
 
-1. 打开旧文件顺序读取流（配置 4–8 MiB Buffer，Linux 下调用 `posix_fadvise(..., POSIX_FADV_SEQUENTIAL)` 提示内核预读）。
+1. 打开旧文件顺序读取流（可移动介质 / 机械盘 `8 MiB`、内置 SSD 每 worker `4 MiB` Buffer，Linux 下调用 `posix_fadvise(..., POSIX_FADV_SEQUENTIAL)` 提示内核预读）。
 2. 读取块在内存中分流（Tee）：
    - 一路进入 `OldFileMd5Hasher`；
    - 一路作为 Source Window 喂给流式 `XDelta3` 解码器（内部滑动目标字典采用预分配容量的 `VecDeque<u8>` 环形缓冲，搭配 Zip 内 `256 KiB BufReader`，彻底消除数万至数十万个 `16 KiB` VCDIFF 窗口合并大体积 `.dat` 文件时的 `Vec::drain` 线性搬移开销）。
@@ -83,7 +83,7 @@
      - **原区间覆写 `O(1)` 路由（`win_start < orig_size` 及文件收缩截断尾段）**：仅用 4 个栈变量实时合并相邻窗口并去重统计命中的 `8 MiB` 闪存擦除块；一旦触发 `overwrite_extents > 512`（防 MicroSD FTL 随机写 RMW 悬崖）、脏擦除块覆盖比 `> 25%`（`RemovableFlash`）/ `> 30%`（`NvmeSsd` / `StandardSsd`）或超出全局共享内存配额（`InPlaceMemoryBudget`，多 worker 共享 `512 MiB` 硬上限），立即释放内存槽并平滑回退至恒定低内存的一读三算原子替换；遇到 `Adler-32` 或 `DeltaMD5` 损坏则严格 Fail-Closed 报错不静默回退。
    - **三条正确性与崩溃自愈铁律**：
      1. **防 `COPY` 先写后读**：Phase 1 将全部变更窗口解码进内存并显式关闭只读源句柄后，Phase 2 才可打开目标文件写入；`WIN_VCD_TARGET` 通过源盘只读基线叠加二分定位内存脏区间精确还原。
-     2. **Undo Journal 先落盘**：Phase 2 先将原区间旧字节（含文件收缩时的截断尾段）流式写入 `<target>.sharlayan-journal.tmp`（含逐记录与整文件双层 CRC32 及 `SHARLAYAN_JNLEND` 尾标），完成 `fsync(journal) + fsync(parent_dir)` 后才执行 `pwrite64` 覆写与 `set_len`，目标文件 `fsync` 完成后才删除 journal；目标盘空间预检同步由 `~14 GiB` 降至 `~1.5 GiB`（`512 MiB` Journal 上限 + `1 GiB` 余量）。
+     2. **Undo Journal 先落盘**：Phase 2 先将原区间旧字节（含文件收缩时的截断尾段）流式写入 `<target>.sharlayan-journal.tmp`（含逐记录与整文件双层 CRC32 及 `SHARLAYAN_JNLEND` 尾标），完成 `fsync(journal) + fsync(parent_dir)` 后才执行 `pwrite64` 覆写与 `set_len`，目标文件 `fsync` 完成后才删除 journal；目标盘空间预检同步由 `~14 GiB` 降至 `~1.5 GiB`（`512 MiB` Journal 上限 + `1 GiB` 余量，适用于完整客户端；小体积客户端的小补丁余量见 §3.3「双盘空间预检余量分级」）。
      3. **恢复顺序写死**：版本检查、更新执行与校验入口**一律先递归执行残留 `.sharlayan-journal.tmp` 幂等回滚自愈（未写完尾标的不完整 journal 直接清理，完整 journal 逐字节还原至 V1 原文件与原长度）→ 再执行 `game/.sharlayan-step-tx.json` 跳级事务对账**。
 3. **`VerifyIndex` 单表原子合并、私有双表封装互斥与两阶段优先回溯修复**：
    - 近期原地合并未校验记录收拢于同一个 `VerifyIndex`（`~/.cache/sharlayan/verify-cn-<hash>.json`，单次 `.tmp` + `fsync` + `rename` 原子落盘，彻底消除双表不一致与旧版 JSON 缓存丢失）：`entries`（已校验 `stat + MD5` 指纹）与 `recent_unverified`（`{ rel_path, patched_at, to_v3 }`）作为私有字段由模块封装锁死互斥（加载时亦自动执行互斥自愈）。
@@ -100,6 +100,7 @@
 | **MicroSD / USB 闪存 · 注重效率** | 同上，方案为 `Faster` | 目标 SD 卡同分区 `.sharlayan-staging` | **严格单文件串行 (`concurrency = 1`)** | 免占内置 SSD 空间与磨损，对 `>= 16 MiB` 文件执行单遍试探性原地合并 + Undo Journal（超离散度/比例阈值自动回退一读三算），目标盘空间预检降至 `暂存 + 净增量 + 512 MiB + 1 GiB` |
 | **NVMe / 内置 SSD / 焊接 eMMC · 注重质量 / 注重速度** | `nvme*`、内置 `sd*`（`rotational == 0 && !removable`）或内置 eMMC（`mmcblk*` 且 `device/type == MMC`） | 游戏目录同分区 `.sharlayan-staging`（支持同盘原子 `rename` + 父目录 `fsync`） | **校验 `min(CPU, 8)` / 补丁水合 `min(CPU, 4)`** | 「注重质量」执行多核分桶三路并行一读三算（`~520 MiB/s`）；「注重速度」共享 `512 MiB` 全局内存配额执行试探性原地合并，适用于内置盘剩余空间不足 `14 GiB` 的低空间快速更新场景 |
 
+- **双盘空间预检余量分级**：本地游戏树 `>= 512 MiB` 或本次补丁计划 `>= 128 MiB` 时视为完整客户端，按上表保留 `1 GiB` 安全余量；两者均低于阈值（小体积客户端 / 小补丁）时，暂存盘与目标盘余量放宽至 `64 MiB`，「注重效率 / 注重速度」的 Undo Journal 估算同步改为 `max(最大 .dat / 4, 4 MiB)`。该放宽仅适用于数百 MiB 级增量更新，不改变完整客户端 `1 GiB` 硬下限。
 - **全局下载速率限制（`download_speed_limit_kbps`）**：
   - `LauncherConfig::download_speed_limit_kbps` 以 `kB/s` 为单位持久化（`0` 表示不限速）；流式下载器在读取网络分块时通过共享令牌桶（Token Bucket）平滑节流，在掌机边玩其他联机游戏或使用手机热点下载补丁时避免占满上/下行带宽。
 
@@ -174,7 +175,7 @@
   - `mica.rs`：独立的 Windows 11 Mica / 磨砂亚克力材质与容器封装模块。启动加载、实时切换壁纸或窗口视口尺寸变化时，均经 `perform_blocking` 在后台线程按当前逻辑视口执行 `O(W × H)` 三趟分离滑动窗口高斯模糊、Rec.709 鲜艳度提亮、主题明度合成与防色带微噪点抖动，按画布空间坐标烘焙全部卡片表面（含 `news_list_compact`、`progress_bento`、`status_panel`、`pref_categories`、`pref_body` 与 `bottom_bar`），内部像素 `alpha = 255`（零锐利线条透底）并附带 `@2x` SDF 抗锯齿圆角与 `1px` 高光内描边；
   - `focus.rs`：纯函数实现的 2D 十字键/左摇杆焦点状态转移图（首次运行须知页、三模登录左栏与向导表单、新闻页 Bento 模块/`3×2` 快捷链接格/`Progress bento`、偏好设置双栏分类/`4×2` 壁纸网格/设置条目，以及底栏长按退出按钮与 `LT / RT` 扳机快捷跳转）；
   - `qr_render.rs`：高清无白边整数倍 RGBA 二维码渲染、活动轮播图 `680 × 266`（`@2x`）居中裁切与顶角 SDF 圆角遮罩，以及偏好设置 `306 × 172`（`@2x`）壁纸缩略图预降采样裁切（避免在显存内驻留 8 张 1080p 原图纹理）；
-  - `views/mod.rs`：共享消息与状态枚举定义（含 `ControllerGlyphSet` Steam Deck / Xbox 双品牌单色线框及实心填充共 81 枚内嵌 SVG 图标，`SvgIcon::ALL`），以及 **`4x`（16 倍子像素）`resvg` 超采样图标光栅化缓存管线**（倍率按 `0.25x` 步进量化、锁外光栅化、上限 `512` 条有界缓存，绕开 `iced_wgpu` 内置 `svg` 硬编码 `FilterMode::Nearest` 导致的分数缩放锯齿断层）；
+  - `views/mod.rs`：共享消息与状态枚举定义（含 `ControllerGlyphSet` Steam Deck / Xbox 双品牌单色线框及实心填充共 81 枚内嵌 SVG 图标，`SvgIcon::ALL`），以及 **`4x`（16 倍子像素）`resvg` 超采样图标光栅化缓存管线**（倍率按 `0.05x` 步进量化、锁外光栅化、上限 `512` 条有界缓存，绕开 `iced_wgpu` 内置 `svg` 硬编码 `FilterMode::Nearest` 导致的分数缩放锯齿断层）；
   - `views/{login,dashboard,preferences,bottom_bar}.rs`：零网络/磁盘副作用的纯视图渲染函数，分别承载首次运行《使用前须知》与三模登录页、双态新闻页（可滚动 `400×328` 列表 + 八态 `Progress bento`）与 Surge 风格四大区 `110.5×57` `World tile` 全服状态矩阵、四分类双栏偏好设置与浮动模态层（`Context menu`、5 键随机序列防误触重装弹窗、`gamescope` 路径输入弹窗），以及统一 `174×60` 右侧状态与左下角 `0.9s` 长按退出气泡（`Important ops tooltip`）的悬浮底栏；
   - `app.rs`：默认无边框全屏（`F11` 切换窗口模式）、自适应视口缩放、DMI 掌机品牌按键风格自动识别、客户端路径防污染自愈、壁纸实时重烘焙、长按退出计时器、下载暂停/恢复编排及进程退出交接。
 - **内嵌静态 TrueType（`glyf`）字体子集**：
