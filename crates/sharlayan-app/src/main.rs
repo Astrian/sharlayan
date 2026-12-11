@@ -164,7 +164,9 @@ impl Drop for SupervisorHandoffPayload {
     }
 }
 
-fn secure_runtime_handoff_path(seq: u64) -> Result<PathBuf, String> {
+/// Resolves the only directory this process may place a GUI handoff file in: a 0700 directory
+/// owned by the current euid (`$XDG_RUNTIME_DIR`, or a private `$TMPDIR/sharlayan-runtime-<euid>`).
+fn resolve_private_runtime_dir() -> Result<PathBuf, String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     let euid = unsafe { libc::geteuid() };
@@ -212,6 +214,11 @@ fn secure_runtime_handoff_path(seq: u64) -> Result<PathBuf, String> {
         }
     };
 
+    Ok(base_dir)
+}
+
+fn secure_runtime_handoff_path(seq: u64) -> Result<PathBuf, String> {
+    let base_dir = resolve_private_runtime_dir()?;
     sweep_stale_orphan_handoff_files(&base_dir);
 
     let mut nonce_bytes = [0u8; 16];
@@ -547,8 +554,49 @@ fn ensure_sdo_runtime_and_symlinks(compat_data: &Path, game_dir: &Path) -> Resul
     assemble_prefix_ff14_symlinks(compat_data, &game_root, &sdo_dir)
 }
 
+/// `--internal-gui-once` is a supervisor→GUI child contract, not a public write primitive.
+/// Restrict the output to the private runtime directory with the supervisor's filename shape so
+/// invoking it directly cannot write an arbitrary `0600` file wherever the user points it.
+fn validate_internal_handoff_path(path: &Path) -> Result<(), String> {
+    let base_dir = resolve_private_runtime_dir()?;
+    validate_internal_handoff_path_within(&base_dir, path)
+}
+
+fn validate_internal_handoff_path_within(base_dir: &Path, path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("--internal-gui-once 交接路径缺少文件名")?;
+    if !name.starts_with("sharlayan-handoff-") || !name.ends_with(".json") {
+        return Err(
+            "--internal-gui-once 交接路径必须是运行时目录内的 sharlayan-handoff-*.json".to_string(),
+        );
+    }
+    let parent = path
+        .parent()
+        .ok_or("--internal-gui-once 交接路径缺少父目录")?;
+    let canonical_base = base_dir
+        .canonicalize()
+        .map_err(|e| format!("无法解析安全运行时目录 {}: {e}", base_dir.display()))?;
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("无法解析交接路径父目录 {}: {e}", parent.display()))?;
+    if canonical_parent != canonical_base {
+        return Err(format!(
+            "--internal-gui-once 仅允许写入安全运行时目录 {}，拒绝 {}",
+            base_dir.display(),
+            path.display()
+        ));
+    }
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("--internal-gui-once 拒绝符号链接交接路径".to_string());
+    }
+    Ok(())
+}
+
 fn cmd_internal_gui_once(args: &[String]) -> Result<(), String> {
     let handoff_path = PathBuf::from(args.first().ok_or("--internal-gui-once 缺少交接路径参数")?);
+    validate_internal_handoff_path(&handoff_path)?;
 
     let mut compat_data: Option<PathBuf> = None;
     let mut game_dir: Option<PathBuf> = None;
@@ -1627,6 +1675,36 @@ fn run_local_otp_flow(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn internal_gui_handoff_path_is_confined_to_the_private_runtime_dir() {
+        let base =
+            env::temp_dir().join(format!("sharlayan-handoff-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let base = base.canonicalize().unwrap();
+
+        let good = base.join("sharlayan-handoff-123-1-0123456789abcdef0123456789abcdef.json");
+        assert!(validate_internal_handoff_path_within(&base, &good).is_ok());
+
+        let outside = env::temp_dir().join("sharlayan-handoff-outside.json");
+        let err = validate_internal_handoff_path_within(&base, &outside).unwrap_err();
+        assert!(
+            err.contains("仅允许写入安全运行时目录"),
+            "unexpected error: {err}"
+        );
+
+        let wrong_name = base.join("arbitrary.json");
+        let err = validate_internal_handoff_path_within(&base, &wrong_name).unwrap_err();
+        assert!(err.contains("sharlayan-handoff-"), "unexpected error: {err}");
+
+        let link = base.join("sharlayan-handoff-123-2-0123456789abcdef0123456789abcdef.json");
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        let err = validate_internal_handoff_path_within(&base, &link).unwrap_err();
+        assert!(err.contains("符号链接"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn cli_path_guard_never_persists_unvalidated_steam_compat_data_path() {
