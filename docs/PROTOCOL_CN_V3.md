@@ -160,6 +160,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
 - **瞬态桥接生命周期与冷启动超时（真机实测约束）**：
   - 宿主确保 `C:\FF14Compat` 目录权限收敛为 `0700`（拒绝符号链接并在启动前自动清扫并覆写残留孤儿 `handoff-*.dat`）。`SdoComBridge.exe` 通过该目录下 `0600` 权限临时文件接收两行凭据载荷 `ticket\nsnda_id`，读取进内存后在 `CoRegisterClassObject` 就绪前**立即全零覆写并 `unlink` 删除交接文件**；待游戏调用 `SDOLGetModule` 取走凭据（宿主据此记录 `LaunchOutcome.handoff_confirmed`）或 `60` 秒空闲超时后自动退出并回收子进程，不在后台常驻。
   - 在外置 MicroSD 卡首次冷启动 `SteamLinuxRuntime_4`（`pressure-vessel` 容器解压挂载）+ Proton `wineserver` 时，初始化耗时可能超过 30 秒，因此宿主等待 `SdoComBridge.exe` 就绪的超时阈值需设为 **`90` 秒**。
+  - Wine Mono `csc.exe` 产出（或复用的）`SdoComBridge.exe` 必须通过与 `qa.yml` 同口径的深度校验：DOS `MZ` 头 + `PE\0\0` 签名 + `i386 (0x014C)` 机器类型 + `PE32 (0x010B)` 可选头 + 非空 `.NET CLR` 运行时目录（RVA > 0 且大小 ≥ `0x48`）。仅匹配前 2 字节 `MZ` 不足以证明其可被加载，校验失败即按编译失败处理并删除产物。
 
 ### 4.2 Wine / Proton 跨位数 COM 编组缺陷（5003 错误根因与无侵入修复）
 
