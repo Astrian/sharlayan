@@ -1274,7 +1274,17 @@ COMPAT="${{STEAM_COMPAT_DATA_PATH}}/pfx/drive_c/FF14Compat"
 
 if [[ "$TARGET" == *"csc.exe"* ]]; then
     echo "CSC_INVOKED=1" >> "{audit}"
-    {{ printf 'MZ'; head -c 640 /dev/zero; }} > "${{COMPAT}}/SdoComBridge.exe"
+    EXE="${{COMPAT}}/SdoComBridge.exe"
+    # Emit a synthetic i386 PE32 assembly with a non-empty CLR directory so the host's deep
+    # `is_valid_pe_executable` check (mirroring qa.yml) accepts the fresh csc.exe output.
+    head -c 512 /dev/zero > "$EXE"
+    printf 'MZ'                      | dd of="$EXE" bs=1 seek=0   conv=notrunc 2>/dev/null
+    printf '\200\000\000\000'        | dd of="$EXE" bs=1 seek=60  conv=notrunc 2>/dev/null
+    printf 'PE\0\0'                  | dd of="$EXE" bs=1 seek=128 conv=notrunc 2>/dev/null
+    printf '\114\001'                | dd of="$EXE" bs=1 seek=132 conv=notrunc 2>/dev/null
+    printf '\013\001'                | dd of="$EXE" bs=1 seek=152 conv=notrunc 2>/dev/null
+    printf '\000\040\000\000'        | dd of="$EXE" bs=1 seek=360 conv=notrunc 2>/dev/null
+    printf '\110\000\000\000'        | dd of="$EXE" bs=1 seek=364 conv=notrunc 2>/dev/null
     exit 0
 fi
 
