@@ -2977,7 +2977,8 @@ mod tests {
         assert!(TcpStream::connect(("127.0.0.1", short_port)).is_err());
 
         // 2. Full negative matrix: Host/Origin/CSRF, 403 pre-handshake, 403 pre-SAS, 400 bad tag,
-        //    400 AEAD replay, and 410 post-completion
+        //    and 400 AEAD replay. (410 post-completion is asserted separately by
+        //    `returns_410_gone_for_action_after_session_completion`.)
         let session = EphemeralLanAuthV2Session::start(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             "127.0.0.1",
@@ -3173,11 +3174,11 @@ mod tests {
     }
 
     #[test]
-    fn times_out_idle_slowloris_connections_and_recovers_all_slots() {
+    fn saturates_connection_slots_with_503_then_times_out_slowloris_with_408_and_recovers() {
         let sess = EphemeralLanAuthV2Session::start(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             "127.0.0.1",
-            Duration::from_secs(12),
+            Duration::from_secs(20),
             MockFiveStepBackend,
             None,
             |_| {},
@@ -3186,25 +3187,55 @@ mod tests {
         let port = sess.ticket().listen_port;
         let tok = sess.ticket().pair_token.clone();
 
-        // Open 4 half-open Slowloris connections that send partial headers without `\r\n\r\n`
+        // Open `MAX_CONCURRENT_LAN_CONNS + 1` half-open Slowloris connections that send partial
+        // headers without `\r\n\r\n`. Each accepted socket holds one slot until HTTP_REQUEST_DEADLINE,
+        // so every connection past the cap must be refused with 503 immediately.
         let mut slow_conns = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..=MAX_CONCURRENT_LAN_CONNS {
             let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
             c.write_all(b"GET /pair/slow HTTP/1.1\r\nHost: localhost")
                 .unwrap();
             slow_conns.push(c);
         }
 
-        // Wait for HTTP_REQUEST_DEADLINE (5s) + margin: every half-open socket must receive 408 and close!
+        // Wait for HTTP_REQUEST_DEADLINE (5s) + margin while collecting the immediate 503: exactly
+        // one socket is refused, every other socket receives 408 and closes!
+        let mut refused = 0;
+        let mut timed_out = 0;
         for mut c in slow_conns {
-            c.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            // A 503 slot closes with the partial request still unread, so the kernel may deliver an
+            // RST after the response bytes; treat it as a completed response.
             let mut resp = String::new();
-            c.read_to_string(&mut resp).unwrap();
-            assert!(
-                resp.starts_with("HTTP/1.1 408"),
-                "expected 408 timeout on slowloris socket, got: {resp}"
-            );
+            let mut chunk = [0u8; 4096];
+            loop {
+                match c.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => resp.push_str(&String::from_utf8_lossy(&chunk[..n])),
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                    Err(e) => panic!("failed reading saturated connection: {e}"),
+                }
+            }
+            if resp.starts_with("HTTP/1.1 503") {
+                assert!(
+                    resp.contains("Too Many Concurrent Connections"),
+                    "unexpected 503 body: {resp}"
+                );
+                refused += 1;
+            } else if resp.starts_with("HTTP/1.1 408") {
+                timed_out += 1;
+            } else {
+                panic!("expected 503 or 408 on saturated slot, got: {resp}");
+            }
         }
+        assert_eq!(
+            refused, 1,
+            "expected exactly one 503 past {MAX_CONCURRENT_LAN_CONNS} slots"
+        );
+        assert_eq!(
+            timed_out, MAX_CONCURRENT_LAN_CONNS,
+            "expected every occupied slot to time out with 408"
+        );
 
         // Legitimate client request immediately succeeds afterward
         let mut ok_conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -3217,5 +3248,70 @@ mod tests {
         ok_conn.read_to_string(&mut ok_resp).unwrap();
         assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
         sess.cancel();
+    }
+
+    #[test]
+    fn returns_410_gone_for_action_after_session_completion() {
+        // The listener is torn down once a session authenticates, so the documented 410 path is
+        // reached by a connection that was already accepted while the final action was in flight.
+        // Drive the production handler with an already-completed lock state over a real TCP socket
+        // to assert the exact HTTP contract.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+
+        let token = "0123456789abcdef0123456789abcdef";
+        let frame = serde_json::to_vec(&V2CipherFrame {
+            nonce: B64URL_NOPAD.encode([7u8; 12]),
+            ciphertext: B64URL_NOPAD.encode([9u8; 48]),
+        })
+        .unwrap();
+        let request = format!(
+            "POST /pair/{token}/api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            frame.len()
+        );
+        client.write_all(request.as_bytes()).unwrap();
+        client.write_all(&frame).unwrap();
+
+        let authority =
+            AllowedHttpAuthority::new(IpAddr::V4(Ipv4Addr::LOCALHOST), "127.0.0.1", port);
+        let hs_lock = Mutex::new(Some(HandshakeLockState {
+            client_public_bytes: [0x42u8; 32],
+            session_key: [0x24u8; 32],
+            sas_code: "1234".into(),
+            sas_confirmed: true,
+            completed: true,
+            seen_nonces: HashSet::new(),
+        }));
+        let action_gate = Mutex::new(());
+        let server_secret = StaticSecret::from([0x11u8; 32]);
+        let server_pub_bytes = *PublicKey::from(&server_secret).as_bytes();
+
+        let finished = handle_v2_http_conn(
+            &mut server,
+            &authority,
+            token,
+            &server_secret,
+            &server_pub_bytes,
+            "spk_b64",
+            "bh_b64",
+            30,
+            None,
+            &hs_lock,
+            &action_gate,
+            &MockFiveStepBackend,
+            &|_| {},
+        );
+        assert!(finished.is_none(), "completed session must not emit output");
+
+        drop(server);
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 410 Gone"),
+            "expected 410 Gone after completion, got: {resp}"
+        );
+        assert!(resp.contains("session already completed"));
     }
 }
