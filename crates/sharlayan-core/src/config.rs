@@ -322,6 +322,20 @@ impl SavedAuthSession {
 
     pub fn clear_private(path: &Path) -> Result<(), String> {
         if path.exists() {
+            // Zero-fill the on-disk copy before unlinking so a deleted persistent TGT cannot be
+            // recovered by forensic undelete, matching the ephemeral handoff `shred_and_unlink`
+            // contract. The overwrite is best-effort (an unwritable file is still unlinked);
+            // removal remains the operation callers observe.
+            if let Ok(meta) = fs::metadata(path) {
+                let len = meta.len();
+                if len > 0 && len <= 64 * 1024 {
+                    if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+                        let zeros = vec![0u8; len as usize];
+                        let _ = f.write_all(&zeros);
+                        let _ = f.sync_all();
+                    }
+                }
+            }
             fs::remove_file(path).map_err(|e| format!("failed to remove session file: {e}"))?;
         }
         Ok(())
@@ -356,6 +370,44 @@ mod tests {
         assert_eq!(loaded.account_masked, "138****000");
         SavedAuthSession::clear_private(&tmp).unwrap();
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn clear_private_zero_fills_the_inode_before_unlinking() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = PathBuf::from("/tmp/sharlayan-session-shred-unit-test.json");
+        let alias = PathBuf::from("/tmp/sharlayan-session-shred-unit-test.alias");
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&alias);
+
+        let sess = SavedAuthSession {
+            tgt: "SHRED_ME_TGT_SENTINEL".into(),
+            auto_login_session_key: "SHRED_ME_AUTO_SENTINEL".into(),
+            guid: "0123456789abcdef".into(),
+            account_masked: "138****000".into(),
+            updated_unix_sec: 1700000000,
+        };
+        sess.save_private(&tmp).unwrap();
+        let len = fs::metadata(&tmp).unwrap().len();
+        // A second hard link models an attacker-held handle to the same inode: `unlink` alone
+        // leaves the plaintext readable through it.
+        fs::hard_link(&tmp, &alias).unwrap();
+        assert_eq!(
+            fs::metadata(&tmp).unwrap().ino(),
+            fs::metadata(&alias).unwrap().ino()
+        );
+
+        SavedAuthSession::clear_private(&tmp).unwrap();
+        assert!(!tmp.exists());
+
+        let survivors = fs::read(&alias).unwrap();
+        assert_eq!(survivors.len(), len as usize);
+        assert!(
+            survivors.iter().all(|&b| b == 0),
+            "persistent session payload survived `clear_private` unlink"
+        );
+        let _ = fs::remove_file(&alias);
     }
 
     #[test]
