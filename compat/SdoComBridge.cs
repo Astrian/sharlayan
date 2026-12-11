@@ -390,7 +390,7 @@ internal static class SdoComBridge
     {
         string handoffPath = null;
         string tlbPath = @"C:\FF14Compat\SdoLoginComServer.tlb";
-        int timeoutSec = 120;
+        int timeoutSec = 60; // Idle timeout after "ready"; keep in sync with PROTOCOL_CN_V3.md §4.1.
 
         for (int i = 0; i < args.Length; i++)
         {

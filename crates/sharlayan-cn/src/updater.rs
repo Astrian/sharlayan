@@ -1489,7 +1489,7 @@ pub fn evaluate_dual_disk_update_space_precheck_for_preference(
             {
                 if storage_kind == StorageKind::RemovableFlash {
                     return Err(format!(
-                        "内置 SSD 暂存空间不足：待下载补丁包总计 {}（需至少保留 1 GB 安全余量），当前内置缓存盘仅剩 {}。请前往「偏好设置 → 网络与更新」将「整理方案」切换为「{faster_label}」后重试。",
+                        "内置 SSD 暂存空间不足：待下载补丁包总计 {}（需额外保留安全余量），当前内置缓存盘仅剩 {}。请前往「偏好设置 → 网络与更新」将「整理方案」切换为「{faster_label}」后重试。",
                         format_free_space_gb(remaining_staging_bytes),
                         format_free_space_gb(staging_free)
                     ));
