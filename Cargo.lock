@@ -3454,6 +3454,7 @@ dependencies = [
  "sharlayan-cn",
  "sharlayan-core",
  "sharlayan-lan-auth",
+ "ttf-parser 0.21.1",
  "ureq",
  "zeroize",
 ]

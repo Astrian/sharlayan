@@ -28,3 +28,7 @@ sha2.workspace = true
 ureq.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+# Reads the bundled font subsets' `cmap` only; keeps glyph-coverage assertions dependency-light.
+ttf-parser = "0.21"
+

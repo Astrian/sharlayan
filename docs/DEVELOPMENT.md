@@ -53,7 +53,7 @@ Bazzite 根分区只读且默认未安装 `systemd-devel`（无 `libudev.h`）�
 | `ui/views/login.rs` | 调整《使用前须知》及三模登录页（叨鱼扫码、手机浏览器 4 位 SAS 配对、虚拟键盘向导与底部动态品牌手柄提示栏） | 仅接收只读 Props 并返回 `Element<UiMessage>`，底部按键图标统一从 `ControllerGlyphSet::for_style` 解析 |
 | `ui/views/dashboard.rs` | 调整新闻页（轮播、九宫格快捷链接、双态 `News list` 可滚动列表与八态 `Progress bento`）及 Surge 风格四大区 `110.5 × 57` `World tile` 状态矩阵 | 固定高度卡片内避免过多 `spacing` 挤压末端文本至 `< 15.6px`（会触发 `cosmic-text` 整行剔除）；单行版本号与进度摘要需加 `.wrapping(Wrapping::None)` |
 | `ui/views/preferences.rs` | 调整四分类双栏偏好设置（`游戏与环境`、`网络与更新`、`个性化`、`关于`）、浮动 `Context menu`、5 键随机序列重装弹窗及自定义路径弹窗 | 右侧滚动面板内容宽度固定为 `628px`（左右预留 `FOCUS_OUTLINE_BLEED`）；增删可交互行时同步更新 `pref_item_count_for_category` 与 `app.rs` 中的 `activate_focused_pref_item` |
-| `ui/views/bottom_bar.rs` | 调整悬浮底栏（左侧长按退出电源按钮 + `Important ops tooltip`、中间 `L1/LB`/`R1/RB` 三栏切换、右侧统一 `174 × 60` 主按钮与窄体进度槽） | 新增 `Noto Serif SC Bold` 衬线字形（如 `启动游戏`、`前往登录`、`安装游戏`、`更新可用`、`还没开门`）时，必须同步重生成 `assets/fonts/NotoSerifSC-Bold-Subset.ttf` 静态 `glyf` 子集 |
+| `ui/views/bottom_bar.rs` | 调整悬浮底栏（左侧长按退出电源按钮 + `Important ops tooltip`、中间 `L1/LB`/`R1/RB` 三栏切换、右侧统一 `174 × 60` 主按钮与窄体进度槽） | 新增 `Noto Serif SC Bold` 衬线字形（如 `启动游戏`、`前往登录`、`安装游戏`、`更新可用`、`还没开门`）时，必须同步重生成 `assets/fonts/NotoSerifSC-Bold-Subset.ttf` 静态 `glyf` 子集；`crates/sharlayan-app/tests/font_subsets.rs` 会以 `cmap` 覆盖断言拦截遗漏 |
 | `ui/app.rs` | 编排自适应视口缩放、长按退出 `0.9s` 计时、壁纸切换实时 Mica 重烘焙、存储位置切换/迁移与异步状态机 | **所有同步网络/磁盘调用必须经由 `perform_blocking` 在独立 OS 线程执行**，切勿直接放进 `Task::perform(async move { ... })` 阻塞 `futures-executor` |
 
 ---

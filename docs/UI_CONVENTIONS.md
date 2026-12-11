@@ -125,4 +125,4 @@
    - `Stack::draw` 对第 `0` 层（`children[0]`）**不施加裁剪框**，对 `children[1..]` 按 `stack.bounds()` 施加裁剪。
    - 因此所有卡片外阴影必须放在第 `0` 层的透明容器上；若前景层存在超出卡片右缘的悬挑元素（如新闻选中角标），需将外层 `Stack` 宽度扩充对应的悬挑像素（`400 + 16 = 416px`）。
 3. **新增衬线粗体或斜体中文字符时同步更新静态字体子集**：
-   - 若为底栏主按钮（如 `启动游戏`、`前往登录`、`安装游戏`、`更新可用`、`还没开门`）或标题新增 `FONT_SERIF_BOLD` / `FONT_SANS_ITALIC` 汉字，必须同步重生成 `assets/fonts/NotoSerifSC-Bold-Subset.ttf` 或 `SharlayanSans-Italic-Subset.ttf` 静态 `glyf` 子集，避免回退字体缺字。
+   - 若为底栏主按钮（如 `启动游戏`、`前往登录`、`安装游戏`、`更新可用`、`还没开门`）或标题新增 `FONT_SERIF_BOLD` / `FONT_SANS_ITALIC` 汉字，必须同步重生成 `assets/fonts/NotoSerifSC-Bold-Subset.ttf` 或 `SharlayanSans-Italic-Subset.ttf` 静态 `glyf` 子集，避免回退字体缺字。`crates/sharlayan-app/tests/font_subsets.rs` 已对上述主按钮文案与斜体标语做 `cmap` 覆盖断言，超出断言集的新文案需同步扩展该测试。
