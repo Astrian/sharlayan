@@ -115,6 +115,55 @@ use crate::ui::views::{
 
 const QUIT_HOLD_DURATION: Duration = Duration::from_millis(900);
 
+/// Keystroke coalescing window for `LauncherConfig::save_to` while the speed-limit field is edited.
+///
+/// Writing + `fsync` on every keystroke stalls the UI thread; the pending value is forced out as
+/// soon as editing ends or the window exits, so the last keystroke is never dropped.
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Dirty/deadline state for the debounced config persistence.
+#[derive(Debug, Default)]
+struct ConfigSaveDebounce {
+    dirty: bool,
+    due_at: Option<Instant>,
+}
+
+impl ConfigSaveDebounce {
+    fn mark_dirty(&mut self, now: Instant) {
+        self.dirty = true;
+        self.due_at = Some(now + CONFIG_SAVE_DEBOUNCE);
+    }
+
+    /// Returns `true` exactly once when a pending write has been quiet long enough.
+    fn take_if_due(&mut self, now: Instant) -> bool {
+        if self.dirty && self.due_at.is_some_and(|due| now >= due) {
+            self.clear();
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` exactly once when a write is pending, regardless of the deadline.
+    fn take_pending(&mut self) -> bool {
+        let had_pending = self.dirty;
+        self.clear();
+        had_pending
+    }
+
+    fn clear(&mut self) {
+        self.dirty = false;
+        self.due_at = None;
+    }
+}
+
+/// Result of the off-thread storage scan (`/proc/mounts`, `statvfs`, external volume discovery).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StorageTelemetry {
+    display_label: String,
+    free_space_footer: String,
+    is_sdcard_target: bool,
+}
+
 /// Initial paths & overrides passed into a single GUI window session.
 #[derive(Debug, Clone, Default)]
 pub struct GuiLaunchConfig {
@@ -494,6 +543,7 @@ struct SharlayanGuiApp {
     acknowledgements_modal: bool,
     speed_limit_input: String,
     speed_limit_editing: bool,
+    config_save_debounce: ConfigSaveDebounce,
     storage_display_label: String,
     storage_free_space_footer: String,
     storage_migrating: bool,
@@ -717,8 +767,9 @@ impl SharlayanGuiApp {
             acknowledgements_modal: false,
             speed_limit_input,
             speed_limit_editing: false,
-            storage_display_label: String::new(),
-            storage_free_space_footer: String::new(),
+            config_save_debounce: ConfigSaveDebounce::default(),
+            storage_display_label: "正在检测…".to_string(),
+            storage_free_space_footer: "正在检测可用空间…".to_string(),
             storage_migrating: false,
             migration_rx: None,
             migration_progress: None,
@@ -740,7 +791,7 @@ impl SharlayanGuiApp {
             wallpaper_thumbs: std::array::from_fn(|_| None),
             selected_wallpaper_slot: 0,
         };
-        app.refresh_storage_telemetry();
+        let storage_telemetry_task = app.spawn_storage_telemetry_task();
         app.refresh_steam_shortcut_telemetry();
 
         let auto_check_on_boot = app.launcher_cfg.auto_check_launcher_update;
@@ -753,6 +804,7 @@ impl SharlayanGuiApp {
                 initial_viewport,
             ),
             spawn_bootstrap_task(client_root.filter(|p| is_valid_cn_client_root(p))),
+            storage_telemetry_task,
         ];
         if auto_check_on_boot {
             app.self_update_checking = true;
@@ -814,14 +866,27 @@ impl SharlayanGuiApp {
             .unwrap_or_else(default_home_game_bin_path)
     }
 
-    fn refresh_storage_telemetry(&mut self) {
+    /// Spawns the `/proc/mounts` + `statvfs` + external volume scan on a dedicated OS thread so the
+    /// first frame never waits for disk probing.
+    fn spawn_storage_telemetry_task(&self) -> Task<UiMessage> {
         let target = self.effective_storage_path();
+        perform_blocking(
+            move || Self::compute_storage_telemetry(&target),
+            |telemetry| UiMessage::StorageTelemetryLoaded {
+                display_label: telemetry.display_label,
+                free_space_footer: telemetry.free_space_footer,
+                is_sdcard_target: telemetry.is_sdcard_target,
+            },
+        )
+    }
+
+    fn compute_storage_telemetry(target: &Path) -> StorageTelemetry {
         let home_default = default_home_game_bin_path();
 
-        let target_canon = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let target_canon = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
         let home_canon = fs::canonicalize(&home_default).unwrap_or_else(|_| home_default.clone());
 
-        self.storage_display_label = if target_canon == home_canon {
+        let display_label = if target_canon == home_canon {
             "用户目录".to_string()
         } else if let Some((ext_label, _)) =
             discover_external_cn_game_dirs().into_iter().find(|(_, p)| {
@@ -839,14 +904,36 @@ impl SharlayanGuiApp {
             "自定义".to_string()
         };
 
-        self.is_sdcard_target = detect_storage_kind(&target) == StorageKind::RemovableFlash;
-        self.storage_free_space_footer = match statvfs_free_bytes(&target) {
+        let is_sdcard_target = detect_storage_kind(target) == StorageKind::RemovableFlash;
+        let free_space_footer = match statvfs_free_bytes(target) {
             Some(free) => format!(
                 "目前选择的位置有约 {} 的剩余空间。",
                 format_free_space_gb(free)
             ),
             None => "目前选择的位置将在首次写入时自动创建目录。".to_string(),
         };
+
+        StorageTelemetry {
+            display_label,
+            free_space_footer,
+            is_sdcard_target,
+        }
+    }
+
+    fn save_config_debounced(&mut self) {
+        self.config_save_debounce.mark_dirty(Instant::now());
+    }
+
+    fn flush_config_save_if_due(&mut self, now: Instant) {
+        if self.config_save_debounce.take_if_due(now) {
+            self.save_config();
+        }
+    }
+
+    fn flush_pending_config_save(&mut self) {
+        if self.config_save_debounce.take_pending() {
+            self.save_config();
+        }
     }
 
     fn refresh_local_version_labels(&mut self) {
@@ -1794,7 +1881,7 @@ impl SharlayanGuiApp {
         self.client_root = Some(target_root.clone());
         self.launcher_cfg.game_root_path = Some(target_root.clone());
         self.save_config();
-        self.refresh_storage_telemetry();
+        let telemetry_task = self.spawn_storage_telemetry_task();
         self.refresh_local_version_labels();
 
         if is_valid_cn_client_root(&target_root) {
@@ -1805,7 +1892,7 @@ impl SharlayanGuiApp {
             self.action_state = BottomActionState::CheckingVersion;
             self.progress_bento = ProgressBentoState::Hidden;
             self.sanitize_dashboard_focus();
-            spawn_bootstrap_task(Some(target_root))
+            Task::batch([telemetry_task, spawn_bootstrap_task(Some(target_root))])
         } else {
             self.verify_banner = format!(
                 "已将安装目标设为 {}，可返回新闻页安装游戏。",
@@ -1814,7 +1901,7 @@ impl SharlayanGuiApp {
             self.action_state = BottomActionState::AwaitInstall;
             self.progress_bento = ProgressBentoState::AwaitDownload;
             self.sanitize_dashboard_focus();
-            Task::none()
+            telemetry_task
         }
     }
 
@@ -1963,13 +2050,13 @@ impl SharlayanGuiApp {
                     .to_string();
         }
 
-        self.refresh_storage_telemetry();
+        let telemetry_task = self.spawn_storage_telemetry_task();
         self.refresh_local_version_labels();
         self.pending_update_plan = None;
         self.action_state = BottomActionState::AwaitInstall;
         self.progress_bento = ProgressBentoState::AwaitDownload;
         self.sanitize_dashboard_focus();
-        Task::none()
+        telemetry_task
     }
 
     fn subscription(&self) -> Subscription<UiMessage> {
@@ -1990,9 +2077,31 @@ impl SharlayanGuiApp {
     }
 
     fn update(&mut self, msg: UiMessage) -> Task<UiMessage> {
+        // Leaving the speed-limit field (blur, Escape, tab switch, overlay open) must persist the
+        // last typed value immediately instead of waiting for the debounce deadline.
+        let was_speed_limit_editing = self.speed_limit_editing;
+        let task = self.update_inner(msg);
+        if was_speed_limit_editing && !self.speed_limit_editing {
+            self.flush_pending_config_save();
+        }
+        task
+    }
+
+    fn update_inner(&mut self, msg: UiMessage) -> Task<UiMessage> {
         match msg {
             UiMessage::Tick80ms => self.on_tick_80ms(),
             UiMessage::SwallowModalClick => Task::none(),
+            UiMessage::StorageTelemetryLoaded {
+                display_label,
+                free_space_footer,
+                is_sdcard_target,
+            } => {
+                self.storage_display_label = display_label;
+                self.storage_free_space_footer = free_space_footer;
+                self.is_sdcard_target = is_sdcard_target;
+                self.sanitize_dashboard_focus();
+                Task::none()
+            }
             UiMessage::BackgroundWorkerAborted(reason) => {
                 self.self_update_checking = false;
                 self.steam_shortcut_busy = false;
@@ -2529,7 +2638,7 @@ impl SharlayanGuiApp {
                 self.launcher_cfg.download_speed_limit_kbps = parsed;
                 self.download_control.set_speed_limit_kbps(parsed);
                 self.consecutive_input_lefts = 0;
-                self.save_config();
+                self.save_config_debounced();
                 Task::none()
             }
             UiMessage::FocusSpeedLimitInput => {
@@ -2682,6 +2791,7 @@ impl SharlayanGuiApp {
                 self.self_update_progress = None;
                 match res {
                     Ok(exec_path) => {
+                        self.flush_pending_config_save();
                         self.stop_lan_session();
                         self.cancel_local_push_if_any();
                         if let Ok(mut guard) = self.decision_sink.lock() {
@@ -3150,6 +3260,7 @@ impl SharlayanGuiApp {
                 self.download_control.set_paused(false);
                 let was_install = self.patch_is_install;
                 self.patch_is_install = false;
+                let mut telemetry_task = Task::none();
                 match res {
                     Ok((disp, v3)) => {
                         self.pending_update_plan = None;
@@ -3157,7 +3268,7 @@ impl SharlayanGuiApp {
                         self.version_label = format!("{disp} ({v3})");
                         self.action_state = BottomActionState::Ready;
                         self.progress_bento = ProgressBentoState::Hidden;
-                        self.refresh_storage_telemetry();
+                        telemetry_task = self.spawn_storage_telemetry_task();
                         if self.screen == ScreenMode::Dashboard && self.can_launch_or_login() {
                             self.focus = FocusId::BottomStartGame;
                         }
@@ -3181,7 +3292,7 @@ impl SharlayanGuiApp {
                     }
                 }
                 self.sanitize_dashboard_focus();
-                Task::none()
+                telemetry_task
             }
             UiMessage::VerifyFinished(res) => {
                 self.verify_running = false;
@@ -3199,6 +3310,7 @@ impl SharlayanGuiApp {
             }
             UiMessage::MintTicketAndExitFinished(res) => match res {
                 Ok((ticket, refreshed_session)) => {
+                    self.flush_pending_config_save();
                     if let Some(ref sp) = self.session_path {
                         let _ = refreshed_session.save_private(sp);
                     }
@@ -3247,6 +3359,7 @@ impl SharlayanGuiApp {
     fn on_tick_80ms(&mut self) -> Task<UiMessage> {
         let mut tasks = Vec::new();
         let now = Instant::now();
+        self.flush_config_save_if_due(now);
 
         // 0. Check press-and-hold Quit Launcher timer (`900ms`), strictly locked during critical tasks & overlays
         let on_dashboard = self.screen == ScreenMode::Dashboard;
@@ -3259,6 +3372,7 @@ impl SharlayanGuiApp {
             has_overlay,
             has_critical,
         ) {
+            self.flush_pending_config_save();
             self.stop_lan_session();
             self.cancel_local_push_if_any();
             if let Ok(mut guard) = self.decision_sink.lock() {
@@ -5494,6 +5608,35 @@ fn reconcile_routes_one_way_maintenance(
 mod tests {
     use super::*;
     use sharlayan_cn::news::SECONDARY_PORTAL_LINKS;
+
+    #[test]
+    fn config_save_debounce_coalesces_keystrokes_and_preserves_final_value() {
+        let t0 = Instant::now();
+        let mut debounce = ConfigSaveDebounce::default();
+
+        debounce.mark_dirty(t0);
+        assert!(debounce.dirty);
+        assert!(
+            !debounce.take_if_due(t0),
+            "a fresh keystroke must not trigger an immediate fsync"
+        );
+
+        // Later keystrokes push the deadline out instead of accumulating writes.
+        let t1 = t0 + CONFIG_SAVE_DEBOUNCE / 2;
+        debounce.mark_dirty(t1);
+        assert!(!debounce.take_if_due(t1 + CONFIG_SAVE_DEBOUNCE / 2));
+        assert!(debounce.take_if_due(t1 + CONFIG_SAVE_DEBOUNCE));
+        assert!(
+            !debounce.take_if_due(t1 + CONFIG_SAVE_DEBOUNCE),
+            "a flushed pending value must not be written twice"
+        );
+
+        // Blur / tab switch / exit force the last value out even before the deadline.
+        let t2 = t1 + Duration::from_secs(1);
+        debounce.mark_dirty(t2);
+        assert!(debounce.take_pending());
+        assert!(!debounce.take_pending());
+    }
 
     #[test]
     fn computes_dc_overall_indicator_green_yellow_red() {
