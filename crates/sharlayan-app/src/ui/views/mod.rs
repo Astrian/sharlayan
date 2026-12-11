@@ -391,6 +391,11 @@ pub enum UiMessage {
     ToggleAutoCheckLauncherUpdate,
 
     // --- Background Async Completions ---
+    StorageTelemetryLoaded {
+        display_label: String,
+        free_space_footer: String,
+        is_sdcard_target: bool,
+    },
     SteamShortcutInstallFinished(Result<String, String>),
     LauncherUpdateChecked {
         res: Result<crate::self_update::UpdateCheckOutcome, String>,
