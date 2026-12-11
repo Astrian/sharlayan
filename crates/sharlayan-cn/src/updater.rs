@@ -4364,7 +4364,16 @@ mod tests {
                             .and_then(|l| l.split_whitespace().nth(1))
                             .unwrap_or("/");
                         let clean_path = raw_path.split('?').next().unwrap_or(raw_path);
-                        if let Some(body) = routes.get(clean_path) {
+                        // Type-2 CDN signing prepends `/<md5>/<hex_ts>` to the path; the mock
+                        // serves the unsigned tail after stripping those two segments.
+                        let signed_tail = clean_path
+                            .splitn(4, '/')
+                            .nth(3)
+                            .map(|tail| format!("/{tail}"));
+                        let body = routes
+                            .get(clean_path)
+                            .or_else(|| signed_tail.as_ref().and_then(|k| routes.get(k)));
+                        if let Some(body) = body {
                             let hdr = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
@@ -4409,7 +4418,8 @@ mod tests {
 
         let policy = IoSchedulePolicy::from_storage_kind(StorageKind::NvmeSsd, &client_root, 4);
         let ctl = DownloadControl::default();
-        let test_signer = CdnAuthSigner::new_for_testing(0, "", "");
+        let test_signer =
+            CdnAuthSigner::new_for_testing(2, "0123456789abcdefFEDCBA9876543210", "");
         let mut v_idx = VerifyIndex::default();
         let mut noop_log = |_: &str| {};
         let err = execute_cn_update_plan_with_signer(
