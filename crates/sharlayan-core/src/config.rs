@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -273,9 +273,19 @@ impl SavedAuthSession {
         env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/sharlayan/session-cn.json"))
     }
 
+    /// Loads a persisted session, failing closed when the file is accessible to anyone but its owner.
+    ///
+    /// A file with any group/other permission bit set (`0644`, `0640`, `0604`, ...) is rejected
+    /// before it is read, and the caller treats it as "no saved session" and falls back to
+    /// interactive login. The plaintext JSON buffer is held in [`Zeroizing`] so credentials do not
+    /// outlive the deserialization step.
     pub fn load_private(path: &Path) -> Option<Self> {
-        let raw = fs::read_to_string(path).ok()?;
-        let parsed: Self = serde_json::from_str(&raw).ok()?;
+        let meta = fs::metadata(path).ok()?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+        let raw = Zeroizing::new(fs::read_to_string(path).ok()?);
+        let parsed: Self = serde_json::from_str(raw.as_str()).ok()?;
         if parsed.tgt.is_empty() && parsed.auto_login_session_key.is_empty() {
             return None;
         }
@@ -356,6 +366,41 @@ mod tests {
         assert_eq!(loaded.account_masked, "138****000");
         SavedAuthSession::clear_private(&tmp).unwrap();
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn load_private_rejects_group_or_world_accessible_session_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sharlayan-session-perm-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let sess = SavedAuthSession {
+            tgt: "DUMMY_TGT_PERM_TEST".into(),
+            auto_login_session_key: "DUMMY_AUTO_KEY_PERM_TEST".into(),
+            guid: "0123456789abcdef".into(),
+            account_masked: "138****000".into(),
+            updated_unix_sec: 1700000000,
+        };
+        sess.save_private(&tmp).unwrap();
+
+        for insecure_mode in [0o644, 0o640, 0o604] {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(insecure_mode)).unwrap();
+            assert!(
+                SavedAuthSession::load_private(&tmp).is_none(),
+                "mode {insecure_mode:o} must be rejected"
+            );
+        }
+        assert!(
+            tmp.exists(),
+            "rejecting an insecure session file must not delete it"
+        );
+
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = SavedAuthSession::load_private(&tmp).unwrap();
+        assert_eq!(loaded.account_masked, "138****000");
+        SavedAuthSession::clear_private(&tmp).unwrap();
     }
 
     #[test]
