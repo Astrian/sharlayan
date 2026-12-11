@@ -27,10 +27,11 @@ use serde::Deserialize;
 use sharlayan_core::config::AssetMergePreference;
 use sharlayan_core::md5::Md5Hasher;
 use sharlayan_core::patch::{
-    apply_xdelta3_auto_with_fallback, apply_xdelta3_file_1read3compute_with_hook,
-    create_exclusive_patch_temp_file, recover_all_pending_inplace_journals, sync_parent_dir,
-    write_verified_new_file_with_hook, AutoMergeOutcome, DEFAULT_INPLACE_MEMORY_CAP_BYTES,
-    InPlaceMemoryBudget, InPlaceMergeLimits,
+    apply_xdelta3_auto_with_fallback, apply_xdelta3_file_1read3compute_relay_with_hook,
+    apply_xdelta3_file_1read3compute_with_hook, create_exclusive_patch_temp_file,
+    recover_all_pending_inplace_journals, sync_parent_dir, write_verified_new_file_with_hook,
+    AutoMergeOutcome, DEFAULT_INPLACE_MEMORY_CAP_BYTES, InPlaceMemoryBudget, InPlaceMergeLimits,
+    RELAY_MERGED_SUFFIX,
 };
 use sharlayan_core::region::RegionProvider;
 use sharlayan_core::storage::{
@@ -1049,6 +1050,11 @@ where
         )
     })?;
 
+    // Invariant ③-adjacent staging hygiene: reclaim `.merged` relay files orphaned by a
+    // previously crashed run BEFORE this update's peak staging math begins (the in-place
+    // journal rollback above already ran first, preserving the fixed recovery order).
+    sweep_stale_relay_staging_files(&policy.staging_dir);
+
     let auth_msg = "正在获取盛趣版本中心 CDN 鉴权参数 (v3ctrl.xml)...";
     on_progress(auth_msg);
     on_stage(PatchStageProgress::Preparing {
@@ -1547,6 +1553,85 @@ pub fn evaluate_dual_disk_update_space_precheck_for_preference(
     }
 
     Ok(warning)
+}
+
+/// Minimum free space the internal-SSD staging disk must retain above the single-file relay peak
+/// before `Better` (`注重质量`) may relay a merged `.dat` through it. When
+/// `ssd_free < expected_size + 2 GiB` (e.g. a 64 GB Steam Deck), the updater silently falls back
+/// to the legacy same-disk `.sharlayan.tmp` flow.
+pub const BETTER_RELAY_SSD_MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Pure eligibility core for the one-way internal-SSD relay (unit-tested at its boundaries):
+/// `Better` + `RemovableFlash` target + staging on a separate disk + enough free space.
+pub fn better_relay_eligible(
+    merge_preference: AssetMergePreference,
+    storage_kind: StorageKind,
+    staging_separate_from_target: bool,
+    ssd_free_bytes: u64,
+    expected_size: u64,
+) -> bool {
+    matches!(merge_preference, AssetMergePreference::Better)
+        && storage_kind == StorageKind::RemovableFlash
+        && staging_separate_from_target
+        && ssd_free_bytes >= expected_size.saturating_add(BETTER_RELAY_SSD_MIN_FREE_BYTES)
+}
+
+/// Resolves the internal-SSD relay directory for one `Better` delta merge on MicroSD, or `None`
+/// to keep the legacy same-disk `.sharlayan.tmp` flow (wrong medium/preference, staging not on a
+/// separate disk, `statvfs` failure, or `ssd_free < expected_size + 2 GiB`).
+///
+/// The per-file `expected_size` is the origin `.dat` size, matching the spec's `1× 单文件体积`
+/// peak (largest `.dat` ≈ 13 GiB).
+pub fn better_ssd_relay_dir(
+    policy: &IoSchedulePolicy,
+    client_root: &Path,
+    target_file: &Path,
+    expected_size: u64,
+) -> Option<PathBuf> {
+    if !matches!(policy.merge_preference, AssetMergePreference::Better)
+        || policy.storage_kind != StorageKind::RemovableFlash
+    {
+        return None;
+    }
+    let (ssd_free, ssd_fsid) = statvfs_free_and_fsid(&policy.staging_dir)?;
+    let (_, target_fsid) = statvfs_free_and_fsid(target_file)?;
+    let staging_separate = if ssd_fsid != 0 && target_fsid != 0 {
+        ssd_fsid != target_fsid
+    } else {
+        !policy.staging_dir.starts_with(client_root)
+    };
+    better_relay_eligible(
+        policy.merge_preference,
+        policy.storage_kind,
+        staging_separate,
+        ssd_free,
+        expected_size,
+    )
+    .then(|| policy.staging_dir.clone())
+}
+
+/// Removes stale one-way relay staging files (`*.merged`, named by
+/// `sharlayan_core::patch::create_exclusive_temp_file_in`) left behind by a crashed run so
+/// internal-SSD space is reclaimed before the next update. Staged `.zip` / `.part` files are
+/// never touched. Returns the number of relay files removed.
+pub fn sweep_stale_relay_staging_files(staging_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return 0;
+    };
+    let mut swept = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && entry
+                .file_name()
+                .as_encoded_bytes()
+                .ends_with(RELAY_MERGED_SUFFIX.as_bytes())
+            && fs::remove_file(&path).is_ok()
+        {
+            swept += 1;
+        }
+    }
+    swept
 }
 
 fn scan_local_game_tree_footprint(client_root: &Path) -> (u64, u64) {
@@ -2319,24 +2404,40 @@ fn execute_single_target_bucket(
                         exp_delta_md5.clone(),
                         target_rel,
                     );
-                    apply_xdelta3_file_1read3compute_with_hook(
-                        &target_full,
-                        checked_delta,
-                        &target_full,
-                        Some(exp_orig_md5.as_str()),
-                        Some(exp_res_md5.as_str()),
-                        policy.stream_buffer_bytes,
-                        |cur_orig_bytes| {
-                            if let Some(st) = tracker.update_progress(
-                                worker_slot,
-                                cur_orig_bytes.min(weight),
-                                None,
-                            ) {
-                                let _ = ui_tx.send(WorkerUiEvent::Stage(st));
-                            }
-                        },
-                    )
-                    .map(|stats| AutoMergeOutcome::AtomicCow {
+                    let mut on_cursor = |cur_orig_bytes: u64| {
+                        if let Some(st) =
+                            tracker.update_progress(worker_slot, cur_orig_bytes.min(weight), None)
+                        {
+                            let _ = ui_tx.send(WorkerUiEvent::Stage(st));
+                        }
+                    };
+                    let relay_dir = better_ssd_relay_dir(policy, client_root, &target_full, weight);
+                    let apply_res = if let Some(relay_dir) = &relay_dir {
+                        let _ = ui_tx.send(WorkerUiEvent::Log(format!(
+                            "    ⇄ 单向 SSD 中转（阶段A 读 SD 写 SSD / 阶段B 写 SD）: {target_rel}"
+                        )));
+                        apply_xdelta3_file_1read3compute_relay_with_hook(
+                            &target_full,
+                            checked_delta,
+                            &target_full,
+                            relay_dir,
+                            Some(exp_orig_md5.as_str()),
+                            Some(exp_res_md5.as_str()),
+                            policy.stream_buffer_bytes,
+                            &mut on_cursor,
+                        )
+                    } else {
+                        apply_xdelta3_file_1read3compute_with_hook(
+                            &target_full,
+                            checked_delta,
+                            &target_full,
+                            Some(exp_orig_md5.as_str()),
+                            Some(exp_res_md5.as_str()),
+                            policy.stream_buffer_bytes,
+                            &mut on_cursor,
+                        )
+                    };
+                    apply_res.map(|stats| AutoMergeOutcome::AtomicCow {
                         stats,
                         fallback_reason: None,
                     })
@@ -4846,5 +4947,119 @@ mod tests {
         )
         .expect_err("Faster mode must still reject dangerously full <1 GiB target disk");
         assert!(err_faster_low.contains("「注重效率」方案原地合并与回滚日志至少需要"));
+    }
+
+    #[test]
+    fn better_relay_eligibility_enforces_medium_preference_and_ssd_space_boundary() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let expected_size = 4 * GIB;
+
+        // Space boundary: exactly `expected + 2 GiB` relays; one byte less silently falls back
+        // to the same-disk `.sharlayan.tmp` flow (spec: `ssd_free < expected_size + 2 GiB`).
+        assert!(better_relay_eligible(
+            AssetMergePreference::Better,
+            StorageKind::RemovableFlash,
+            true,
+            expected_size + 2 * GIB,
+            expected_size,
+        ));
+        assert!(!better_relay_eligible(
+            AssetMergePreference::Better,
+            StorageKind::RemovableFlash,
+            true,
+            expected_size + 2 * GIB - 1,
+            expected_size,
+        ));
+
+        // Wrong target medium, wrong preference, or same-disk staging never relay.
+        assert!(!better_relay_eligible(
+            AssetMergePreference::Better,
+            StorageKind::NvmeSsd,
+            true,
+            u64::MAX,
+            expected_size,
+        ));
+        assert!(!better_relay_eligible(
+            AssetMergePreference::Faster,
+            StorageKind::RemovableFlash,
+            true,
+            u64::MAX,
+            expected_size,
+        ));
+        assert!(!better_relay_eligible(
+            AssetMergePreference::Better,
+            StorageKind::RemovableFlash,
+            false,
+            u64::MAX,
+            expected_size,
+        ));
+        // Unknown free space (0) fails the `+ 2 GiB` margin even for a 0-byte file.
+        assert!(!better_relay_eligible(
+            AssetMergePreference::Better,
+            StorageKind::RemovableFlash,
+            true,
+            0,
+            0,
+        ));
+    }
+
+    #[test]
+    fn better_ssd_relay_dir_glue_refuses_same_disk_staging_and_non_sd_targets() {
+        let dir = std::env::temp_dir().join(format!("sharlayan-relay-glue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("game_root");
+        fs::create_dir_all(root.join("game")).unwrap();
+        let target = root.join("game/sqpack.dat");
+        fs::write(&target, b"origin").unwrap();
+
+        // Staging shares the target's filesystem -> relay refused (no double write amplification).
+        let mut same_disk = IoSchedulePolicy::from_storage_kind_with_preference(
+            StorageKind::RemovableFlash,
+            &root,
+            4,
+            AssetMergePreference::Better,
+        );
+        same_disk.staging_dir = dir.join("staging_same_disk");
+        assert!(better_ssd_relay_dir(&same_disk, &root, &target, 1024).is_none());
+
+        // `Faster` and internal-SSD targets never relay regardless of staging location.
+        let faster = IoSchedulePolicy::from_storage_kind_with_preference(
+            StorageKind::RemovableFlash,
+            &root,
+            4,
+            AssetMergePreference::Faster,
+        );
+        assert!(better_ssd_relay_dir(&faster, &root, &target, 1024).is_none());
+        let nvme = IoSchedulePolicy::from_storage_kind_with_preference(
+            StorageKind::NvmeSsd,
+            &root,
+            4,
+            AssetMergePreference::Better,
+        );
+        assert!(better_ssd_relay_dir(&nvme, &root, &target, 1024).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_stale_relay_staging_files_removes_only_merged_relay_files() {
+        let dir =
+            std::env::temp_dir().join(format!("sharlayan-relay-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("step00_part000_a.zip"), b"zip").unwrap();
+        fs::write(dir.join(".a.dat.1.2.aaaa.0.sharlayan.part"), b"part").unwrap();
+        let relay_name = format!(".b.dat.1.3.bbbb.0{}", RELAY_MERGED_SUFFIX);
+        fs::write(dir.join(&relay_name), b"merged").unwrap();
+        fs::write(dir.join("keep.merged.bak"), b"not-a-relay").unwrap();
+
+        assert_eq!(sweep_stale_relay_staging_files(&dir), 1);
+        assert!(dir.join("step00_part000_a.zip").exists());
+        assert!(dir.join(".a.dat.1.2.aaaa.0.sharlayan.part").exists());
+        assert!(dir.join("keep.merged.bak").exists());
+        assert!(!dir.join(&relay_name).exists());
+        assert_eq!(sweep_stale_relay_staging_files(&dir.join("missing")), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

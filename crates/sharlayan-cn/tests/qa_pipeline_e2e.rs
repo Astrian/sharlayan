@@ -31,9 +31,9 @@ use sharlayan_cn::typelib::{
     extract_pe_typelib_resource, generate_compat_typelib, patch_msft_typelib,
 };
 use sharlayan_cn::updater::{
-    build_apppc_file_url, build_patch_http_agent, execute_cn_update_plan_with_signer,
-    install_cn_client_from_endpoints, parse_all_files_list, repair_cn_damaged_files_with_signer,
-    DownloadControl, PatchUpdatePlan,
+    better_ssd_relay_dir, build_apppc_file_url, build_patch_http_agent,
+    execute_cn_update_plan_with_signer, install_cn_client_from_endpoints, parse_all_files_list,
+    repair_cn_damaged_files_with_signer, DownloadControl, PatchUpdatePlan,
 };
 use sharlayan_cn::{plan_shortest_patch_chain, CnSdoProvider, PatchEdge, CN_GAME_APP_ID};
 use sharlayan_core::config::SavedAuthSession;
@@ -805,6 +805,11 @@ fn mock_cdn_zero_to_full_install_with_range_resume_and_multi_hop_patch_oracle() 
     )
     .unwrap();
 
+    // Prepare `work_flash_relay`: another pristine V1 copy, hydrated only by the Better one-way
+    // SSD relay run (Phase B2 below), never by the crash-resume flow.
+    let work_flash_relay = base_dir.join("work_flash_relay");
+    copy_dir_all(&work_nvme, &work_flash_relay);
+
     // Run normal multi-hop update on NVMe policy (retrying once across injected `1_2.zip` TCP drop)
     let mut plan_no_backup = plan.clone();
     plan_no_backup.backup_base_url.clear();
@@ -882,6 +887,82 @@ fn mock_cdn_zero_to_full_install_with_range_resume_and_multi_hop_patch_oracle() 
         "SD direct-write staging directory must have zero leftover .zip/.part files after hydration!"
     );
     assert_trees_identical_to_oracle(&work_crash_sd, &oracle_v3, "Crash-Recovery SD -> V3");
+
+    // ------------------------------------------------------------------------
+    // Phase B2: Better (`注重质量`) one-way internal-SSD relay on MicroSD (`RemovableFlash`)!
+    // ------------------------------------------------------------------------
+    // Stage downloads + merged relay output on a genuinely separate filesystem (`/dev/shm`
+    // tmpfs); when unavailable, fall back to a same-fs staging dir where the resolver correctly
+    // refuses to relay — the log assertion stays self-consistent on any host.
+    let mut relay_staging =
+        PathBuf::from("/dev/shm").join(format!("sharlayan-qa-relay-{}", std::process::id()));
+    if !Path::new("/dev/shm").is_dir() {
+        relay_staging = base_dir.join("relay_staging");
+    }
+    let _ = fs::remove_dir_all(&relay_staging);
+    let mut flash_policy = IoSchedulePolicy::from_storage_kind_with_preference(
+        StorageKind::RemovableFlash,
+        &work_flash_relay,
+        4,
+        sharlayan_core::config::AssetMergePreference::Better,
+    );
+    flash_policy.staging_dir = relay_staging.clone();
+
+    // Precompute the resolver's decision with the exact inputs the updater uses mid-run.
+    let probe_target = work_flash_relay.join("game/sqpack/ffxiv/0a0000.win32.dat0");
+    let expect_relay = better_ssd_relay_dir(
+        &flash_policy,
+        &work_flash_relay,
+        &probe_target,
+        fs::metadata(&probe_target).unwrap().len(),
+    )
+    .is_some();
+
+    let mut flash_logs: Vec<String> = Vec::new();
+    let mut v_idx_flash = VerifyIndex::default();
+    let summaries_flash = execute_cn_update_plan_with_signer(
+        &agent,
+        &work_flash_relay,
+        &plan,
+        &flash_policy,
+        &mut v_idx_flash,
+        &control,
+        Some(&signer),
+        &mut |m| flash_logs.push(m.to_string()),
+        |_| {},
+    )
+    .expect("Better MicroSD one-way SSD relay update must succeed");
+    let relay_log_count = flash_logs
+        .iter()
+        .filter(|l| l.contains("单向 SSD 中转"))
+        .count();
+    println!("Better MicroSD relay e2e: expect_relay={expect_relay}, relay_logs={relay_log_count}");
+    assert_eq!(summaries_flash.len(), plan.steps.len());
+
+    assert_trees_identical_to_oracle(
+        &work_flash_relay,
+        &oracle_v3,
+        "Better MicroSD One-Way SSD Relay -> V3",
+    );
+    assert!(
+        !relay_staging.exists()
+            || fs::read_dir(&relay_staging)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(true),
+        "relay staging must have zero leftover .zip/.part/.merged files after hydration!"
+    );
+    if expect_relay {
+        assert!(
+            relay_log_count >= 1,
+            "resolver decided relay eligibility but update logged no relay hops: {flash_logs:?}"
+        );
+    } else {
+        assert_eq!(
+            relay_log_count, 0,
+            "resolver refused relay but update logged relay hops: {flash_logs:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&relay_staging);
 
     let ver_v3 = CnSdoProvider
         .read_local_version(&work_nvme.join("game"))

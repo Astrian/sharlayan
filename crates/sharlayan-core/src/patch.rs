@@ -8,6 +8,12 @@
 //!                                              ├──► [3] NewMd5Hasher (dedicated thread >= 16 MiB, verifies ResultMD5)
 //!                                              └──► BufWriter(.sharlayan.tmp) ──► fsync ──► atomic rename
 //! ```
+//!
+//! Half-duplex MicroSD `Better` (`注重质量`) one-way relay variant: Phase A streams the same
+//! `OriginMD5` + VCDIFF merge + `ResultMD5` verification while staging the product into an
+//! internal-SSD relay file (`<staging>/<target>.<unique>.merged`, zero writes on the SD card);
+//! Phase B then copies it back beside the target as `.sharlayan.tmp` (zero reads on the SD card),
+//! `fsync`s, atomically renames over the old file, and deletes the relay staging file.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -116,6 +122,7 @@ pub fn apply_xdelta3_file_1read3compute_pipelined<D: Read>(
         old_file_path,
         delta_reader,
         target_file_path,
+        None,
         expected_origin_md5,
         expected_result_md5,
         stream_buffer_bytes,
@@ -138,6 +145,69 @@ pub fn apply_xdelta3_file_1read3compute_with_retention<D: Read, F: FnMut(u64)>(
     expected_result_md5: Option<&str>,
     stream_buffer_bytes: usize,
     retention_bytes: usize,
+    on_origin_cursor: F,
+) -> Result<PatchApplyStats, String> {
+    apply_1read3compute_auto_md5(
+        old_file_path,
+        delta_reader,
+        target_file_path,
+        None,
+        expected_origin_md5,
+        expected_result_md5,
+        stream_buffer_bytes,
+        retention_bytes,
+        on_origin_cursor,
+    )
+}
+
+/// One-way internal-SSD relay variant for half-duplex MicroSD targets (`Better` / `注重质量`):
+///
+/// - **Phase A (SD pure sequential read → NVMe merged write)**: streams `OriginMD5` + VCDIFF
+///   merge + `ResultMD5` exactly like [`apply_xdelta3_file_1read3compute_with_hook`], but stages
+///   the fully verified product into `relay_dir` as `<target>.<unique>.merged` instead of writing
+///   beside the target — the origin disk sees zero writes while it is read.
+/// - **Phase B (SD pure sequential write → same-disk atomic rename)**: after both MD5s pass,
+///   copies the staged bytes back into a fresh exclusive `.sharlayan.tmp` beside
+///   `target_file_path` — the origin file is never reopened — applies the pre-existing
+///   permissions, `fsync`s, atomically renames over the old file, syncs the parent directory,
+///   then deletes the relay staging file.
+///
+/// A Phase A failure removes only the relay file; a Phase B failure removes both the fresh
+/// `.sharlayan.tmp` and the relay file. Either way the old target file stays untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_xdelta3_file_1read3compute_relay_with_hook<D: Read, F: FnMut(u64)>(
+    old_file_path: &Path,
+    delta_reader: D,
+    target_file_path: &Path,
+    relay_dir: &Path,
+    expected_origin_md5: Option<&str>,
+    expected_result_md5: Option<&str>,
+    stream_buffer_bytes: usize,
+    on_origin_cursor: F,
+) -> Result<PatchApplyStats, String> {
+    apply_1read3compute_auto_md5(
+        old_file_path,
+        delta_reader,
+        target_file_path,
+        Some(relay_dir),
+        expected_origin_md5,
+        expected_result_md5,
+        stream_buffer_bytes,
+        SLIDING_RETENTION_BYTES,
+        on_origin_cursor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_1read3compute_auto_md5<D: Read, F: FnMut(u64)>(
+    old_file_path: &Path,
+    delta_reader: D,
+    target_file_path: &Path,
+    relay_dir: Option<&Path>,
+    expected_origin_md5: Option<&str>,
+    expected_result_md5: Option<&str>,
+    stream_buffer_bytes: usize,
+    retention_bytes: usize,
     mut on_origin_cursor: F,
 ) -> Result<PatchApplyStats, String> {
     let use_pipelined_md5 = fs::metadata(old_file_path)
@@ -148,6 +218,7 @@ pub fn apply_xdelta3_file_1read3compute_with_retention<D: Read, F: FnMut(u64)>(
             old_file_path,
             delta_reader,
             target_file_path,
+            relay_dir,
             expected_origin_md5,
             expected_result_md5,
             stream_buffer_bytes,
@@ -161,6 +232,7 @@ pub fn apply_xdelta3_file_1read3compute_with_retention<D: Read, F: FnMut(u64)>(
             old_file_path,
             delta_reader,
             target_file_path,
+            relay_dir,
             expected_origin_md5,
             expected_result_md5,
             stream_buffer_bytes,
@@ -177,6 +249,7 @@ fn apply_xdelta3_file_1read3compute_impl<D: Read, F: FnMut(u64), H1: StreamMd5, 
     old_file_path: &Path,
     delta_reader: D,
     target_file_path: &Path,
+    relay_dir: Option<&Path>,
     expected_origin_md5: Option<&str>,
     expected_result_md5: Option<&str>,
     stream_buffer_bytes: usize,
@@ -194,6 +267,7 @@ fn apply_xdelta3_file_1read3compute_impl<D: Read, F: FnMut(u64), H1: StreamMd5, 
         )
     })?;
     advise_sequential_file(&old_file);
+    let origin_total_bytes = old_file.metadata().map(|m| m.len()).unwrap_or(0);
 
     if let Some(parent) = target_file_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -204,7 +278,18 @@ fn apply_xdelta3_file_1read3compute_impl<D: Read, F: FnMut(u64), H1: StreamMd5, 
     }
 
     let existing_perms = fs::metadata(target_file_path).ok().map(|m| m.permissions());
-    let (tmp_file, tmp_path) = create_exclusive_patch_temp_file(target_file_path)?;
+    let (tmp_file, tmp_path) = match relay_dir {
+        Some(relay_dir) => {
+            fs::create_dir_all(relay_dir).map_err(|e| {
+                format!(
+                    "failed creating relay staging directory {}: {e}",
+                    relay_dir.display()
+                )
+            })?;
+            create_exclusive_temp_file_in(relay_dir, target_file_path, RELAY_MERGED_SUFFIX)?
+        }
+        None => create_exclusive_patch_temp_file(target_file_path)?,
+    };
 
     let outcome = (|| -> Result<PatchApplyStats, String> {
         let mut source = SequentialHashingSource::new(
@@ -249,22 +334,40 @@ fn apply_xdelta3_file_1read3compute_impl<D: Read, F: FnMut(u64), H1: StreamMd5, 
         let inner_file = buf_writer
             .into_inner()
             .map_err(|e| format!("failed flushing staged target {}: {e}", tmp_path.display()))?;
-        if let Some(perms) = existing_perms {
-            let _ = inner_file.set_permissions(perms);
-        }
-        inner_file
-            .sync_all()
-            .map_err(|e| format!("failed fsync on staged target {}: {e}", tmp_path.display()))?;
-        drop(inner_file);
+        match relay_dir {
+            Some(_) => {
+                inner_file.sync_all().map_err(|e| {
+                    format!("failed fsync on staged relay {}: {e}", tmp_path.display())
+                })?;
+                drop(inner_file);
+                commit_relayed_stage(
+                    &tmp_path,
+                    target_file_path,
+                    existing_perms,
+                    buf_cap,
+                    origin_total_bytes,
+                    on_origin_cursor,
+                )?;
+            }
+            None => {
+                if let Some(perms) = existing_perms {
+                    let _ = inner_file.set_permissions(perms);
+                }
+                inner_file.sync_all().map_err(|e| {
+                    format!("failed fsync on staged target {}: {e}", tmp_path.display())
+                })?;
+                drop(inner_file);
 
-        fs::rename(&tmp_path, target_file_path).map_err(|e| {
-            format!(
-                "failed atomic rename {} -> {}: {e}",
-                tmp_path.display(),
-                target_file_path.display()
-            )
-        })?;
-        sync_parent_dir(target_file_path);
+                fs::rename(&tmp_path, target_file_path).map_err(|e| {
+                    format!(
+                        "failed atomic rename {} -> {}: {e}",
+                        tmp_path.display(),
+                        target_file_path.display()
+                    )
+                })?;
+                sync_parent_dir(target_file_path);
+            }
+        }
 
         Ok(PatchApplyStats {
             origin_md5_upper,
@@ -408,6 +511,18 @@ pub fn temp_patch_path_for(target: &Path) -> PathBuf {
 /// Creates a unique per-invocation temporary file (`O_CREAT | O_EXCL`) in `target`'s directory
 /// so concurrent writers or stale symlinks can never interleave or clobber inodes.
 pub fn create_exclusive_patch_temp_file(target: &Path) -> Result<(File, PathBuf), String> {
+    let dir = target.parent().unwrap_or_else(|| Path::new(""));
+    create_exclusive_temp_file_in(dir, target, ".sharlayan.tmp")
+}
+
+/// Creates a unique per-invocation temporary file (`O_CREAT | O_EXCL`) inside `dir`, named after
+/// `target` plus `suffix` (`.sharlayan.tmp` beside the target, `.merged` on a relay staging disk),
+/// so concurrent writers or stale symlinks can never interleave or clobber inodes.
+fn create_exclusive_temp_file_in(
+    dir: &Path,
+    target: &Path,
+    suffix: &str,
+) -> Result<(File, PathBuf), String> {
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -421,11 +536,8 @@ pub fn create_exclusive_patch_temp_file(target: &Path) -> Result<(File, PathBuf)
         } else {
             name.push("patch");
         }
-        name.push(format!(".{pid}.{seq}.{nanos:08x}.{attempt}.sharlayan.tmp"));
-        let candidate = match target.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(&name),
-            _ => PathBuf::from(&name),
-        };
+        name.push(format!(".{pid}.{seq}.{nanos:08x}.{attempt}{suffix}"));
+        let candidate = dir.join(&name);
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -445,6 +557,77 @@ pub fn create_exclusive_patch_temp_file(target: &Path) -> Result<(File, PathBuf)
         "exhausted retries creating exclusive staging file for {}",
         target.display()
     ))
+}
+
+/// Suffix of internal-SSD relay staging files written by the one-way `Better` relay pipeline.
+pub const RELAY_MERGED_SUFFIX: &str = ".merged";
+
+/// Phase B of the one-way relay: streams the fully verified staged bytes from `relay_path`
+/// (internal SSD) into a fresh exclusive `.sharlayan.tmp` beside `target_file_path` — a pure
+/// sequential write on the target disk that never opens the origin file — then applies the
+/// pre-existing permissions, `fsync`s, atomically renames over the target, syncs the parent
+/// directory, and finally deletes the relay staging file.
+fn commit_relayed_stage<F: FnMut(u64)>(
+    relay_path: &Path,
+    target_file_path: &Path,
+    existing_perms: Option<fs::Permissions>,
+    copy_buffer_bytes: usize,
+    origin_bytes: u64,
+    on_origin_cursor: &mut F,
+) -> Result<(), String> {
+    let mut src = File::open(relay_path).map_err(|e| {
+        format!(
+            "failed to open relay staging file {}: {e}",
+            relay_path.display()
+        )
+    })?;
+    advise_sequential_file(&src);
+    let (mut dst_file, dst_path) = create_exclusive_patch_temp_file(target_file_path)?;
+
+    let res = (|| -> Result<(), String> {
+        let mut chunk = vec![0u8; copy_buffer_bytes.clamp(64 * 1024, 1024 * 1024)];
+        let mut copied = 0u64;
+        loop {
+            let n = src.read(&mut chunk).map_err(|e| {
+                format!(
+                    "failed reading relay staging file {}: {e}",
+                    relay_path.display()
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            dst_file.write_all(&chunk[..n]).map_err(|e| {
+                format!("failed writing relayed target {}: {e}", dst_path.display())
+            })?;
+            copied = copied.saturating_add(n as u64);
+            on_origin_cursor(origin_bytes.saturating_add(copied));
+        }
+        if let Some(perms) = existing_perms {
+            let _ = dst_file.set_permissions(perms);
+        }
+        dst_file
+            .sync_all()
+            .map_err(|e| format!("failed fsync on relayed target {}: {e}", dst_path.display()))?;
+        drop(dst_file);
+        fs::rename(&dst_path, target_file_path).map_err(|e| {
+            format!(
+                "failed atomic rename {} -> {}: {e}",
+                dst_path.display(),
+                target_file_path.display()
+            )
+        })?;
+        sync_parent_dir(target_file_path);
+        Ok(())
+    })();
+
+    if res.is_ok() {
+        // Phase A verified these bytes and the target now owns them — reclaim the SSD at once.
+        let _ = fs::remove_file(relay_path);
+    } else {
+        let _ = fs::remove_file(&dst_path);
+    }
+    res
 }
 
 /// Pure in-memory / generic stream VCDIFF decoder exposed for unit tests and embedded deltas.
@@ -4313,6 +4496,255 @@ mod tests {
         assert_eq!(fs::read(&work).unwrap(), origin);
         assert!(!inplace_journal_path_for(&work).exists());
         assert_eq!(budget.used_bytes(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_no_sd_tmp_leftovers(dir: &Path) {
+        let leaks: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".sharlayan.tmp"))
+            .map(|e| e.path())
+            .collect();
+        assert!(leaks.is_empty(), "leaked .sharlayan.tmp files: {leaks:?}");
+    }
+
+    #[test]
+    fn one_way_ssd_relay_commits_atomically_and_reclaims_staging() {
+        let dir =
+            std::env::temp_dir().join(format!("sharlayan-relay-pipeline-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sd = dir.join("sd");
+        let ssd = dir.join("ssd");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&ssd).unwrap();
+
+        // Real updater topology: origin and target are the SAME path on the half-duplex SD card.
+        let work = sd.join("0a0000.win32.dat0");
+        let origin = deterministic_bytes(0x5D01_0001, 384 * 1024);
+        fs::write(&work, &origin).unwrap();
+
+        let banner = b"SHARLAYAN_RELAY_STAGE_B";
+        let mut expected = origin[128 * 1024..256 * 1024].to_vec();
+        expected.extend_from_slice(banner);
+        expected.extend_from_slice(&origin[192 * 1024..320 * 1024]);
+        let mut builder = SynthVcdiffBuilder::new();
+        builder.add_window(
+            WIN_VCD_SOURCE,
+            128 * 1024,
+            192 * 1024,
+            &expected,
+            &[
+                SynthOp::CopySelf {
+                    addr: 0,
+                    len: 128 * 1024,
+                },
+                SynthOp::Add(banner),
+                SynthOp::CopySelf {
+                    addr: 64 * 1024,
+                    len: 128 * 1024,
+                },
+            ],
+        );
+        let delta = builder.finish();
+        let orig_md5 = Md5Hasher::digest_upper_hex(&origin);
+        let res_md5 = Md5Hasher::digest_upper_hex(&expected);
+
+        let mut cursors: Vec<u64> = Vec::new();
+        let stats = apply_xdelta3_file_1read3compute_relay_with_hook(
+            &work,
+            &delta[..],
+            &work,
+            &ssd,
+            Some(&orig_md5),
+            Some(&res_md5),
+            64 * 1024,
+            |c| cursors.push(c),
+        )
+        .unwrap();
+
+        assert_eq!(stats.windows_decoded, 1);
+        assert_eq!(stats.fallback_seeks, 0);
+        assert_eq!(fs::read(&work).unwrap(), expected);
+
+        // Phase B copy progress rides the same cursor hook monotonically after Phase A finishes,
+        // ending at `origin_bytes + relayed_bytes`.
+        assert!(cursors.len() >= 2, "expected Phase A + Phase B progress");
+        for pair in cursors.windows(2) {
+            assert!(pair[0] <= pair[1], "cursor went backwards: {pair:?}");
+        }
+        assert_eq!(
+            *cursors.last().unwrap(),
+            (origin.len() + expected.len()) as u64
+        );
+
+        // Relay staging fully reclaimed and no `.sharlayan.tmp` leaked beside the target.
+        assert!(fs::read_dir(&ssd).unwrap().next().is_none());
+        assert_no_sd_tmp_leftovers(&sd);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_way_ssd_relay_md5_failure_keeps_origin_intact_and_cleans_relay() {
+        let dir =
+            std::env::temp_dir().join(format!("sharlayan-relay-md5-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sd = dir.join("sd");
+        let ssd = dir.join("ssd");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&ssd).unwrap();
+
+        let work = sd.join("0a0000.win32.dat0");
+        let origin = deterministic_bytes(0x5D01_0002, 96 * 1024);
+        fs::write(&work, &origin).unwrap();
+
+        let mut expected = origin[..48 * 1024].to_vec();
+        expected.extend_from_slice(b"PATCHED_BY_RELAY");
+        let mut builder = SynthVcdiffBuilder::new();
+        builder.add_window(
+            WIN_VCD_SOURCE,
+            0,
+            48 * 1024,
+            &expected,
+            &[
+                SynthOp::CopySelf {
+                    addr: 0,
+                    len: 48 * 1024,
+                },
+                SynthOp::Add(b"PATCHED_BY_RELAY"),
+            ],
+        );
+        let delta = builder.finish();
+        let orig_md5 = Md5Hasher::digest_upper_hex(&origin);
+        let res_md5 = Md5Hasher::digest_upper_hex(&expected);
+
+        let assert_clean = |work: &Path, expected_origin: &[u8]| {
+            assert_eq!(fs::read(work).unwrap(), expected_origin);
+            assert!(fs::read_dir(&ssd).unwrap().next().is_none());
+            assert_no_sd_tmp_leftovers(&sd);
+        };
+
+        // Result MD5 mismatch aborts after Phase A and never starts Phase B.
+        let res_err = apply_xdelta3_file_1read3compute_relay_with_hook(
+            &work,
+            &delta[..],
+            &work,
+            &ssd,
+            Some(&orig_md5),
+            Some("00000000000000000000000000000000"),
+            64 * 1024,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            res_err.contains("Result MD5 mismatch"),
+            "unexpected relay error: {res_err}"
+        );
+        assert_clean(&work, &origin);
+
+        // Origin MD5 mismatch likewise aborts with the relay file reclaimed.
+        let orig_err = apply_xdelta3_file_1read3compute_relay_with_hook(
+            &work,
+            &delta[..],
+            &work,
+            &ssd,
+            Some("00000000000000000000000000000000"),
+            Some(&res_md5),
+            64 * 1024,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            orig_err.contains("Origin MD5 mismatch"),
+            "unexpected relay error: {orig_err}"
+        );
+        assert_clean(&work, &origin);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_phase_b_never_touches_origin_and_fails_safe_when_commit_blocked() {
+        let dir =
+            std::env::temp_dir().join(format!("sharlayan-relay-phase-b-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sd = dir.join("sd");
+        let ssd = dir.join("ssd");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&ssd).unwrap();
+
+        // (a) Phase B in complete isolation: NO origin file exists anywhere — the copy-back is a
+        // pure sequential write of the relay file and structurally cannot read the origin.
+        let target = sd.join("standalone.dat");
+        let payload = deterministic_bytes(0x5D02_0001, 200 * 1024);
+        let relay = ssd.join(format!(
+            ".standalone.dat.1.1.aaaaaaaa.0{}",
+            RELAY_MERGED_SUFFIX
+        ));
+        fs::write(&relay, &payload).unwrap();
+        let mut cursors: Vec<u64> = Vec::new();
+        commit_relayed_stage(&relay, &target, None, 64 * 1024, 0, &mut |c| {
+            cursors.push(c)
+        })
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert!(
+            !relay.exists(),
+            "relay staging file must be deleted after commit"
+        );
+        assert_eq!(*cursors.last().unwrap(), payload.len() as u64);
+        assert_no_sd_tmp_leftovers(&sd);
+
+        // (b) Full pipeline where Phase B cannot commit (target path is a directory): the old
+        // target stays intact and both the fresh SD tmp and the relay file are reclaimed.
+        let origin_file = sd.join("origin.dat");
+        let origin = deterministic_bytes(0x5D02_0002, 128 * 1024);
+        fs::write(&origin_file, &origin).unwrap();
+        let blocked = sd.join("blocked_target");
+        fs::create_dir(&blocked).unwrap();
+
+        let mut expected = origin[..64 * 1024].to_vec();
+        expected.extend_from_slice(b"RELAY_COMMIT_BLOCKED");
+        let mut builder = SynthVcdiffBuilder::new();
+        builder.add_window(
+            WIN_VCD_SOURCE,
+            0,
+            64 * 1024,
+            &expected,
+            &[
+                SynthOp::CopySelf {
+                    addr: 0,
+                    len: 64 * 1024,
+                },
+                SynthOp::Add(b"RELAY_COMMIT_BLOCKED"),
+            ],
+        );
+        let delta = builder.finish();
+        let orig_md5 = Md5Hasher::digest_upper_hex(&origin);
+        let res_md5 = Md5Hasher::digest_upper_hex(&expected);
+
+        let err = apply_xdelta3_file_1read3compute_relay_with_hook(
+            &origin_file,
+            &delta[..],
+            &blocked,
+            &ssd,
+            Some(&orig_md5),
+            Some(&res_md5),
+            64 * 1024,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("failed atomic rename"),
+            "unexpected relay error: {err}"
+        );
+        assert!(blocked.is_dir());
+        assert!(fs::read_dir(&blocked).unwrap().next().is_none());
+        assert_eq!(fs::read(&origin_file).unwrap(), origin);
+        assert!(fs::read_dir(&ssd).unwrap().next().is_none());
+        assert_no_sd_tmp_leftovers(&sd);
 
         let _ = fs::remove_dir_all(&dir);
     }
