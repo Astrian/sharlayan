@@ -425,13 +425,17 @@ pub fn resolve_client_root(input_dir: &Path) -> PathBuf {
 }
 
 /// Returns `true` if `candidate` points to an existing Mainland China FF14 client installation.
+/// Returns `true` only when `candidate` contains a completed CN client version marker
+/// (`game/LocalVersion3.xml` or `game/ffxivgame.ver`).
+///
+/// Checking `game/ffxiv_dx11.exe` alone causes an interrupted fresh installation (which downloads
+/// `ffxiv_dx11.exe` early before writing `LocalVersion3.xml`/`ffxivgame.ver` at completion) to be
+/// misclassified as an installed client, routing subsequent retries into the incremental updater
+/// instead of resuming `install_cn_client_from_scratch`.
 pub fn is_valid_cn_client_root(candidate: &Path) -> bool {
     let root = resolve_client_root(candidate);
     let game = root.join("game");
-    game.join("ffxiv_dx11.exe").is_file()
-        || game.join("LocalVersion3.xml").is_file()
-        || game.join("ffxivgame.ver").is_file()
-        || root.join("sdo/sdologin/sdologin.dll").is_file()
+    game.join("LocalVersion3.xml").is_file() || game.join("ffxivgame.ver").is_file()
 }
 
 /// Expands a Proton `compat_data` (or `pfx`) directory into standard CN client root locations:
@@ -3981,6 +3985,27 @@ mod tests {
         assert_eq!(bin_ver, "2026.11.25.0000.0000_7.58");
         assert_eq!(full_ver, "2026.11.25.0000.0000_7.58 (0.0.0.31)");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interrupted_fresh_install_without_version_markers_is_not_treated_as_installed() {
+        let base = env::temp_dir().join(format!(
+            "sharlayan-partial-install-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let game = base.join("game");
+        fs::create_dir_all(&game).unwrap();
+        // Partial fresh install: executable landed, but version markers are not written yet.
+        fs::write(game.join("ffxiv_dx11.exe"), b"MZ").unwrap();
+        assert!(
+            !is_valid_cn_client_root(&base),
+            "partial fresh install without LocalVersion3.xml/ffxivgame.ver must resume full install"
+        );
+        // Once either version marker is written, it becomes a valid updatable client root.
+        fs::write(game.join("ffxivgame.ver"), b"2026.11.25.0000.0000").unwrap();
+        assert!(is_valid_cn_client_root(&base));
         let _ = fs::remove_dir_all(&base);
     }
 
