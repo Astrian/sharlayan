@@ -4048,7 +4048,10 @@ mod tests {
                         let _ = io::Write::write_all(&mut s, hdr.as_bytes());
                         let _ = io::Write::write_all(&mut s, &oversize_text);
                     }
-                    "/oversize-signed" => {
+                    p if p == "/oversize-signed"
+                        || p.ends_with("/oversize-signed")
+                        || p.starts_with("/oversize-signed?") =>
+                    {
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             oversize_signed.len()
@@ -4100,7 +4103,7 @@ mod tests {
         assert!(err.contains("safety cap"), "unexpected error: {err}");
 
         // The signed FileList fetch shares the same over-cap guarantee.
-        let signer = CdnAuthSigner::new_for_testing(0, "", "");
+        let signer = CdnAuthSigner::new_for_testing(2, "0123456789abcdefFEDCBA9876543210", "");
         let err = fetch_signed_bytes_with_fallback(
             &agent,
             &signer,
