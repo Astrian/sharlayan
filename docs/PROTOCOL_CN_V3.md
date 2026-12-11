@@ -192,6 +192,7 @@ AppID=100001900 AreaID=8 AreaOrder=1 AreaPatch=ffxivpatch08.ff14.sdo.com DEV.Max
    - 当账号开启登录保护、触发异地风控或需短信/滑块额外校验（返回 `return_code=0 && nextAction != 0` 或风控错误码）时，Sharlayan **不跟进短信 OTP 二次验证**，直接返回 `NeedSecondaryOtp` 并在掌机端及手机网页端统一展示「无法登录」引导页，提示玩家改用叨鱼 App 扫码或 6 位动态密码。
 5. **长效会话续期与单次票据（Single-Use Ticket）换票规则**：
    - 本机以 `0600` 权限保存 `CASTGC` / `tgt` 会话态，下次启动或每次点击「启动游戏」时，必须通过 `ssoLogin.json` / `autoLogin.json` 按当前目标 `AreaID` **实时换取全新的单次游戏 `ticket`**（已交接给游戏消耗过的 `ticket` 不可二次复用），失败再回落交互式登录。
+   - 读取会话文件 fail-closed：先校验权限，`mode & 0o077 != 0`（如 `0644`）即拒绝加载且不读取内容，按「无本地会话」处理并回落交互式登录；反序列化用的原始 JSON 串以 `Zeroizing<String>` 持有，解析后立即覆写。
 
 ---
 
