@@ -3274,31 +3274,51 @@ pub fn build_apppc_file_url(
 // HTTP Helpers (Backup Host Fallback + Signed Resumable Range Download)
 // ============================================================================
 
+/// Safety cap for plain-text CDN manifests (`v2v3Check.json`, `ver2.dat`, `*_FileList.dat`).
+/// Anything larger is rejected instead of being silently truncated.
+const MAX_TEXT_BODY_BYTES: u64 = 10 * 1024 * 1024;
+/// Safety cap for signed CDN binary payloads (signed `FileList.dat` fetches).
+const MAX_SIGNED_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads a response body with an explicit overflow check: `cap` bytes are accepted, `cap + 1`
+/// guarantees the over-cap evidence is observed and reported instead of silently truncated.
+fn read_capped_body(resp: ureq::Response, cap: u64, label: &str) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    resp.into_reader()
+        .take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed reading {label} response: {e}"))?;
+    if buf.len() as u64 > cap {
+        return Err(format!("{label} response exceeded {cap} byte safety cap"));
+    }
+    Ok(buf)
+}
+
+fn fetch_text_once(agent: &ureq::Agent, url: &str, label: &str) -> Result<String, String> {
+    let resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| crate::auth::format_redacted_ureq_error(label, e))?;
+    let raw = read_capped_body(resp, MAX_TEXT_BODY_BYTES, label)?;
+    String::from_utf8(raw).map_err(|e| format!("{label} response invalid UTF-8: {e}"))
+}
+
+/// Fetches a text manifest, falling back to the official backup traffic domain on *any* failure
+/// (connect/status errors, truncated reads, oversized bodies, invalid UTF-8) — a manifest that
+/// cannot be consumed from the primary host must not bypass the backup host.
 fn fetch_text_with_fallback(
     agent: &ureq::Agent,
     primary_url: &str,
     backup_url: &str,
 ) -> Result<String, String> {
-    match agent.get(primary_url).call() {
-        Ok(resp) => resp
-            .into_string()
-            .map_err(|e| format!("failed reading CDN response: {e}")),
+    match fetch_text_once(agent, primary_url, "primary CDN") {
+        Ok(text) => Ok(text),
         Err(primary_err) if !backup_url.is_empty() && backup_url != primary_url => {
-            let p_msg = crate::auth::format_redacted_ureq_error("primary CDN", primary_err);
-            agent
-                .get(backup_url)
-                .call()
-                .map_err(|backup_err| {
-                    let b_msg = crate::auth::format_redacted_ureq_error("backup CDN", backup_err);
-                    format!("primary CDN failed ({p_msg}); backup CDN failed ({b_msg})")
-                })?
-                .into_string()
-                .map_err(|e| format!("failed reading backup response: {e}"))
+            fetch_text_once(agent, backup_url, "backup CDN").map_err(|backup_err| {
+                format!("primary CDN failed ({primary_err}); backup CDN failed ({backup_err})")
+            })
         }
-        Err(err) => Err(crate::auth::format_redacted_ureq_error(
-            "HTTP request failed",
-            err,
-        )),
+        Err(err) => Err(err),
     }
 }
 
@@ -3317,12 +3337,7 @@ fn fetch_signed_bytes_with_fallback(
         let resp = req
             .call()
             .map_err(|e| crate::auth::format_redacted_ureq_error("signed CDN GET failed", e))?;
-        let mut buf = Vec::new();
-        resp.into_reader()
-            .take(16 * 1024 * 1024)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("failed reading signed CDN body: {e}"))?;
-        Ok(buf)
+        read_capped_body(resp, MAX_SIGNED_BODY_BYTES, "signed CDN")
     };
 
     match call_once(primary_url) {
@@ -3874,6 +3889,109 @@ mod tests {
             derive_cn_backup_cdn_url("https://example.invalid/mirror/ff.autopatch.sdo.com/file.dat"),
             "https://example.invalid/mirror/ff.autopatch.sdo.com/file.dat"
         );
+    }
+
+    #[test]
+    fn cdn_reads_reject_over_cap_bodies_and_fall_back_on_read_errors() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let oversize_text = vec![b'a'; (MAX_TEXT_BODY_BYTES + 1) as usize];
+        let oversize_signed = vec![b'b'; (MAX_SIGNED_BODY_BYTES + 1) as usize];
+
+        let srv = thread::spawn(move || {
+            // Request order: malformed chunked (no backup), malformed chunked + backup,
+            // oversize text + backup, oversize text without backup, oversize signed without backup.
+            for _ in 0..7 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = io::Read::read(&mut s, &mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let raw_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let clean_path = raw_path.split('?').next().unwrap_or(raw_path);
+                match clean_path {
+                    "/malformed-chunked" => {
+                        let _ = io::Write::write_all(
+                            &mut s,
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZ\r\n",
+                        );
+                    }
+                    "/oversize-text" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            oversize_text.len()
+                        );
+                        let _ = io::Write::write_all(&mut s, hdr.as_bytes());
+                        let _ = io::Write::write_all(&mut s, &oversize_text);
+                    }
+                    "/oversize-signed" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            oversize_signed.len()
+                        );
+                        let _ = io::Write::write_all(&mut s, hdr.as_bytes());
+                        let _ = io::Write::write_all(&mut s, &oversize_signed);
+                    }
+                    "/ok-text" => {
+                        let body = b"backup-manifest";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = io::Write::write_all(&mut s, hdr.as_bytes());
+                        let _ = io::Write::write_all(&mut s, body);
+                    }
+                    other => panic!("unexpected request path {other}"),
+                }
+            }
+        });
+
+        let agent = build_patch_http_agent();
+        let ok_url = format!("{origin}/ok-text");
+        let malformed_url = format!("{origin}/malformed-chunked");
+
+        // Prove the malformed chunked body fails inside the body read (after headers parse OK),
+        // so the next assertion exercises the read-error -> backup fallback path, not a connect error.
+        let err = fetch_text_with_fallback(&agent, &malformed_url, "")
+            .expect_err("malformed chunked body must fail");
+        assert!(
+            err.contains("failed reading primary CDN response"),
+            "unexpected error: {err}"
+        );
+
+        // A body read error on the primary host must try the official backup traffic domain.
+        let text = fetch_text_with_fallback(&agent, &malformed_url, &ok_url)
+            .expect("primary body read error must fall back to the backup host");
+        assert_eq!(text, "backup-manifest");
+
+        // An over-cap body must not be silently truncated: consume the backup host instead.
+        let oversize_url = format!("{origin}/oversize-text");
+        let text = fetch_text_with_fallback(&agent, &oversize_url, &ok_url)
+            .expect("over-cap primary manifest must fall back to the backup host");
+        assert_eq!(text, "backup-manifest");
+
+        // Without a usable backup the over-cap manifest must surface an explicit error.
+        let err = fetch_text_with_fallback(&agent, &oversize_url, "")
+            .expect_err("over-cap manifest without backup must fail, not truncate");
+        assert!(err.contains("safety cap"), "unexpected error: {err}");
+
+        // The signed FileList fetch shares the same over-cap guarantee.
+        let signer = CdnAuthSigner::new_for_testing(0, "", "");
+        let err = fetch_signed_bytes_with_fallback(
+            &agent,
+            &signer,
+            &format!("{origin}/oversize-signed"),
+            "",
+        )
+        .expect_err("over-cap signed body must fail, not truncate");
+        assert!(err.contains("safety cap"), "unexpected error: {err}");
+
+        let _ = srv.join();
     }
 
     #[test]
