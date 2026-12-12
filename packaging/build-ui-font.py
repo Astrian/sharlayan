@@ -197,6 +197,14 @@ def build_cjk_punct_kern_pairs(noto_font: TTFont) -> dict[tuple[str, str], int]:
         for g2 in cjk_close:
             pairs[(g1, g2)] = -420
 
+    # Tabular `7.` (`seven.tf` + `period.ss05`) loses Allo's native -124u proportional `7.` kern;
+    # restore -120u optical tuck for version numbers / decimals (e.g. `7.05`, `7.59`) while keeping
+    # digit-to-digit tabular columns strictly aligned.
+    seven_g = cmap.get(ord("7"))
+    period_g = cmap.get(ord("."))
+    if seven_g and period_g:
+        pairs[(seven_g, period_g)] = -120
+
     return pairs
 
 
