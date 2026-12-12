@@ -396,6 +396,11 @@ pub enum UiMessage {
         free_space_footer: String,
         is_sdcard_target: bool,
     },
+    SteamShortcutTelemetryLoaded {
+        status: sharlayan_core::steam_shortcut::SteamShortcutStatus,
+        trigger_row_action: bool,
+        steam_running: bool,
+    },
     SteamShortcutInstallFinished(Result<String, String>),
     LauncherUpdateChecked {
         res: Result<crate::self_update::UpdateCheckOutcome, String>,

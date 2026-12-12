@@ -791,6 +791,14 @@ fn read_nonsymlink_file_under_root(dist_root: &Path, clean_rel: &str) -> Option<
 }
 
 fn load_verified_web_dist(dist_root: &Path, is_auto_discovered: bool) -> Option<VerifiedWebDist> {
+    load_verified_web_dist_with_pin(dist_root, is_auto_discovered, EMBEDDED_LAN_DIST_SHA256_HEX)
+}
+
+fn load_verified_web_dist_with_pin(
+    dist_root: &Path,
+    is_auto_discovered: bool,
+    pinned_manifest_sha256: Option<&str>,
+) -> Option<VerifiedWebDist> {
     let root_meta = fs::symlink_metadata(dist_root).ok()?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return None;
@@ -804,7 +812,7 @@ fn load_verified_web_dist(dist_root: &Path, is_auto_discovered: bool) -> Option<
     let sums_bytes = fs::read(&sums_path).ok()?;
 
     if is_auto_discovered {
-        if let Some(pinned_hex) = EMBEDDED_LAN_DIST_SHA256_HEX
+        if let Some(pinned_hex) = pinned_manifest_sha256
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -3169,6 +3177,52 @@ mod tests {
         // 2. Tampering `assets/app.js` causes manifest verification to reject the dist and fall back
         fs::write(tmp_dir.join("assets/app.js"), b"evil_keylogger()").unwrap();
         assert!(load_verified_web_dist(&tmp_dir, false).is_none());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rejects_auto_discovered_web_dist_when_pinned_manifest_sha256_mismatches() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sharlayan-lan-dist-pin-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(tmp_dir.join("assets")).unwrap();
+
+        let index_bytes = b"<!doctype html><html><body>ok</body></html>";
+        let js_bytes = b"console.log('pinned');";
+        fs::write(tmp_dir.join("index.html"), index_bytes).unwrap();
+        fs::write(tmp_dir.join("assets/app.js"), js_bytes).unwrap();
+
+        let h_index = hex_lower(&Sha256::digest(index_bytes));
+        let h_js = hex_lower(&Sha256::digest(js_bytes));
+        let sums = format!("{h_index}  index.html\n{h_js}  assets/app.js\n");
+        fs::write(tmp_dir.join("sha256sums.txt"), &sums).unwrap();
+
+        let actual_manifest_sha256 = hex_lower(&Sha256::digest(sums.as_bytes()));
+        let wrong_manifest_sha256 = "0".repeat(64);
+        assert_ne!(actual_manifest_sha256, wrong_manifest_sha256);
+
+        // Matching SHARLAYAN_LAN_DIST_SHA256 pin (case-insensitive / trimmed) accepts auto-discovered dist
+        let upper_padded = format!("  {} \n", actual_manifest_sha256.to_ascii_uppercase());
+        assert!(
+            load_verified_web_dist_with_pin(&tmp_dir, true, Some(&upper_padded)).is_some(),
+            "matching pinned manifest SHA-256 must be accepted for auto-discovered dist"
+        );
+
+        // Mismatched SHARLAYAN_LAN_DIST_SHA256 pin rejects auto-discovered dist fail-closed
+        assert!(
+            load_verified_web_dist_with_pin(&tmp_dir, true, Some(&wrong_manifest_sha256)).is_none(),
+            "mismatched pinned manifest SHA-256 must reject auto-discovered dist"
+        );
+
+        // Explicit override directory (`is_auto_discovered = false`) still bypasses the compile-time pin
+        assert!(
+            load_verified_web_dist_with_pin(&tmp_dir, false, Some(&wrong_manifest_sha256))
+                .is_some(),
+            "explicit dist directory should bypass compile-time auto-discovery pin"
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

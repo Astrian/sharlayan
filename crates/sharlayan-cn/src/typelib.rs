@@ -459,13 +459,16 @@ mod tests {
     }
 
     #[test]
-    fn extracts_and_patches_optional_env_com_server_if_provided() {
-        let Some(ref_exe) = std::env::var_os("SHARLAYAN_TEST_SDO_COM_EXE").map(PathBuf::from) else {
-            return;
-        };
-        if !ref_exe.is_file() {
-            return;
-        }
+    #[ignore = "manual test: requires official SdoLoginComServer.exe via SHARLAYAN_TEST_SDO_COM_EXE"]
+    fn extracts_and_patches_real_sdo_com_server_manual() {
+        let ref_exe = std::env::var_os("SHARLAYAN_TEST_SDO_COM_EXE")
+            .map(PathBuf::from)
+            .expect("set SHARLAYAN_TEST_SDO_COM_EXE to a local official SdoLoginComServer.exe");
+        assert!(
+            ref_exe.is_file(),
+            "SHARLAYAN_TEST_SDO_COM_EXE does not point to an existing file: {}",
+            ref_exe.display()
+        );
         let pe = fs::read(ref_exe).unwrap();
         let orig = extract_pe_typelib_resource(&pe).unwrap();
         assert_eq!(orig.len(), 2292);

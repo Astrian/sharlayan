@@ -472,4 +472,184 @@ describe("@sharlayan/lan-client full multi-round session & error tiers", () => {
 			session.dispose()
 		}
 	})
+
+	it("stores ephemeral tab keypair in sessionStorage, erases it on completion, and preserves it across reload dispose", async () => {
+		const backing = new Map<string, string>()
+		const mockStorage: Storage = {
+			get length() {
+				return backing.size
+			},
+			clear() {
+				backing.clear()
+			},
+			getItem(key: string) {
+				return backing.get(key) ?? null
+			},
+			key(index: number) {
+				return Array.from(backing.keys())[index] ?? null
+			},
+			removeItem(key: string) {
+				backing.delete(key)
+			},
+			setItem(key: string, value: string) {
+				backing.set(key, value)
+			},
+		}
+
+		const prevDescriptor = Object.getOwnPropertyDescriptor(
+			globalThis,
+			"sessionStorage",
+		)
+		Object.defineProperty(globalThis, "sessionStorage", {
+			value: mockStorage,
+			configurable: true,
+			writable: true,
+		})
+
+		try {
+			// 1. Erased when session completes normally
+			const session = createMockLanSession({
+				scenario: "nopush",
+				latencyMs: 0,
+				ttlSeconds: 60,
+			})
+			try {
+				await session.connect()
+				const keys = Array.from(backing.keys()).filter((k) =>
+					k.startsWith("sharlayan_ephem_sk_"),
+				)
+				assert.equal(
+					keys.length,
+					1,
+					"ephemeral key must be persisted in sessionStorage",
+				)
+				const storageKey = keys[0]
+				assert.ok(storageKey && mockStorage.getItem(storageKey))
+
+				await session.confirmSas()
+				await session.submitAccount("13800138000")
+				const authRes = await session.submitPrimaryCredential("MyPassword123!")
+				assert.equal(authRes.kind, "authenticated")
+				assert.equal(
+					mockStorage.getItem(storageKey),
+					null,
+					"ephemeral key must be erased from sessionStorage after completion",
+				)
+			} finally {
+				session.dispose()
+			}
+
+			// 2. Ordinary dispose() before completion preserves sessionStorage so same-tab reload can reuse the keypair
+			const reloadingSession = createMockLanSession({
+				scenario: "nopush",
+				latencyMs: 0,
+				ttlSeconds: 60,
+			})
+			await reloadingSession.connect()
+			const reloadKey = Array.from(backing.keys()).find((k) =>
+				k.startsWith("sharlayan_ephem_sk_"),
+			)
+			assert.ok(reloadKey && mockStorage.getItem(reloadKey))
+			reloadingSession.dispose()
+			assert.ok(
+				mockStorage.getItem(reloadKey),
+				"ordinary dispose() must preserve sessionStorage key for same-tab reload recovery",
+			)
+		} finally {
+			if (prevDescriptor) {
+				Object.defineProperty(globalThis, "sessionStorage", prevDescriptor)
+			} else {
+				delete (globalThis as { sessionStorage?: Storage }).sessionStorage
+			}
+		}
+	})
+
+	it("counts down TTL to zero, emits fatal SESSION_TIMEOUT, and erases sessionStorage", async (t) => {
+		const backing = new Map<string, string>()
+		const mockStorage: Storage = {
+			get length() {
+				return backing.size
+			},
+			clear() {
+				backing.clear()
+			},
+			getItem(key: string) {
+				return backing.get(key) ?? null
+			},
+			key(index: number) {
+				return Array.from(backing.keys())[index] ?? null
+			},
+			removeItem(key: string) {
+				backing.delete(key)
+			},
+			setItem(key: string, value: string) {
+				backing.set(key, value)
+			},
+		}
+
+		const prevDescriptor = Object.getOwnPropertyDescriptor(
+			globalThis,
+			"sessionStorage",
+		)
+		Object.defineProperty(globalThis, "sessionStorage", {
+			value: mockStorage,
+			configurable: true,
+			writable: true,
+		})
+
+		t.mock.timers.enable({ apis: ["setInterval"] })
+		const session = createMockLanSession({
+			scenario: "nopush",
+			latencyMs: 0,
+			ttlSeconds: 2,
+		})
+
+		try {
+			const ttlTicks: number[] = []
+			const fatalErrors: unknown[] = []
+			session.onTtlChange((sec) => ttlTicks.push(sec))
+			session.onFatalError((err) => fatalErrors.push(err))
+
+			await session.connect()
+			const storageKey = Array.from(backing.keys()).find((k) =>
+				k.startsWith("sharlayan_ephem_sk_"),
+			)
+			assert.ok(storageKey && mockStorage.getItem(storageKey))
+			assert.deepEqual(ttlTicks, [2])
+
+			t.mock.timers.tick(1000)
+			assert.deepEqual(ttlTicks, [2, 1])
+			assert.equal(fatalErrors.length, 0)
+
+			t.mock.timers.tick(1000)
+			assert.deepEqual(ttlTicks, [2, 1, 0])
+			assert.equal(fatalErrors.length, 1)
+			const fatalErr = fatalErrors[0]
+			assert.ok(isLanAuthError(fatalErr))
+			assert.equal(fatalErr.code, "SESSION_TIMEOUT")
+			assert.equal(isFatalLanError(fatalErr), true)
+			assert.equal(
+				mockStorage.getItem(storageKey),
+				null,
+				"ephemeral key must be erased from sessionStorage on TTL expiry",
+			)
+
+			// Further actions after TTL expiry must reject as fatal SESSION_EXPIRED
+			await assert.rejects(
+				() => session.confirmSas(),
+				(err: unknown) =>
+					isLanAuthError(err) &&
+					err.code === "SESSION_EXPIRED" &&
+					isFatalLanError(err),
+			)
+		} finally {
+			session.dispose()
+			t.mock.timers.reset()
+			if (prevDescriptor) {
+				Object.defineProperty(globalThis, "sessionStorage", prevDescriptor)
+			} else {
+				delete (globalThis as { sessionStorage?: Storage }).sessionStorage
+			}
+		}
+	})
 })
