@@ -264,14 +264,20 @@ jobs:
           (cd release-out && sha256sum "$TAR_NAME" "$APPIMG_NAME" > SHA256SUMS.txt)
           cat release-out/SHA256SUMS.txt
 
-          # Extract annotated/signed tag body (strips SSH/GPG signature block automatically).
-          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}" || true
+          # Extract annotated/signed tag body (force-fetch real tag object when checkout created a lightweight ref).
+          if [[ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" != "tag" ]]; then
+            git fetch --force --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}" || true
           fi
-          RAW_TAG_NOTES="$(git tag -l --format='%(contents)' "${TAG}" || true)"
+          RAW_TAG_NOTES=""
+          if [[ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" == "tag" ]]; then
+            RAW_TAG_NOTES="$(
+              git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "${TAG}" \
+                | awk '/^-----BEGIN (SSH|PGP) SIGNATURE-----/{exit} {print}' || true
+            )"
+          fi
           TAG_NOTES_TRIMMED="$(printf '%s' "$RAW_TAG_NOTES" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
           if [[ -n "$TAG_NOTES_TRIMMED" && "${TAG_NOTES_TRIMMED,,}" != "release ${TAG,,}" && "${TAG_NOTES_TRIMMED,,}" != "${TAG,,}" ]]; then
-            printf '%s\n' "$RAW_TAG_NOTES" > release-out/RELEASE_NOTES.md
+            printf '%s\n' "$TAG_NOTES_TRIMMED" > release-out/RELEASE_NOTES.md
           else
             : > release-out/RELEASE_NOTES.md
           fi
@@ -549,13 +555,26 @@ jobs:
             echo "::warning::BITIFUL_API_TOKEN is not set; skipping CDN cache refresh call."
           fi
 
-          # Post-publish live verification against public CDN endpoint.
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 30 \
-            "${BASE}/${UPDATE_CHANNEL}/latest.json" -o /tmp/pub.json
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 30 \
-            "${BASE}/${UPDATE_CHANNEL}/latest.json.sig" -o /tmp/pub.sig
-          openssl pkeyutl -verify -pubin -inkey "$PUB_PATH" -rawin \
-            -in /tmp/pub.json -sigfile /tmp/pub.sig
-          jq -e --arg v "${TAG#v}" --arg ch "${UPDATE_CHANNEL}" \
-            '.schema == 1 and .version == $v and .channel == $ch' /tmp/pub.json
+          # Post-publish live verification against public CDN endpoint (retry to absorb brief edge propagation).
+          sleep 3
+          VERIFIED=0
+          for ATTEMPT in 1 2 3 4 5 6; do
+            if curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 30 \
+                "${BASE}/${UPDATE_CHANNEL}/latest.json" -o /tmp/pub.json \
+              && curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 30 \
+                "${BASE}/${UPDATE_CHANNEL}/latest.json.sig" -o /tmp/pub.sig \
+              && openssl pkeyutl -verify -pubin -inkey "$PUB_PATH" -rawin \
+                -in /tmp/pub.json -sigfile /tmp/pub.sig \
+              && jq -e --arg v "${TAG#v}" --arg ch "${UPDATE_CHANNEL}" \
+                '.schema == 1 and .version == $v and .channel == $ch' /tmp/pub.json >/dev/null; then
+              VERIFIED=1
+              break
+            fi
+            echo "Attempt ${ATTEMPT}/6: live CDN manifest/signature not yet consistent; retrying in 5s..."
+            sleep 5
+          done
+          if [[ "$VERIFIED" -ne 1 ]]; then
+            echo "ERROR: Live ${UPDATE_CHANNEL} manifest verification failed after 6 attempts." >&2
+            exit 1
+          fi
           echo "✓ Live ${UPDATE_CHANNEL} manifest verified at ${BASE}/${UPDATE_CHANNEL}/latest.json"
