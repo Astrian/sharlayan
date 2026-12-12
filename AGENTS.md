@@ -17,6 +17,8 @@
   - **国服 V3 协议与认证规范 (`PROTOCOL_CN_V3`)**：https://sharlayan.atlassian.net/wiki/spaces/SD/pages/425985/V3+PROTOCOL_CN_V3
   - **掌机界面与交互规范 (`UI_CONVENTIONS`)**：https://sharlayan.atlassian.net/wiki/spaces/SD/pages/98332/UI_CONVENTIONS
   - **开发、构建与真机排障手册 (`DEVELOPMENT`)**：https://sharlayan.atlassian.net/wiki/spaces/SD/pages/65654/DEVELOPMENT
+  - **发版与自更新分发 (`RELEASE_PIPELINE`)**：https://sharlayan.atlassian.net/wiki/spaces/SD/pages/589826/RELEASE_PIPELINE
+  - **分支模型与 CI 门禁 (`BRANCHING`)**：https://sharlayan.atlassian.net/wiki/spaces/SD/pages/557061/BRANCHING
   - **待办与演进路线归档 (`ON_HOLD_ISSUES`)**：https://sharlayan.atlassian.net/wiki/spaces/SD/pages/98350/ON_HOLD_ISSUES
   - **代码审核报告 (`2026-12-11`)**：https://sharlayan.atlassian.net/wiki/spaces/SD/pages/98368/2026-12-11
 
@@ -99,6 +101,19 @@ cargo build --release -p sharlayan-app
 - `sharlayan update --game-dir <dir> [--merge-pref better|faster] [--check-only]` — 执行增量更新或从零安装（`--game-dir` 与 `--game-root` 等价）
 - `sharlayan verify --game-dir <dir> [--recent|--deep] [--repair]` — 执行资产快速/深度校验与修复
 - `sharlayan prepare-compat` / `launch` / `logout` — 兼容层准备、启动游戏与注销会话
+
+### 4.1 分支模型与 CI 门禁
+
+| 分支 | 角色 | 准入方式 |
+| --- | --- | --- |
+| `main` | **发布分支**，只承载已经发版的代码 | 仅接受从 `dev` 发起的 PR；不得直接提交 |
+| `dev` | **集成分支**，日常开发与合并的汇聚点 | 主题分支经 PR 合入 |
+| `feat/*`、`fix/*` 等 | 短生命周期主题分支 | 直接推送，PR 目标 `dev` |
+
+- **门禁**：`.github/workflows/qa.yml`（`QA Gate`）在**任意分支推送**与**任意 PR** 上都会运行，包含 `Mobile Portal & LAN Crypto QA`、`Rust Hydration, Mock CDN, COM Bridge & UI QA`、`Portable Linux Bundle Dry Run` 三个 job。三者全绿是合入的最低条件，请在 GitHub 仓库设置中把它们设为 `main` / `dev` 的 required status checks。
+- **发版**：`dev` → PR → `main` 合并后，在 `main` 上打 `vX.Y.Z` 标签以触发 `.github/workflows/release.yml`。`release.yml` 会强制校验 **标签提交必须可从 `main` 到达** 且 **版本号严格大于现存最大标签**，否则拒绝发布（自更新器不接受非递增版本，这类发布会"成功"但所有设备静默无更新）。
+- **版本号**：手工在根 `Cargo.toml` 的 `[workspace.package] version` 单点递增（四个 crate 均为 `version.workspace = true`），不使用自动递增工具；`release.yml` 已断言标签与 Cargo 版本一致。
+- 完整规则（含 GitHub 侧 required checks 配置清单与并发去重机制）见 Confluence `BRANCHING`。
 
 ---
 
