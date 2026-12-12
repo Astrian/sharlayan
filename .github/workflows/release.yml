@@ -331,8 +331,10 @@ jobs:
           BUILD_UPDATE_BASE: ${{ vars.SHARLAYAN_UPDATE_BASE }}
         run: |
           set -euo pipefail
-          if [[ -z "${SHARLAYAN_RELEASE_ED25519_PUBKEY:-}" ]] || ! [[ "${SHARLAYAN_RELEASE_ED25519_PUBKEY}" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PUBKEY from 1Password must be a 64-character hex Ed25519 public key!" >&2
+          PUBKEY_VAL="${SHARLAYAN_RELEASE_ED25519_PUBKEY:-}"
+          PUBKEY_LEN="${#PUBKEY_VAL}"
+          if [[ -z "${PUBKEY_VAL}" ]] || ! [[ "${PUBKEY_VAL}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PUBKEY from 1Password must be a 64-character hex Ed25519 public key (got len=${PUBKEY_LEN}; if len=0, verify OP_VAULT is a raw ASCII vault ID/name without op:// prefix)!" >&2
             exit 1
           fi
           if [[ "${SHARLAYAN_RELEASE_ED25519_PUBKEY,,}" != "${BUILD_PUBKEY_HEX,,}" ]]; then
@@ -458,26 +460,31 @@ jobs:
             --recursive \
             --cache-control "public, max-age=31536000, immutable"
 
-          # 2) Read-back verify SHA256SUMS.txt, archived manifest signature, and both binary streams
-          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+          # 2) Read-back verify SHA256SUMS.txt, archived manifest signature, and both binary files
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 30 \
             "${BASE}/releases/${TAG}/SHA256SUMS.txt" -o /tmp/remote-sums.txt
           cmp -s s4-release/SHA256SUMS.txt /tmp/remote-sums.txt
 
-          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 30 \
             "${BASE}/releases/${TAG}/latest.json" -o /tmp/remote-archived-latest.json
-          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 30 \
             "${BASE}/releases/${TAG}/latest.json.sig" -o /tmp/remote-archived-latest.json.sig
           openssl pkeyutl -verify -pubin -inkey "$PUB_PATH" -rawin \
             -in /tmp/remote-archived-latest.json \
             -sigfile /tmp/remote-archived-latest.json.sig
 
+          # Download each binary to a temp file before hashing so curl retries never concatenate
+          # partial streams into sha256sum, and allow sufficient backoff for cold cross-border CDN pulls.
+          VERIFY_TMP="/tmp/verify-asset.bin"
+          trap 'rm -f "$VERIFY_TMP"' EXIT
           for ASSET in "$TAR_NAME" "$APPIMG_NAME"; do
             EXPECTED_HASH="$(awk -v f="$ASSET" '$2 == f { print $1; exit }' s4-release/SHA256SUMS.txt)"
             test -n "$EXPECTED_HASH"
-            ACTUAL_HASH="$(
-              curl -fsSL --retry 3 --retry-delay 2 --max-time 180 \
-                "${BASE}/releases/${TAG}/${ASSET}" | sha256sum | awk '{print $1}'
-            )"
+            rm -f "$VERIFY_TMP"
+            curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 300 \
+              "${BASE}/releases/${TAG}/${ASSET}" -o "$VERIFY_TMP"
+            ACTUAL_HASH="$(sha256sum "$VERIFY_TMP" | awk '{print $1}')"
+            rm -f "$VERIFY_TMP"
             if [[ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]]; then
               echo "ERROR: CDN read-back SHA-256 mismatch for ${ASSET} (expected=${EXPECTED_HASH}, got=${ACTUAL_HASH})" >&2
               exit 1
@@ -529,9 +536,9 @@ jobs:
           fi
 
           # Post-publish live verification against public CDN endpoint.
-          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 30 \
             "${BASE}/${UPDATE_CHANNEL}/latest.json" -o /tmp/pub.json
-          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 30 \
             "${BASE}/${UPDATE_CHANNEL}/latest.json.sig" -o /tmp/pub.sig
           openssl pkeyutl -verify -pubin -inkey "$PUB_PATH" -rawin \
             -in /tmp/pub.json -sigfile /tmp/pub.sig

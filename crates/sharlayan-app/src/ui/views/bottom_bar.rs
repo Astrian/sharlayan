@@ -96,6 +96,7 @@ pub struct BottomBarProps<'a> {
     pub focus: FocusId,
     pub active_tab: DashboardTab,
     pub dc_indicator: DcOverallIndicator,
+    pub pref_update_dot: bool,
     pub is_logged_in: bool,
     pub account_masked: &'a str,
     pub selected_area_open: bool,
@@ -216,6 +217,7 @@ pub fn view_bottom_bar<'a>(props: BottomBarProps<'a>) -> Element<'a, UiMessage> 
             is_active,
             is_focused,
             props.dc_indicator,
+            props.pref_update_dot,
         ));
     }
 
@@ -481,6 +483,7 @@ fn view_tab_item<'a>(
     active: bool,
     focused: bool,
     dc_indicator: DcOverallIndicator,
+    pref_update_dot: bool,
 ) -> Element<'a, UiMessage> {
     let icon = match tab {
         DashboardTab::News => SvgIcon::FileList3Line,
@@ -526,6 +529,37 @@ fn view_tab_item<'a>(
         .align_x(Alignment::Center);
 
         stack![centered_icon, indicator_layer].into()
+    } else if tab == DashboardTab::Pref && pref_update_dot {
+        let dot_color = p.accent;
+        let dot_layer = column![
+            row![
+                horizontal_space(),
+                container(text(""))
+                    .width(Length::Fixed(7.0))
+                    .height(Length::Fixed(7.0))
+                    .style(move |_theme| container::Style {
+                        background: Some(Background::Color(dot_color)),
+                        border: Border {
+                            color: Color::TRANSPARENT,
+                            width: 0.0,
+                            radius: RADIUS_PILL.into(),
+                        },
+                        ..Default::default()
+                    }),
+            ]
+            .width(Length::Fill),
+            vertical_space(),
+        ]
+        .padding(Padding {
+            top: 6.0,
+            right: 6.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .width(Length::Fixed(40.0))
+        .height(Length::Fixed(40.0));
+
+        stack![centered_icon, dot_layer].into()
     } else {
         centered_icon.into()
     };

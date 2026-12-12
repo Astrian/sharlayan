@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "sharlayan-app"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "flate2",
  "iced",
@@ -3461,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "sharlayan-cn"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "adler2",
  "base64",
@@ -3481,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "sharlayan-core"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "adler2",
  "crc32fast",
@@ -3494,7 +3494,7 @@ dependencies = [
 
 [[package]]
 name = "sharlayan-lan-auth"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "base64",
  "chacha20poly1305",

@@ -107,6 +107,7 @@ pub struct PreferencesTabProps<'a> {
     pub launcher_update_row_title: String,
     pub launcher_update_right_label: String,
     pub launcher_update_busy: bool,
+    pub launcher_update_badge: bool,
     pub auto_check_launcher_update: bool,
     pub controller_style: ControllerPromptStyle,
     pub wallpaper_thumbs: &'a [Option<image::Handle>; 8],
@@ -200,15 +201,41 @@ fn view_category_nav_item<'a>(
         p.text_primary
     };
 
-    let btn = button(
-        row![
-            svg_icon(cat.icon(), 18.0, 18.0, Some(fg_color)),
-            text(cat.title()).size(FONT_NEWS).color(fg_color),
-        ]
-        .spacing(6.0)
-        .height(Length::Fill)
-        .align_y(Alignment::Center),
-    )
+    let mut content_row = row![
+        svg_icon(cat.icon(), 18.0, 18.0, Some(fg_color)),
+        text(cat.title()).size(FONT_NEWS).color(fg_color),
+    ]
+    .spacing(6.0)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_y(Alignment::Center);
+
+    if cat == PrefCategory::Information && props.launcher_update_badge {
+        let (badge_bg, badge_fg) = if selected {
+            (Color::from_rgba(1.0, 1.0, 1.0, 0.22), Color::WHITE)
+        } else {
+            (p.accent, Color::WHITE)
+        };
+        let badge = container(
+            text("新版本")
+                .size(10.5)
+                .color(badge_fg)
+                .wrapping(text::Wrapping::None),
+        )
+        .padding(Padding::from([1.5, 6.0]))
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(badge_bg)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: RADIUS_PILL.into(),
+            },
+            ..Default::default()
+        });
+        content_row = content_row.push(horizontal_space()).push(badge);
+    }
+
+    let btn = button(content_row)
     .padding(Padding::from([0.0, 8.0]))
     .width(Length::Fixed(164.0))
     .height(Length::Fixed(34.0))

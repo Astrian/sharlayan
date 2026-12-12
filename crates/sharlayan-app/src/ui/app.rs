@@ -1006,13 +1006,13 @@ impl SharlayanGuiApp {
         }
     }
 
+    fn show_launcher_update_badge(&self) -> bool {
+        self.launcher_cfg.auto_check_launcher_update && self.available_self_update.is_some()
+    }
+
     fn launcher_update_row_labels(&self) -> (String, String, bool) {
         if self.self_update_applying {
-            let title = match self.available_self_update {
-                Some(ref c) => format!("更新至 v{}", c.version),
-                None => "更新启动器".to_string(),
-            };
-            return (title, "正在更新".to_string(), true);
+            return ("完成启动器升级".to_string(), "正在升级".to_string(), true);
         }
         if self.self_update_checking {
             return ("检查启动器更新".to_string(), "正在检查".to_string(), true);
@@ -1022,14 +1022,14 @@ impl SharlayanGuiApp {
             {
                 if !self.can_apply_self_update_now() {
                     return (
-                        format!("更新至 v{}", cand.version),
+                        "完成启动器升级".to_string(),
                         "等待当前任务完成".to_string(),
                         true,
                     );
                 }
                 return (
-                    format!("更新至 v{}", cand.version),
-                    "立即更新".to_string(),
+                    "完成启动器升级".to_string(),
+                    format!("v{}", cand.version),
                     false,
                 );
             }
@@ -1038,7 +1038,7 @@ impl SharlayanGuiApp {
             } else {
                 format!("发现新版本 v{}", cand.version)
             };
-            return (title, "前往下载".to_string(), false);
+            return (title, "前往发布页".to_string(), false);
         }
         let right = if self.self_update_checked_once {
             "已是最新".to_string()
@@ -1065,20 +1065,23 @@ impl SharlayanGuiApp {
     }
 
     /// Hot restarting into a new launcher binary is unsafe while a gameplay-asset workflow
-    /// owns the download/merge pipeline. A paused patch download still holds that pipeline, so
-    /// it must block the restart just like an active download.
+    /// owns the download/merge/verify pipeline. A paused patch download still holds that pipeline,
+    /// so it must block the restart just like an active download or asset merge.
     fn self_update_blocked_by_action(action: &BottomActionState) -> bool {
         matches!(
             action,
             BottomActionState::CountingResources
                 | BottomActionState::Downloading { .. }
                 | BottomActionState::DownloadPaused { .. }
+                | BottomActionState::ApplyingPatch { .. }
+                | BottomActionState::Verifying
                 | BottomActionState::Launching
         )
     }
 
     fn can_apply_self_update_now(&self) -> bool {
         !self.self_update_applying
+            && self.reinstall_modal.is_none()
             && !self.has_critical_background_task()
             && !Self::self_update_blocked_by_action(&self.action_state)
     }
@@ -2781,7 +2784,9 @@ impl SharlayanGuiApp {
             UiMessage::LauncherUpdateChecked { res, manual } => {
                 self.self_update_checking = false;
                 match res {
-                    Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
+                    Ok(UpdateCheckOutcome::UpToDate {
+                        current_version, ..
+                    }) => {
                         self.self_update_checked_once = true;
                         self.available_self_update = None;
                         if manual {
@@ -2790,14 +2795,18 @@ impl SharlayanGuiApp {
                         }
                     }
                     Ok(UpdateCheckOutcome::UpdateAvailable(cand)) => {
+                        let cand = *cand;
                         self.self_update_checked_once = true;
                         let ver = cand.version.clone();
+                        let forced_reason = cand.forced_reason.clone();
                         let can_in_place = cand.install_mode.can_self_update_in_place()
                             && has_embedded_release_signing_pubkey();
                         self.available_self_update = Some(cand);
-                        if manual {
+                        if let Some(reason) = forced_reason {
+                            self.verify_banner = format!("⚠ {reason}");
+                        } else if manual {
                             self.verify_banner = if can_in_place {
-                                format!("发现新版本 v{ver}，再次点击即可校验签名并自动更新。")
+                                format!("发现新版本 v{ver}，点击「完成启动器升级」即可校验签名并自动重启升级。")
                             } else if !has_embedded_release_signing_pubkey() {
                                 format!(
                                     "发现新版本 v{ver}；当前为未内嵌发布签名公钥的本地构建，再次点击可前往发布页手动下载。"
@@ -4241,7 +4250,7 @@ impl SharlayanGuiApp {
             if !cand.install_mode.can_self_update_in_place()
                 || !has_embedded_release_signing_pubkey()
             {
-                return self.update(UiMessage::OpenExternalUrl(cand.html_url));
+                return self.update(UiMessage::OpenExternalUrl(cand.notes_url));
             }
             return self.start_self_update_apply_task(cand);
         }
@@ -4255,7 +4264,8 @@ impl SharlayanGuiApp {
         if !self.can_apply_self_update_now() {
             if !self.self_update_applying {
                 self.verify_banner =
-                    "当前正在下载补丁、校验文件或启动游戏，请等待完成后再更新启动器。".to_string();
+                    "当前正在整理合并资源、迁移游戏目录或执行其他锁定任务，请等待完成后再升级启动器。"
+                        .to_string();
             }
             return Task::none();
         }
@@ -4594,6 +4604,7 @@ impl SharlayanGuiApp {
                 let (steam_shortcut_label, steam_shortcut_disabled) =
                     self.steam_shortcut_row_state();
                 let (upd_row_title, upd_right_label, upd_busy) = self.launcher_update_row_labels();
+                let show_update_badge = self.show_launcher_update_badge();
                 let upper_panel_size = crate::ui::mica::compute_upper_panel_dimensions(
                     self.logical_viewport.width,
                     self.logical_viewport.height,
@@ -4642,6 +4653,7 @@ impl SharlayanGuiApp {
                             launcher_update_row_title: upd_row_title,
                             launcher_update_right_label: upd_right_label,
                             launcher_update_busy: upd_busy,
+                            launcher_update_badge: show_update_badge,
                             auto_check_launcher_update: self
                                 .launcher_cfg
                                 .auto_check_launcher_update,
@@ -4657,6 +4669,7 @@ impl SharlayanGuiApp {
                         focus: self.focus,
                         active_tab: self.active_dashboard_tab,
                         dc_indicator: self.dc_overall_indicator(),
+                        pref_update_dot: show_update_badge,
                         is_logged_in,
                         account_masked,
                         selected_area_open: self.selected_area_open(),
@@ -4735,7 +4748,7 @@ impl SharlayanGuiApp {
                                 "正在更新 Sharlayan",
                                 detail,
                                 None,
-                                "正在获取 SHA-256 校验文件并连接下载源...".to_string(),
+                                "正在连接下载源并校验签名...".to_string(),
                                 String::new(),
                             ),
                         }
@@ -5732,6 +5745,15 @@ mod tests {
                 ratio_0_to_1: 0.5,
                 dock_text: "50%".into(),
             }
+        ));
+        assert!(SharlayanGuiApp::self_update_blocked_by_action(
+            &BottomActionState::ApplyingPatch {
+                ratio_0_to_1: 0.4,
+                dock_text: "资源整理".into(),
+            }
+        ));
+        assert!(SharlayanGuiApp::self_update_blocked_by_action(
+            &BottomActionState::Verifying
         ));
         assert!(SharlayanGuiApp::self_update_blocked_by_action(
             &BottomActionState::CountingResources
