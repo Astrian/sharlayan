@@ -764,10 +764,10 @@ fn check_single_manifest_endpoint(
     };
 
     let selected_asset = wanted_kind.and_then(|kind| {
-        manifest
-            .assets
-            .iter()
-            .find(|a| a.kind.eq_ignore_ascii_case(kind) && a.arch.eq_ignore_ascii_case("x86_64"))
+        manifest.assets.iter().find(|a| {
+            a.kind.eq_ignore_ascii_case(kind)
+                && (a.arch.trim().is_empty() || a.arch.trim().eq_ignore_ascii_case("x86_64"))
+        })
     });
 
     let (asset_name, asset_urls, asset_sha256, asset_size_bytes) = match selected_asset {
@@ -1820,7 +1820,6 @@ mod tests {
                 "assets": [
                     {
                         "kind": "tarball",
-                        "arch": "x86_64",
                         "name": format!("sharlayan-v{version}-x86_64-linux.tar.gz"),
                         "size": tar_len,
                         "sha256": tar_hash,
@@ -1828,7 +1827,6 @@ mod tests {
                     },
                     {
                         "kind": "appimage",
-                        "arch": "x86_64",
                         "name": format!("Sharlayan-v{version}-x86_64.AppImage"),
                         "size": new_appimg.len(),
                         "sha256": appimg_sha,
