@@ -157,57 +157,6 @@ def extract_allo_kern_pairs(allo_font: TTFont, copied: dict[str, str]) -> dict[t
     return {k: v for k, v in total_kern.items() if v != 0}
 
 
-def build_cjk_punct_kern_pairs(noto_font: TTFont) -> dict[tuple[str, str], int]:
-    """Build CLREQ-style CJK consecutive punctuation compression pairs in GPOS `kern` (1000 UPM)."""
-    cmap = noto_font.getBestCmap()
-
-    def glyphs(chars: str) -> list[str]:
-        out = []
-        for ch in chars:
-            g = cmap.get(ord(ch))
-            if g:
-                out.append(g)
-        return out
-
-    cjk_open = glyphs("《【「『（〈［｛")
-    cjk_close = glyphs("》】」』）〉］｝")
-    cjk_pause = glyphs("，。、：；！？")
-    space_g = cmap.get(0x0020)
-
-    pairs: dict[tuple[str, str], int] = {}
-    # Consecutive fullwidth punctuation pairs (each fullwidth mark carries ~480u dead whitespace)
-    for g1 in cjk_close:
-        for g2 in cjk_open:
-            pairs[(g1, g2)] = -480
-        for g2 in cjk_close:
-            pairs[(g1, g2)] = -450
-        for g2 in cjk_pause:
-            pairs[(g1, g2)] = -480
-        if space_g:
-            # Gently tighten redundant ASCII space after fullwidth closing brackets (e.g. "《FF14》 12月3日")
-            pairs[(g1, space_g)] = -180
-
-    for g1 in cjk_open:
-        for g2 in cjk_open:
-            pairs[(g1, g2)] = -450
-
-    for g1 in cjk_pause:
-        for g2 in cjk_open:
-            pairs[(g1, g2)] = -480
-        for g2 in cjk_close:
-            pairs[(g1, g2)] = -420
-
-    # Tabular `7.` (`seven.tf` + `period.ss05`) loses Allo's native -124u proportional `7.` kern;
-    # restore -120u optical tuck for version numbers / decimals (e.g. `7.05`, `7.59`) while keeping
-    # digit-to-digit tabular columns strictly aligned.
-    seven_g = cmap.get(ord("7"))
-    period_g = cmap.get(ord("."))
-    if seven_g and period_g:
-        pairs[(seven_g, period_g)] = -120
-
-    return pairs
-
-
 def inject_gpos_kern(dst_font: TTFont, pairs: dict[tuple[str, str], int]) -> None:
     if not pairs or "GPOS" not in dst_font:
         return
@@ -321,8 +270,20 @@ def build_weight(
     noto["maxp"].numGlyphs = len(glyph_order)
 
     kern_pairs = extract_allo_kern_pairs(allo, copied)
-    cjk_punct_pairs = build_cjk_punct_kern_pairs(noto)
-    kern_pairs.update(cjk_punct_pairs)
+    # Optical tuck for tabular Allo numerals adjacent to decimal point (`7.05`, `64.9%`, `0.9.4`)
+    # without touching digit-to-digit tabular alignment or Noto Sans SC's factory CJK punctuation.
+    noto_cmap = noto.getBestCmap()
+    numeral_dot_overrides = {
+        ("7", "."): -120,
+        (".", "9"): -146,
+        ("9", "."): -70,
+        (".", "7"): -50,
+    }
+    for (c1, c2), val in numeral_dot_overrides.items():
+        g1 = noto_cmap.get(ord(c1))
+        g2 = noto_cmap.get(ord(c2))
+        if g1 and g2:
+            kern_pairs[(g1, g2)] = val
     inject_gpos_kern(noto, kern_pairs)
 
     noto["OS/2"].usWeightClass = wght
