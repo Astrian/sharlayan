@@ -403,6 +403,9 @@ pub enum UiMessage {
     },
     SelfUpdateApplyFinished(Result<PathBuf, String>),
     MDefBackgroundLoaded(Option<Box<crate::ui::mica::LoadedWallpaperMicaBundle>>),
+    /// Fixed official default `m_def.jpg` backdrop for the pre-login screens (`使用前须知` / `登录`),
+    /// deliberately independent of `LauncherConfig::wallpaper_key`.
+    LoginBackgroundLoaded(Option<image::Handle>),
     WallpaperThumbLoaded {
         slot_idx: usize,
         bytes: Result<Vec<u8>, String>,

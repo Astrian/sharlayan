@@ -481,6 +481,9 @@ struct SharlayanGuiApp {
     client_root: Option<PathBuf>,
     lan_ip_override: Option<String>,
     m_def_bg_image: Option<image::Handle>,
+    /// Official default silver-mist `m_def.jpg` backdrop pinned to the pre-login screens
+    /// (`使用前须知` / `登录`), so they never follow `LauncherConfig::wallpaper_key`.
+    login_bg_image: Option<image::Handle>,
     mica_wallpaper_src: Option<MicaWallpaperSource>,
     mica_dashboard_set: Option<DashboardMicaSet>,
     mica_bake_gen: u64,
@@ -710,6 +713,7 @@ impl SharlayanGuiApp {
             client_root: client_root.clone(),
             lan_ip_override: gui_cfg.lan_ip_override,
             m_def_bg_image: None,
+            login_bg_image: None,
             mica_wallpaper_src: None,
             mica_dashboard_set: None,
             mica_bake_gen: 0,
@@ -820,6 +824,7 @@ impl SharlayanGuiApp {
                 wallpaper_key_for_bg.clone(),
                 initial_viewport,
             ),
+            spawn_login_bg_task(client_root.clone(), compat_for_bg.clone()),
             spawn_bootstrap_task(client_root.filter(|p| is_valid_cn_client_root(p))),
             storage_telemetry_task,
         ];
@@ -2874,6 +2879,14 @@ impl SharlayanGuiApp {
                 }
                 Task::none()
             }
+            UiMessage::LoginBackgroundLoaded(handle) => {
+                // Keep the first successful load: the pre-login backdrop stays pinned to the official
+                // default gray regardless of later main-screen wallpaper switches.
+                if self.login_bg_image.is_none() {
+                    self.login_bg_image = handle;
+                }
+                Task::none()
+            }
             UiMessage::NativeDirectoryPicked(opt_dir) => {
                 if let Some(picked) = opt_dir {
                     let label = shorten_path_for_pref(&picked);
@@ -4518,18 +4531,21 @@ impl SharlayanGuiApp {
         let p = self.palette();
         let controller_style = self.controller_style();
 
+        // Dashboard follows the user-selected wallpaper; the pre-login screens are pinned to the
+        // official default silver-mist `m_def.jpg` and must not react to wallpaper switches.
         let active_bg = self
             .mica_dashboard_set
             .as_ref()
             .and_then(|m| m.bg_cover.as_ref())
             .or(self.m_def_bg_image.as_ref());
+        let login_bg = self.login_bg_image.as_ref();
 
         let content: Element<'_, UiMessage> = match self.screen {
             ScreenMode::GoodToKnow => view_good_to_know(GoodToKnowProps {
                 palette: p,
                 base_sans_font: self.base_sans_font,
                 focus: self.focus,
-                bg_image: active_bg,
+                bg_image: login_bg,
             }),
 
             ScreenMode::Login => view_login(LoginViewProps {
@@ -4538,7 +4554,7 @@ impl SharlayanGuiApp {
                 base_sans_font: self.base_sans_font,
                 focus: self.focus,
                 active_rail: self.active_rail,
-                bg_image: active_bg,
+                bg_image: login_bg,
                 daoyu_qr_image: self.daoyu_qr_image.as_ref(),
                 daoyu_scanned_pending_confirm: self.daoyu_scanned_pending_confirm,
                 daoyu_expired: self.daoyu_expired,
@@ -5441,6 +5457,21 @@ fn spawn_default_m_def_thumb_task(
                 .ok_or_else(|| "m_def.jpg unavailable".to_string())
         },
         |bytes| UiMessage::WallpaperThumbLoaded { slot_idx: 0, bytes },
+    )
+}
+
+/// Loads the fixed official default `m_def.jpg` (silver-mist gray) backdrop for the pre-login
+/// screens, independently of the user's main-screen wallpaper choice.
+fn spawn_login_bg_task(
+    client_root: Option<PathBuf>,
+    compat_data: Option<PathBuf>,
+) -> Task<UiMessage> {
+    perform_blocking(
+        move || {
+            load_or_fetch_m_def_background(client_root.as_deref(), compat_data.as_deref())
+                .map(image::Handle::from_bytes)
+        },
+        UiMessage::LoginBackgroundLoaded,
     )
 }
 

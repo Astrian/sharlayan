@@ -175,14 +175,12 @@ pub fn view_login<'a>(props: LoginViewProps<'a>) -> Element<'a, UiMessage> {
         props.active_rail == LoginRailItem::MobileBrowser,
         props.focus == FocusId::LoginRail(LoginRailItem::MobileBrowser),
     );
-    let divider = container(
-        horizontal_rule(1).style(move |_theme| rule::Style {
-            color: p.border_strong,
-            width: 1,
-            radius: 0.0.into(),
-            fill_mode: rule::FillMode::Full,
-        }),
-    )
+    let divider = container(horizontal_rule(1).style(move |_theme| rule::Style {
+        color: p.border_strong,
+        width: 1,
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+    }))
     .width(Length::Fixed(320.0 + FOCUS_OUTLINE_BLEED * 2.0))
     .padding(Padding::from([0.0, FOCUS_OUTLINE_BLEED]));
 
@@ -260,15 +258,19 @@ fn render_with_m_def_backdrop<'a>(
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .content_fit(ContentFit::Cover);
-            return container(stack![bg, foreground].width(Length::Fill).height(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(p.bg_app)),
-                    text_color: Some(p.text_primary),
-                    ..Default::default()
-                })
-                .into();
+            return container(
+                stack![bg, foreground]
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.bg_app)),
+                text_color: Some(p.text_primary),
+                ..Default::default()
+            })
+            .into();
         }
     }
 
@@ -363,7 +365,7 @@ fn view_daoyu_right_column<'a>(props: &LoginViewProps<'a>) -> Element<'a, UiMess
 
     let content = column![
         qr_card,
-        text("在手机上打开「叨鱼」app，点击「百宝箱」页面右上角的扫码按钮")
+        text("在手机上打开「叨鱼」app，点击「百宝箱」页右上角的扫码按钮")
             .size(FONT_XS)
             .color(p.text_primary)
             .align_x(Alignment::Center)
