@@ -43,7 +43,7 @@ sharlayan/
 ├── web/                      # 手机端局域网辅助登录前端工作区 (pnpm workspace)
 │   ├── packages/lan-client/  # @sharlayan/lan-client 纯 TS 双向密钥协商、AEAD 加密与会话状态包
 │   └── lan-auth/             # Web Components + WebJSX + UnoCSS 移动端多阶段登录 UI 壳（见 web/lan-auth/readme.md）
-├── packaging/                # AppImage 打包脚本与字体/文档封装（自动打包静态 TrueType Noto Sans SC）
+├── packaging/                # AppImage 打包脚本与字体/文档封装（自动打包 Sharlayan UI Sans，Allo + Noto Sans SC 合成）
 ├── AGENTS.md                 # 本文件（开发者与 Agent 入口）
 ├── README.md                 # 面向玩家的精简项目介绍
 ├── THIRD_PARTY_NOTICES.md    # 第三方字体、图标与开源依赖许可声明
@@ -62,7 +62,7 @@ sharlayan/
 - **逻辑画布与自适应缩放**：围绕 `960 × 540` 逻辑画布构建，内置自适应视口缩放（精确抵消 Steam `gamescope` `160×100mm` 物理 EDID 倍率，自适应 `720p`、`800p`、`1080p` 与桌面分数缩放；`16:10` 屏幕自动对称居中 Bento 区域并将壁纸 cover-crop 锚定至右下角）。
 - **独立 Mica 云母材质引擎**（`ui/mica.rs`）：支持官方主题壁纸切换与视口尺寸变更后台异步重烘焙，避免阻塞 UI 主线程。
 - **DMI 识别与模块化交互**：自动识别掌机 DMI（Steam Deck / Xbox 双套 Kenney 按键提示）；主界面采用三栏 Bento 布局（活动轮播、快捷链接、右摇杆可滚动公告流、八态 `Progress bento`）、类 Surge 四大区全服矩阵、四分类双栏偏好设置（含 5 键随机防误触重装确认与可滚动「致谢」弹窗）及 `174 × 60` 窄体悬浮底栏（左下角 900ms 长按防误触退出）。
-- **字体渲染约束**：`iced 0.13` / `swash 0.1` 不支持 `CFF2` 可变字体，且 `cosmic-text 0.12.1` 要求字重精确匹配。AppImage 统一内置静态 TrueType `NotoSansSC-Regular.ttf`（400）与 `NotoSansSC-Bold.ttf`（700），引导页标题与标语使用仓库内静态 `glyf` 子集（由 `crates/sharlayan-app/tests/font_subsets.rs` 断言覆盖）。
+- **字体渲染约束**：`iced 0.13` / `swash 0.1` 不支持 `CFF2` 可变字体，且 `cosmic-text 0.12.1` 要求字重精确匹配。AppImage 优先内置 `fonts/SharlayanUISans/{Regular,Bold}.ttf`（Allo 拉丁 + Noto Sans SC 中文静态 `glyf` 合成，400 / 700，由 `packaging/build-ui-font.py` 生成），仅在旧目录存在时回落到 `fonts/NotoSansSC/{Regular,Bold}.ttf`。引导页标题与标语使用仓库内静态 `glyf` 子集（`NotoSerifSC-Bold-Subset.ttf` 与由 Noto Sans SC 经 14° 斜切生成的 `SharlayanSans-Italic-Subset.ttf`），由 `crates/sharlayan-app/tests/font_subsets.rs` 断言覆盖；再生成命令见 Confluence `DEVELOPMENT` §2.1。
 
 ### 3.3 局域网手机网页辅助登录（LAN Companion Auth v2）
 - 按需在指定内网 IP 随机高端口启动临时 HTTP 服务，带一次性 `pair_token`、光学服务端公钥固定（`#spk`）与前端静态产物 SHA-256 锚定（`#bh` Fail-Closed + SRI + `sha256sums.txt` 启动校验）。
@@ -83,8 +83,8 @@ sharlayan/
 
 ```bash
 # Rust 静态检查与全量测试
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 
 # Web 局域网辅助登录前端测试
 cd web && pnpm test
@@ -94,10 +94,10 @@ cargo build --release -p sharlayan-app
 ```
 
 常用排障 CLI 子命令（无子命令直接运行 `sharlayan` 进入守护 + GUI 模式）：
-- `sharlayan inspect` — 检测目标目录、存储介质分类、I/O 策略、本地版本与 Proton 状态
+- `sharlayan inspect [<dir>]` — 检测目标目录、存储介质分类、I/O 策略、本地版本与 Proton 状态（唯一接受位置参数的子命令，缺省为当前目录）
 - `sharlayan servers` — 查询国服四大区实时服务器状态
-- `sharlayan update <dir> [--merge-pref better|faster]` — 执行增量更新或从零安装
-- `sharlayan verify <dir>` — 执行资产快速/深度校验
+- `sharlayan update --game-dir <dir> [--merge-pref better|faster] [--check-only]` — 执行增量更新或从零安装（`--game-dir` 与 `--game-root` 等价）
+- `sharlayan verify --game-dir <dir> [--recent|--deep] [--repair]` — 执行资产快速/深度校验与修复
 - `sharlayan prepare-compat` / `launch` / `logout` — 兼容层准备、启动游戏与注销会话
 
 ---
