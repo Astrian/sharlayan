@@ -170,6 +170,57 @@ class GenUpdateManifestTests(unittest.TestCase):
                     policy_path=policy_path,
                 )
 
+    def test_embeds_and_sanitizes_optional_tag_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            release_dir, policy_path, _, _ = self._setup_fixture(tmp)
+
+            # Trivial default tag message ("Release v0.2.0") is omitted
+            trivial = tmp / "trivial.md"
+            trivial.write_text("Release v0.2.0\n", encoding="utf-8")
+            m_trivial = MOD.build_manifest(
+                tag="v0.2.0",
+                channel="beta",
+                release_dir=release_dir,
+                base_url="https://sharlayan.astrianzheng.cn",
+                github_repo="Astrian/sharlayan",
+                notes_url="https://github.com/Astrian/sharlayan/releases/tag/v0.2.0",
+                policy_path=policy_path,
+                notes_file=trivial,
+            )
+            self.assertNotIn("notes", m_trivial)
+
+            # Rich CJK release notes are embedded cleanly
+            notes_file = tmp / "notes.md"
+            notes_file.write_text("- 新增双源自动更新\n- 修复背景图裁切\n", encoding="utf-8")
+            m_rich = MOD.build_manifest(
+                tag="v0.2.0",
+                channel="beta",
+                release_dir=release_dir,
+                base_url="https://sharlayan.astrianzheng.cn",
+                github_repo="Astrian/sharlayan",
+                notes_url="https://github.com/Astrian/sharlayan/releases/tag/v0.2.0",
+                policy_path=policy_path,
+                notes_file=notes_file,
+            )
+            self.assertEqual(m_rich["notes"], "- 新增双源自动更新\n- 修复背景图裁切")
+
+            # Oversized notes are truncated within MAX_NOTES_BYTES on a valid UTF-8 boundary
+            huge = tmp / "huge.md"
+            huge.write_text("更新内容：" + ("测试" * 1000), encoding="utf-8")
+            m_huge = MOD.build_manifest(
+                tag="v0.2.0",
+                channel="beta",
+                release_dir=release_dir,
+                base_url="https://sharlayan.astrianzheng.cn",
+                github_repo="Astrian/sharlayan",
+                notes_url="https://github.com/Astrian/sharlayan/releases/tag/v0.2.0",
+                policy_path=policy_path,
+                notes_file=huge,
+            )
+            self.assertLessEqual(len(m_huge["notes"].encode("utf-8")), MOD.MAX_NOTES_BYTES)
+            self.assertTrue(m_huge["notes"].endswith("…"))
+
 
 if __name__ == "__main__":
     unittest.main()

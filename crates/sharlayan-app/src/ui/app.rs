@@ -4654,6 +4654,11 @@ impl SharlayanGuiApp {
                             launcher_update_right_label: upd_right_label,
                             launcher_update_busy: upd_busy,
                             launcher_update_badge: show_update_badge,
+                            launcher_update_notes: self
+                                .available_self_update
+                                .as_ref()
+                                .map(|c| c.notes.as_str())
+                                .filter(|s| !s.is_empty()),
                             auto_check_launcher_update: self
                                 .launcher_cfg
                                 .auto_check_launcher_update,

@@ -264,6 +264,18 @@ jobs:
           (cd release-out && sha256sum "$TAR_NAME" "$APPIMG_NAME" > SHA256SUMS.txt)
           cat release-out/SHA256SUMS.txt
 
+          # Extract annotated/signed tag body (strips SSH/GPG signature block automatically).
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}" || true
+          fi
+          RAW_TAG_NOTES="$(git tag -l --format='%(contents)' "${TAG}" || true)"
+          TAG_NOTES_TRIMMED="$(printf '%s' "$RAW_TAG_NOTES" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [[ -n "$TAG_NOTES_TRIMMED" && "${TAG_NOTES_TRIMMED,,}" != "release ${TAG,,}" && "${TAG_NOTES_TRIMMED,,}" != "${TAG,,}" ]]; then
+            printf '%s\n' "$RAW_TAG_NOTES" > release-out/RELEASE_NOTES.md
+          else
+            : > release-out/RELEASE_NOTES.md
+          fi
+
           python3 packaging/gen-update-manifest.py \
             --tag "${TAG}" \
             --channel "${UPDATE_CHANNEL}" \
@@ -271,6 +283,7 @@ jobs:
             --base-url "${UPDATE_BASE}" \
             --github-repo "${GITHUB_REPOSITORY}" \
             --notes-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
+            --notes-file release-out/RELEASE_NOTES.md \
             --policy packaging/release-policy.json \
             --out release-out/latest.json
           cat release-out/latest.json
@@ -496,6 +509,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: false
+          body_path: release-out/RELEASE_NOTES.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: gh-release/*

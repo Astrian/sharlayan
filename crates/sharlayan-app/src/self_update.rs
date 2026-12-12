@@ -158,6 +158,8 @@ pub struct ReleaseUpdateCandidate {
     pub source: ManifestSource,
     /// Browser release notes page URL (HTTPS-verified or fallback).
     pub notes_url: String,
+    /// Optional concise release notes embedded in signed `latest.json` (extracted from signed git tag).
+    pub notes: String,
     /// Non-`None` when current version is revoked or below `min_supported` (advisory banner only).
     pub forced_reason: Option<String>,
     /// Selected binary asset filename (`Sharlayan-v0.2.0-x86_64.AppImage` or `sharlayan-v0.2.0-x86_64-linux.tar.gz`).
@@ -196,6 +198,8 @@ struct UpdateManifest {
     published_at: String,
     #[serde(default)]
     notes_url: String,
+    #[serde(default)]
+    notes: String,
     #[serde(default)]
     min_supported: String,
     #[serde(default)]
@@ -764,10 +768,10 @@ fn check_single_manifest_endpoint(
     };
 
     let selected_asset = wanted_kind.and_then(|kind| {
-        manifest
-            .assets
-            .iter()
-            .find(|a| a.kind.eq_ignore_ascii_case(kind) && a.arch.eq_ignore_ascii_case("x86_64"))
+        manifest.assets.iter().find(|a| {
+            a.kind.eq_ignore_ascii_case(kind)
+                && (a.arch.trim().is_empty() || a.arch.trim().eq_ignore_ascii_case("x86_64"))
+        })
     });
 
     let (asset_name, asset_urls, asset_sha256, asset_size_bytes) = match selected_asset {
@@ -807,6 +811,7 @@ fn check_single_manifest_endpoint(
     };
 
     let notes_url = sanitize_notes_url(&manifest.notes_url, allow_loopback);
+    let notes = manifest.notes.trim().to_string();
 
     Ok(UpdateCheckOutcome::UpdateAvailable(Box::new(
         ReleaseUpdateCandidate {
@@ -815,6 +820,7 @@ fn check_single_manifest_endpoint(
             channel: UPDATE_CHANNEL.to_string(),
             source: ep.source,
             notes_url,
+            notes,
             forced_reason,
             asset_name,
             asset_urls,
@@ -1638,6 +1644,7 @@ mod tests {
                 channel: UPDATE_CHANNEL.into(),
                 source: ManifestSource::PrimaryCdn,
                 notes_url: GITHUB_RELEASES_HTML_URL.into(),
+                notes: String::new(),
                 forced_reason: None,
                 asset_name: "sharlayan-v0.2.0-x86_64-linux.tar.gz".into(),
                 asset_urls: vec![format!(
@@ -1820,7 +1827,6 @@ mod tests {
                 "assets": [
                     {
                         "kind": "tarball",
-                        "arch": "x86_64",
                         "name": format!("sharlayan-v{version}-x86_64-linux.tar.gz"),
                         "size": tar_len,
                         "sha256": tar_hash,
@@ -1828,7 +1834,6 @@ mod tests {
                     },
                     {
                         "kind": "appimage",
-                        "arch": "x86_64",
                         "name": format!("Sharlayan-v{version}-x86_64.AppImage"),
                         "size": new_appimg.len(),
                         "sha256": appimg_sha,

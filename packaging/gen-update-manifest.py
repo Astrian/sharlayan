@@ -23,6 +23,7 @@ SCHEMA_VERSION = 1
 ALLOWED_CHANNELS = ("beta", "stable")
 MAX_ASSET_BYTES = 256 * 1024 * 1024
 MAX_MANIFEST_BYTES = 32 * 1024
+MAX_NOTES_BYTES = 2048
 
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -80,6 +81,23 @@ def load_policy(policy_path: Path, current_version: str) -> tuple[str | None, li
     return min_supported, revoked
 
 
+def sanitize_release_notes(raw: str, tag: str) -> str:
+    """Normalize optional tag release notes, dropping trivial default 'Release vX.Y.Z' lines."""
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return ""
+    if normalized.lower() in {f"release {tag}".lower(), tag.lower()}:
+        return ""
+    encoded = normalized.encode("utf-8")
+    if len(encoded) <= MAX_NOTES_BYTES:
+        return normalized
+    # Truncate cleanly on a UTF-8 character boundary with an ellipsis marker.
+    ellipsis = "\n…"
+    budget = MAX_NOTES_BYTES - len(ellipsis.encode("utf-8"))
+    cut = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    return cut + ellipsis
+
+
 def build_manifest(
     *,
     tag: str,
@@ -90,6 +108,7 @@ def build_manifest(
     notes_url: str,
     policy_path: Path,
     published_at: str | None = None,
+    notes_file: Path | None = None,
 ) -> dict:
     m = TAG_RE.match(tag)
     if not m:
@@ -166,6 +185,13 @@ def build_manifest(
         "revoked": revoked,
         "assets": assets,
     }
+    if notes_file is not None and notes_file.is_file():
+        clean_notes_text = sanitize_release_notes(
+            notes_file.read_text(encoding="utf-8", errors="replace"),
+            tag,
+        )
+        if clean_notes_text:
+            manifest["notes"] = clean_notes_text
     return manifest
 
 
@@ -208,6 +234,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to release-policy.json (default: packaging/release-policy.json)",
     )
     parser.add_argument(
+        "--notes-file",
+        default=None,
+        type=Path,
+        help="Optional UTF-8 Markdown/text release notes file (e.g. extracted from annotated git tag)",
+    )
+    parser.add_argument(
         "--published-at",
         default=None,
         help="Optional RFC3339 UTC timestamp override (for deterministic tests)",
@@ -232,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
         notes_url=args.notes_url,
         policy_path=args.policy,
         published_at=args.published_at,
+        notes_file=args.notes_file,
     )
     encoded = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     if len(encoded) > MAX_MANIFEST_BYTES:
