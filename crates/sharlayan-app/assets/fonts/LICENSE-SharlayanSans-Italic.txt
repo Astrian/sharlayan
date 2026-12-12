@@ -1,7 +1,6 @@
 SharlayanSans-Italic-Subset.ttf
 Derived from Noto Sans SC Regular (`NotoSansSC-Regular.ttf`), Copyright 2014-2021 Adobe
-(http://www.adobe.com/), Google LLC. Licensed under the SIL Open Font License, Version 1.1
-(matching the Sharlayan workspace `MIT OR Apache-2.0` license).
+(http://www.adobe.com/), Google LLC. Licensed under the SIL Open Font License, Version 1.1.
 https://openfontlicense.org/open-font-license-official-text/
 
 Note: Linux CJK system fonts (`MiSans`, `Noto Sans CJK SC`) do not ship dedicated

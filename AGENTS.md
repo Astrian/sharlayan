@@ -110,7 +110,7 @@ cargo build --release -p sharlayan-app
 | `dev` | **集成分支**，日常开发与合并的汇聚点 | 主题分支经 PR 合入 |
 | `feat/*`、`fix/*` 等 | 短生命周期主题分支 | 直接推送，PR 目标 `dev` |
 
-- **门禁**：`.github/workflows/qa.yml`（`QA Gate`）在**任意分支推送**与**任意 PR** 上都会运行，包含 `Mobile Portal & LAN Crypto QA`、`Rust Hydration, Mock CDN, COM Bridge & UI QA`、`Portable Linux Bundle Dry Run` 三个 job。三者全绿是合入的最低条件，请在 GitHub 仓库设置中把它们设为 `main` / `dev` 的 required status checks。
+- **门禁**：`.github/workflows/qa.yml`（`QA Gate`）在**任意分支推送**与**任意 PR** 上都会运行，包含 `Mobile Portal & LAN Crypto QA`、`Rust Hydration, Mock CDN, COM Bridge & UI QA`、`Portable Linux Bundle Dry Run (ubuntu-22.04 / glibc 2.35)` 三个 job。三者全绿是合入的最低条件，请在 GitHub 仓库设置中把它们设为 `main` / `dev` 的 required status checks。
 - **发版**：`dev` → PR → `main` 合并后，在 `main` 上打 `vX.Y.Z` 标签以触发 `.github/workflows/release.yml`。`release.yml` 会强制校验 **标签提交必须可从 `main` 到达** 且 **版本号严格大于现存最大标签**，否则拒绝发布（自更新器不接受非递增版本，这类发布会"成功"但所有设备静默无更新）。
 - **版本号**：手工在根 `Cargo.toml` 的 `[workspace.package] version` 单点递增（四个 crate 均为 `version.workspace = true`），不使用自动递增工具；`release.yml` 已断言标签与 Cargo 版本一致。
 - 完整规则（含 GitHub 侧 required checks 配置清单与并发去重机制）见 Confluence `BRANCHING`。
