@@ -32,7 +32,7 @@ All third-party icons, fonts, and open-source libraries bundled in this reposito
 - **Copyright**: Copyright Google LLC
 - **Source**: https://fonts.google.com/noto
 - **License**: SIL Open Font License, Version 1.1 (`OFL-1.1`)
-- **Usage**: Embedded display serif bold subset (`NotoSerifSC-Bold-Subset.ttf`) and CJK sans-serif glyphs merged into the `Sharlayan UI Sans` static TrueType bundle (`SharlayanUISans-Regular.ttf`, `SharlayanUISans-Bold.ttf`).
+- **Usage**: Embedded display serif bold subset (`NotoSerifSC-Bold-Subset.ttf`), CJK sans-serif glyphs merged into the `Sharlayan UI Sans` static TrueType bundle (`SharlayanUISans-Regular.ttf`, `SharlayanUISans-Bold.ttf`), and the 14°-sheared italic UI subset (`SharlayanSans-Italic-Subset.ttf`, renamed to `Sharlayan Sans` with no Reserved Font Name).
 
 ---
 
