@@ -77,16 +77,17 @@ class StageInitialConn extends HTMLElement {
 				</div>
 				<p>请确认在另一台设备上已经看到相同的验证码。</p>
 				<p>
-					这一步骤用于确认登录设备，并确保登录过程安全可靠。
+					这一步骤用于确认登录设备，并确保登录过程安全可靠。如需使用静态密码登录且目前在公共
+					Wi-Fi 环境下，建议切换到个人热点再进行登录。
 					{/* Placeholder: will link to repository wiki */}
-					<a
+					{/* <a
 						href="https://github.com/Astrian/sharlayan/wiki"
 						target="_blank"
 						rel="noopener noreferrer"
 						class="text-emerald-500"
 					>
 						了解更多...
-					</a>
+					</a> */}
 				</p>
 				{this._errorMsg ? (
 					<div

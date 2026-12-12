@@ -486,6 +486,7 @@ export class LanAuthSession {
 						tier: "fatal",
 					},
 				)
+				this.clearTabKeyPair()
 				this.dispose()
 				for (const listener of this.fatalListeners) {
 					listener(timeoutErr)

@@ -33,7 +33,7 @@ use sharlayan_core::proton::{
 use sharlayan_core::region::{DataCenterRoute, RegionProvider, SensitiveTicket};
 use sharlayan_core::steam_shortcut::{
     graceful_shutdown_steam_and_wait, install_sharlayan_steam_shortcut, is_steam_client_running,
-    relaunch_steam_background,
+    relaunch_steam_background, remove_sharlayan_steam_shortcut,
 };
 use sharlayan_core::storage::IoSchedulePolicy;
 use sharlayan_core::verify::{
@@ -80,6 +80,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         Some("logout") => cmd_logout(),
         Some("add-to-steam") => cmd_add_to_steam(&args[1..]),
         Some("self-update") => cmd_self_update(&args[1..]),
+        Some("uninstall") => cmd_uninstall(&args[1..]),
         Some("--help") | Some("-h") | Some("help") => {
             print_help();
             Ok(())
@@ -108,6 +109,7 @@ fn print_help() {
     println!("  sharlayan logout                             清除本机 0600 权限保存的盛趣登录态");
     println!("  sharlayan add-to-steam [--restart-steam]     将 Sharlayan 与全套封面添加至本地 Steam 游戏库");
     println!("  sharlayan self-update [--check-only]         检查并原子更新 Sharlayan 启动器自身");
+    println!("  sharlayan uninstall [--purge] [--yes]        卸载启动器、桌面快捷方式与 Steam 库条目（保留游戏本体）");
     println!();
     println!("通用路径选项:");
     println!("  --compat-data <dir>   指定 STEAM_COMPAT_DATA_PATH (如 .../ff14-cn/compatdata)");
@@ -713,6 +715,246 @@ fn cmd_add_to_steam(args: &[String]) -> Result<(), String> {
         println!("正在后台重新拉起 Steam 客户端...");
         relaunch_steam_background();
     }
+    Ok(())
+}
+
+fn cmd_uninstall(args: &[String]) -> Result<(), String> {
+    let mut purge = false;
+    let mut assume_yes = false;
+    let mut restart_steam = false;
+    for arg in args {
+        match arg.as_str() {
+            "--purge" => purge = true,
+            "--yes" | "-y" => assume_yes = true,
+            "--restart-steam" => restart_steam = true,
+            "--help" | "-h" => {
+                println!("用法: sharlayan uninstall [--purge] [--yes] [--restart-steam]");
+                println!();
+                println!("默认卸载范围:");
+                println!("  - 移除 ~/.local/opt/sharlayan 与 ~/.local/bin/sharlayan（或当前可写 AppImage）");
+                println!("  - 移除桌面快捷方式与图标 (~/.local/share/applications/sharlayan.desktop)");
+                println!("  - 从 Steam shortcuts.vdf 移除 Sharlayan 快捷方式与封面图");
+                println!("  - 保留游戏本体目录、启动器配置、登录会话与 Proton Prefix");
+                println!();
+                println!("选项:");
+                println!("  --purge           额外安全销毁登录会话并清理配置、缓存、Proton Prefix 与 SDO 组件（仍绝不删除游戏本体目录）");
+                println!("  --yes, -y         跳过交互式确认提示");
+                println!("  --restart-steam   卸载前安全关闭运行中的 Steam，移除条目后再后台重启");
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "uninstall 未知参数 `{other}`（支持 --purge / --yes / --restart-steam）"
+                ));
+            }
+        }
+    }
+
+    let home = env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "无法解析 $HOME 环境变量".to_string())?;
+
+    let cfg = LauncherConfig::default_path()
+        .as_deref()
+        .map(LauncherConfig::load_from)
+        .unwrap_or_default();
+    let install_mode = self_update::detect_install_mode();
+
+    let opt_dir = home.join(".local/opt/sharlayan");
+    let bin_link = home.join(".local/bin/sharlayan");
+    let desktop_file = home.join(".local/share/applications/sharlayan.desktop");
+    let icon_file = home.join(".local/share/icons/hicolor/scalable/apps/sharlayan.svg");
+    let config_dir = env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("sharlayan");
+    let data_dir = env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("sharlayan");
+    let cache_dir = env::var_os("XDG_CACHE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cache"))
+        .join("sharlayan");
+    let sharlayan_home = home.join(".sharlayan");
+    let prefix_dir = default_sharlayan_prefix_dir();
+    let sdo_dir = default_sharlayan_sdo_dir();
+    let default_game_bin = default_sharlayan_game_bin_dir();
+
+    println!("即将卸载 Sharlayan 启动器：");
+    match &install_mode {
+        self_update::InstallMode::AppImage { appimage_path } => {
+            println!("  - AppImage 文件: {}", appimage_path.display());
+        }
+        self_update::InstallMode::StandaloneDir { exe_path, .. } => {
+            println!("  - 启动器程序: {}", exe_path.display());
+        }
+        self_update::InstallMode::ManagedReadOnly { reason } => {
+            println!("  - 提示: {reason}（不会删除系统只读目录中的程序，仅清理用户空间残留与 Steam 快捷方式）");
+        }
+    }
+    if opt_dir.exists() {
+        println!("  - 安装目录: {}", opt_dir.display());
+    }
+    if bin_link.symlink_metadata().is_ok() {
+        println!("  - 命令行入口: {}", bin_link.display());
+    }
+    if desktop_file.exists() || icon_file.exists() {
+        println!("  - 桌面快捷方式与图标: {}", desktop_file.display());
+    }
+    println!("  - Steam 游戏库中的 Sharlayan 快捷方式与封面图");
+
+    if purge {
+        println!("  - [--purge] 安全销毁登录会话并清理配置/数据/缓存/Proton Prefix/SDO 组件:");
+        println!("      {}, {}, {}", config_dir.display(), data_dir.display(), cache_dir.display());
+        println!("      {}, {}", prefix_dir.display(), sdo_dir.display());
+    } else {
+        println!("  - 保留: 启动器配置、登录会话与 Proton Prefix（如需一并清理请追加 --purge）");
+    }
+
+    let preserved_game_dir = cfg
+        .game_root_path
+        .clone()
+        .unwrap_or_else(|| default_game_bin.clone());
+    println!(
+        "  - 绝不删除游戏本体目录: {}（如需释放空间请手动删除）",
+        preserved_game_dir.display()
+    );
+
+    if !assume_yes {
+        // SAFETY: `isatty` is a standard POSIX query on STDIN_FILENO (fd 0).
+        let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) != 0 };
+        if !is_tty {
+            return Err("非交互终端下卸载需要显式传入 --yes 参数确认".to_string());
+        }
+        print!("确认继续卸载？[y/N] ");
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("读取确认输入失败: {e}"))?;
+        let trimmed = answer.trim();
+        if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
+            println!("已取消卸载。");
+            return Ok(());
+        }
+    }
+
+    // 1. Remove Steam shortcut & grid artwork
+    let steam_was_running = is_steam_client_running();
+    if steam_was_running && restart_steam && !is_gamescope_compositor() {
+        println!("正在安全关闭运行中的 Steam 客户端以移除快捷方式...");
+        let _ = graceful_shutdown_steam_and_wait(Duration::from_secs(18));
+    }
+    match remove_sharlayan_steam_shortcut(cfg.steam_root_path.as_deref()) {
+        Ok(out) if out.removed_entries > 0 => {
+            println!(
+                "✓ 已从 {} 个 Steam 账号库移除 Sharlayan 快捷方式与 {} 张封面图",
+                out.profiles_updated, out.removed_grid_files
+            );
+            if steam_was_running && !restart_steam {
+                println!("  提示: 检测到 Steam 正在运行，重启 Steam 后列表将刷新。");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("警告: 移除 Steam 快捷方式失败（已跳过）: {e}");
+        }
+    }
+    if steam_was_running && restart_steam && !is_gamescope_compositor() {
+        println!("正在后台重新拉起 Steam 客户端...");
+        relaunch_steam_background();
+    }
+
+    // 2. Remove desktop entry & icon
+    for path in [&desktop_file, &icon_file] {
+        if path.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    if let Some(app_dir) = desktop_file.parent() {
+        let _ = Command::new("update-desktop-database")
+            .arg(app_dir)
+            .status();
+    }
+    let _ = Command::new("gtk-update-icon-cache")
+        .args(["-f", "-t"])
+        .arg(home.join(".local/share/icons/hicolor"))
+        .status();
+
+    // 3. Remove ~/.local/bin/sharlayan symlink / entry
+    if bin_link.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&bin_link);
+    }
+
+    // 4. Remove user-space launcher binary / install directory
+    match &install_mode {
+        self_update::InstallMode::AppImage { appimage_path } => {
+            let _ = fs::remove_file(appimage_path);
+            let old = PathBuf::from(format!("{}.old", appimage_path.display()));
+            let _ = fs::remove_file(&old);
+        }
+        self_update::InstallMode::StandaloneDir { exe_path, .. } => {
+            if !exe_path.starts_with(&opt_dir) {
+                let _ = fs::remove_file(exe_path);
+                let old = PathBuf::from(format!("{}.old", exe_path.display()));
+                let _ = fs::remove_file(&old);
+            }
+        }
+        self_update::InstallMode::ManagedReadOnly { .. } => {}
+    }
+    if opt_dir.exists() {
+        fs::remove_dir_all(&opt_dir)
+            .map_err(|e| format!("清理安装目录 {} 失败: {e}", opt_dir.display()))?;
+    }
+
+    // 5. Optional --purge: securely wipe session & remove launcher config/cache/prefix/sdo
+    //    (NEVER delete configured game_dir or ~/.sharlayan/game_bin!)
+    if purge {
+        if let Some(session_path) = SavedAuthSession::default_cn_path() {
+            if session_path.exists() {
+                let _ = SavedAuthSession::clear_private(&session_path);
+            }
+        }
+
+        let protected_game_paths: Vec<PathBuf> = [Some(default_game_bin), cfg.game_root_path.clone()]
+            .into_iter()
+            .flatten()
+            .map(|p| fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+
+        let is_protected_dir = |candidate: &Path| -> bool {
+            let canon = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+            protected_game_paths
+                .iter()
+                .any(|g| g == &canon || g.starts_with(&canon))
+        };
+
+        for dir in [&config_dir, &data_dir, &cache_dir, &prefix_dir, &sdo_dir] {
+            if !dir.exists() {
+                continue;
+            }
+            if is_protected_dir(dir) {
+                eprintln!(
+                    "跳过 {}: 该目录包含已配置的游戏本体路径",
+                    dir.display()
+                );
+                continue;
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // Only remove ~/.sharlayan itself if it is completely empty (preserves game_bin/).
+        if sharlayan_home.is_dir() {
+            let _ = fs::remove_dir(&sharlayan_home);
+        }
+    }
+
+    println!("✓ Sharlayan 已卸载完成。");
     Ok(())
 }
 

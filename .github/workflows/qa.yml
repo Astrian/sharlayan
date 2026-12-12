@@ -64,6 +64,7 @@ jobs:
         run: |
           pnpm run build
           test -f dist/sha256sums.txt
+          grep -q 'integrity="sha384-' dist/index.html
           (cd dist && sha256sum -c sha256sums.txt)
 
       - name: Upload lan-auth-dist artifact

@@ -813,7 +813,7 @@ impl SharlayanGuiApp {
             selected_wallpaper_slot: 0,
         };
         let storage_telemetry_task = app.spawn_storage_telemetry_task();
-        app.refresh_steam_shortcut_telemetry();
+        let steam_shortcut_telemetry_task = app.spawn_steam_shortcut_telemetry_task(false);
 
         let auto_check_on_boot = app.launcher_cfg.auto_check_launcher_update;
         let initial_viewport = app.logical_viewport;
@@ -827,6 +827,7 @@ impl SharlayanGuiApp {
             spawn_login_bg_task(client_root.clone(), compat_for_bg.clone()),
             spawn_bootstrap_task(client_root.filter(|p| is_valid_cn_client_root(p))),
             storage_telemetry_task,
+            steam_shortcut_telemetry_task,
         ];
         if auto_check_on_boot {
             app.self_update_checking = true;
@@ -979,9 +980,22 @@ impl SharlayanGuiApp {
             .unwrap_or("自动")
     }
 
-    fn refresh_steam_shortcut_telemetry(&mut self) {
-        self.steam_shortcut_status =
-            detect_steam_shortcut_status(self.launcher_cfg.steam_root_path.as_deref());
+    /// Probes `shortcuts.vdf` (and optionally whether Steam is running) off the UI thread so disk
+    /// and `/proc` scans never block rendering.
+    fn spawn_steam_shortcut_telemetry_task(&self, trigger_row_action: bool) -> Task<UiMessage> {
+        let steam_root = self.launcher_cfg.steam_root_path.clone();
+        perform_blocking(
+            move || {
+                let status = detect_steam_shortcut_status(steam_root.as_deref());
+                let steam_running = trigger_row_action && is_steam_client_running();
+                (status, steam_running)
+            },
+            move |(status, steam_running)| UiMessage::SteamShortcutTelemetryLoaded {
+                status,
+                trigger_row_action,
+                steam_running,
+            },
+        )
     }
 
     /// Returns `(right_label, disabled)` for the「添加到 Steam 游戏库」preference row.
@@ -2772,14 +2786,43 @@ impl SharlayanGuiApp {
             }
 
             // --- Async Completions ---
+            UiMessage::SteamShortcutTelemetryLoaded {
+                status,
+                trigger_row_action,
+                steam_running,
+            } => {
+                self.steam_shortcut_status = status;
+                if !trigger_row_action || self.steam_shortcut_busy || is_gamescope_compositor() {
+                    return Task::none();
+                }
+                if matches!(
+                    self.steam_shortcut_status,
+                    SteamShortcutStatus::NoSteamUserdata
+                ) {
+                    return Task::none();
+                }
+                if steam_running
+                    || matches!(
+                        self.steam_shortcut_status,
+                        SteamShortcutStatus::Added {
+                            exe_matches_current: true,
+                            ..
+                        }
+                    )
+                {
+                    return self.update(UiMessage::OpenPrefContextMenu(
+                        PrefContextMenuKind::SteamShortcut,
+                    ));
+                }
+                self.start_steam_shortcut_install_task(false)
+            }
             UiMessage::SteamShortcutInstallFinished(res) => {
                 self.steam_shortcut_busy = false;
-                self.refresh_steam_shortcut_telemetry();
                 match res {
                     Ok(msg) => self.verify_banner = msg,
                     Err(err) => self.verify_banner = format!("添加到 Steam 游戏库失败: {err}"),
                 }
-                Task::none()
+                self.spawn_steam_shortcut_telemetry_task(false)
             }
             UiMessage::LauncherUpdateChecked { res, manual } => {
                 self.self_update_checking = false;
@@ -4181,29 +4224,7 @@ impl SharlayanGuiApp {
         if self.steam_shortcut_busy || is_gamescope_compositor() {
             return Task::none();
         }
-        self.refresh_steam_shortcut_telemetry();
-        if matches!(
-            self.steam_shortcut_status,
-            SteamShortcutStatus::NoSteamUserdata
-        ) {
-            return Task::none();
-        }
-
-        if is_steam_client_running()
-            || matches!(
-                self.steam_shortcut_status,
-                SteamShortcutStatus::Added {
-                    exe_matches_current: true,
-                    ..
-                }
-            )
-        {
-            return self.update(UiMessage::OpenPrefContextMenu(
-                PrefContextMenuKind::SteamShortcut,
-            ));
-        }
-
-        self.start_steam_shortcut_install_task(false)
+        self.spawn_steam_shortcut_telemetry_task(true)
     }
 
     fn start_steam_shortcut_install_task(&mut self, restart_steam: bool) -> Task<UiMessage> {

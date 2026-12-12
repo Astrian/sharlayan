@@ -14,6 +14,10 @@ mkdir -p "$OPT_DIR" "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 install -m 0755 "${SCRIPT_DIR}/sharlayan" "${OPT_DIR}/sharlayan.new"
 mv -f "${OPT_DIR}/sharlayan.new" "${OPT_DIR}/sharlayan"
 
+if [[ -f "${SCRIPT_DIR}/uninstall.sh" ]]; then
+    install -m 0755 "${SCRIPT_DIR}/uninstall.sh" "${OPT_DIR}/uninstall.sh"
+fi
+
 if [[ -d "${SCRIPT_DIR}/lan-auth-dist" ]]; then
     rm -rf "${OPT_DIR}/lan-auth-dist.new"
     cp -r "${SCRIPT_DIR}/lan-auth-dist" "${OPT_DIR}/lan-auth-dist.new"
@@ -34,10 +38,34 @@ if [[ -f "${SCRIPT_DIR}/sharlayan.desktop" ]]; then
     chmod 0644 "${APP_DIR}/sharlayan.desktop"
 fi
 
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+fi
+
 echo "✓ Sharlayan 已安装至 ${OPT_DIR}/sharlayan"
 echo "  命令行入口: ${BIN_DIR}/sharlayan"
 echo "  桌面快捷方式: ${APP_DIR}/sharlayan.desktop"
+echo "  卸载方式: sharlayan uninstall（或 ${OPT_DIR}/uninstall.sh）"
 
-if [[ "${1:-}" == "--add-to-steam" ]]; then
-    "${OPT_DIR}/sharlayan" add-to-steam || true
+ADD_TO_STEAM=0
+RESTART_STEAM=0
+for arg in "$@"; do
+    case "$arg" in
+        --add-to-steam) ADD_TO_STEAM=1 ;;
+        --restart-steam)
+            ADD_TO_STEAM=1
+            RESTART_STEAM=1
+            ;;
+    esac
+done
+
+if [[ "$ADD_TO_STEAM" -eq 1 ]]; then
+    if [[ "$RESTART_STEAM" -eq 1 ]]; then
+        "${OPT_DIR}/sharlayan" add-to-steam --restart-steam || true
+    else
+        "${OPT_DIR}/sharlayan" add-to-steam || true
+    fi
 fi

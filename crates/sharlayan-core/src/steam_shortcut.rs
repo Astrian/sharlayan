@@ -101,6 +101,13 @@ pub struct SteamShortcutInstallOutcome {
     pub was_updated_in_place: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SteamShortcutRemoveOutcome {
+    pub profiles_updated: usize,
+    pub removed_entries: usize,
+    pub removed_grid_files: usize,
+}
+
 /// Computes Steam's unsigned 32-bit Non-Steam Shortcut `appid`:
 /// `CRC32(quoted_exe + app_name) | 0x8000_0000`.
 pub fn compute_non_steam_appid(quoted_exe: &str, app_name: &str) -> u32 {
@@ -456,6 +463,77 @@ pub fn install_sharlayan_steam_shortcut(
     let exe_path = resolve_launcher_shortcut_exe()?;
     let icon_dir = persistent_steam_icon_dir();
     install_sharlayan_steam_shortcut_to_profiles(&profiles, &exe_path, &icon_dir, artwork)
+}
+
+/// Removes Sharlayan Non-Steam Shortcut entries and their 5 custom Grid artworks across the
+/// supplied Steam `userdata/<uid>` profiles, preserving all other shortcuts losslessly.
+pub fn remove_sharlayan_steam_shortcut_from_profiles(
+    userdata_dirs: &[PathBuf],
+    persistent_icon_dir: &Path,
+) -> Result<SteamShortcutRemoveOutcome, String> {
+    let mut outcome = SteamShortcutRemoveOutcome::default();
+
+    for prof in userdata_dirs {
+        let cfg_dir = prof.join("config");
+        let grid_dir = cfg_dir.join("grid");
+        let vdf_path = cfg_dir.join("shortcuts.vdf");
+        if !vdf_path.is_file() {
+            continue;
+        }
+        let raw = fs::read(&vdf_path)
+            .map_err(|e| format!("读取 {} 失败: {e}", vdf_path.display()))?;
+        if raw.is_empty() {
+            continue;
+        }
+        let mut doc = parse_binary_vdf_doc(&raw)?;
+        let removed_appids = remove_sharlayan_from_vdf(&mut doc.entries);
+        if removed_appids.is_empty() {
+            continue;
+        }
+
+        let bak_path = cfg_dir.join("shortcuts.vdf.sharlayan.bak");
+        let _ = fs::write(&bak_path, &raw);
+
+        let encoded = encode_binary_vdf_doc(&doc);
+        write_atomic_file(&vdf_path, &encoded)?;
+
+        for appid in &removed_appids {
+            for name in [
+                format!("{appid}.png"),
+                format!("{appid}p.png"),
+                format!("{appid}_hero.png"),
+                format!("{appid}_logo.png"),
+                format!("{appid}_icon.png"),
+            ] {
+                let p = grid_dir.join(name);
+                if p.is_file() && fs::remove_file(&p).is_ok() {
+                    outcome.removed_grid_files += 1;
+                }
+            }
+        }
+
+        outcome.profiles_updated += 1;
+        outcome.removed_entries += removed_appids.len();
+    }
+
+    let stable_icon_path = persistent_icon_dir.join("sharlayan_icon.png");
+    if stable_icon_path.is_file() {
+        let _ = fs::remove_file(&stable_icon_path);
+    }
+    if persistent_icon_dir.is_dir() {
+        let _ = fs::remove_dir(persistent_icon_dir);
+    }
+
+    Ok(outcome)
+}
+
+/// High-level entry point discovering local Steam profiles and removing Sharlayan + Grid artwork.
+pub fn remove_sharlayan_steam_shortcut(
+    explicit_steam_root: Option<&Path>,
+) -> Result<SteamShortcutRemoveOutcome, String> {
+    let profiles = discover_steam_userdata_dirs(explicit_steam_root);
+    let icon_dir = persistent_steam_icon_dir();
+    remove_sharlayan_steam_shortcut_from_profiles(&profiles, &icon_dir)
 }
 
 fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -816,6 +894,63 @@ fn find_existing_sharlayan_entry(root: &VdfMap) -> Option<(u32, String)> {
     None
 }
 
+fn remove_sharlayan_from_vdf(root: &mut VdfMap) -> Vec<u32> {
+    let mut removed_appids = Vec::new();
+    let Some(shortcuts_idx) = root.iter().position(|(k, v)| {
+        key_eq_ignore_case(k, "shortcuts") && matches!(v, VdfValue::Map { .. })
+    }) else {
+        return removed_appids;
+    };
+
+    let VdfValue::Map {
+        ref mut entries, ..
+    } = root[shortcuts_idx].1
+    else {
+        return removed_appids;
+    };
+
+    let mut kept = Vec::with_capacity(entries.len());
+    for (k, v) in entries.drain(..) {
+        let is_target = if let VdfValue::Map {
+            entries: ref sub, ..
+        } = v
+        {
+            if is_sharlayan_shortcut_entry(sub) {
+                let exe = map_get_str(sub, "Exe").unwrap_or_default();
+                let app_name = map_get_str(sub, "AppName").unwrap_or_else(|| "Sharlayan".into());
+                let app_id = map_get_u32(sub, "appid")
+                    .filter(|&id| id != 0)
+                    .unwrap_or_else(|| compute_non_steam_appid(&exe, &app_name));
+                removed_appids.push(app_id);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !is_target {
+            kept.push((k, v));
+        }
+    }
+
+    if !removed_appids.is_empty() {
+        let mut next_numeric = 0usize;
+        for (k, _) in &mut kept {
+            let is_numeric = std::str::from_utf8(k)
+                .ok()
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+            if is_numeric {
+                *k = next_numeric.to_string().into_bytes();
+                next_numeric += 1;
+            }
+        }
+    }
+
+    *entries = kept;
+    removed_appids
+}
+
 fn upsert_sharlayan_in_vdf(
     root: &mut VdfMap,
     quoted_exe: &str,
@@ -1126,5 +1261,90 @@ mod tests {
             err.contains("maximum nesting depth"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn remove_sharlayan_shortcut_preserves_other_entries_and_cleans_grid_artwork() {
+        let base = env::temp_dir().join(format!(
+            "sharlayan-vdf-remove-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let prof = base.join("userdata/123456");
+        let cfg_dir = prof.join("config");
+        let icon_dir = base.join("icon-dir");
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let other_entry: VdfMap = vec![
+            (b"appid".to_vec(), VdfValue::U32(0x8000_1234)),
+            (b"AppName".to_vec(), VdfValue::Str(b"OtherGame".to_vec())),
+            (b"Exe".to_vec(), VdfValue::Str(b"\"/games/other\"".to_vec())),
+        ];
+        let initial_doc = BinaryVdfDoc {
+            entries: vec![(
+                b"shortcuts".to_vec(),
+                VdfValue::Map {
+                    entries: vec![(
+                        b"0".to_vec(),
+                        VdfValue::Map {
+                            entries: other_entry.clone(),
+                            end_tag: VDF_END_MAP,
+                        },
+                    )],
+                    end_tag: VDF_END_MAP,
+                },
+            )],
+            root_trailing_end_markers: vec![VDF_END_MAP],
+        };
+        fs::write(cfg_dir.join("shortcuts.vdf"), encode_binary_vdf_doc(&initial_doc)).unwrap();
+
+        let art = SteamGridArtwork {
+            icon_png: b"ICON",
+            header_png: b"HDR",
+            capsule_png: b"CAP",
+            hero_png: b"HERO",
+            logo_png: b"LOGO",
+        };
+        let exe = base.join("sharlayan");
+        let installed = install_sharlayan_steam_shortcut_to_profiles(
+            std::slice::from_ref(&prof),
+            &exe,
+            &icon_dir,
+            &art,
+        )
+        .unwrap();
+        assert_eq!(installed.profiles_updated, 1);
+        assert!(cfg_dir
+            .join(format!("grid/{}_hero.png", installed.app_id))
+            .is_file());
+        assert!(icon_dir.join("sharlayan_icon.png").is_file());
+
+        let removed =
+            remove_sharlayan_steam_shortcut_from_profiles(std::slice::from_ref(&prof), &icon_dir)
+                .unwrap();
+        assert_eq!(removed.profiles_updated, 1);
+        assert_eq!(removed.removed_entries, 1);
+        assert_eq!(removed.removed_grid_files, 5);
+        assert!(!cfg_dir
+            .join(format!("grid/{}_hero.png", installed.app_id))
+            .exists());
+        assert!(!icon_dir.join("sharlayan_icon.png").exists());
+
+        let after_bytes = fs::read(cfg_dir.join("shortcuts.vdf")).unwrap();
+        let after_doc = parse_binary_vdf_doc(&after_bytes).unwrap();
+        let VdfValue::Map { ref entries, .. } = after_doc.entries[0].1 else {
+            panic!("expected shortcuts map");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, b"0");
+        assert_eq!(
+            entries[0].1,
+            VdfValue::Map {
+                entries: other_entry,
+                end_tag: VDF_END_MAP,
+            }
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
