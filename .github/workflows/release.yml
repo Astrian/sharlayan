@@ -118,6 +118,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Full history is required to prove the tag descends from `main` and to
+          # enumerate every previously published tag.
+          fetch-depth: 0
 
       - name: Install desktop-file-utils, file, openssl, and xxd
         run: |
@@ -137,6 +141,33 @@ jobs:
           if [[ "$TAG_VER" != "$CARGO_VER" ]]; then
             echo "ERROR: Git tag (${GITHUB_REF_NAME}) does not match Cargo.toml version (v${CARGO_VER})!" >&2
             exit 1
+          fi
+
+      - name: Require release tag to be cut from main and strictly increasing
+        run: |
+          set -euo pipefail
+
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" "origin/main"; then
+            echo "ERROR: ${GITHUB_REF_NAME} is not reachable from origin/main." >&2
+            echo "       Releases must be tagged on main after the dev -> main PR merges." >&2
+            exit 1
+          fi
+
+          PREV_MAX="$(
+            git tag -l 'v*' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | grep -vx "${GITHUB_REF_NAME}" \
+              | sort -V \
+              | tail -n 1 || true
+          )"
+          if [[ -n "${PREV_MAX}" ]]; then
+            NEWEST="$(printf '%s\n%s\n' "${PREV_MAX}" "${GITHUB_REF_NAME}" | sort -V | tail -n 1)"
+            if [[ "${NEWEST}" != "${GITHUB_REF_NAME}" ]]; then
+              echo "ERROR: ${GITHUB_REF_NAME} is not greater than the newest existing tag (${PREV_MAX})." >&2
+              echo "       The updater rejects non-increasing versions, so this release would" >&2
+              echo "       publish successfully while every installed device silently ignored it." >&2
+              exit 1
+            fi
           fi
 
       - name: Require Ed25519 release signing key configuration (fail-closed)

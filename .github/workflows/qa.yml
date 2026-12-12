@@ -1,11 +1,21 @@
-name: QA & Release Dry Run
+name: QA Gate
 
+# Gate every branch and every pull request. `main` is release-only and `dev` is the
+# integration branch, but short-lived topic branches are gated too so that a broken
+# branch is caught before the PR is even opened.
 on:
   push:
     branches:
-      - main
+      - "**"
   pull_request:
   workflow_dispatch:
+
+# A topic branch with an open PR produces two events for the same code (the `push`
+# on the branch and the `pull_request` synchronize). Keying on the branch name makes
+# the PR run cancel the redundant push run, so each commit is only gated once.
+concurrency:
+  group: qa-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
