@@ -732,8 +732,9 @@ fn cmd_self_update(args: &[String]) -> Result<(), String> {
     }
 
     println!(
-        "正在检查 Sharlayan 最新版本 (当前 v{})...",
-        env!("CARGO_PKG_VERSION")
+        "正在检查 Sharlayan 最新版本 (当前 v{}，通道 {})...",
+        env!("CARGO_PKG_VERSION"),
+        self_update::UPDATE_CHANNEL
     );
     if !self_update::has_embedded_release_signing_pubkey() {
         eprintln!(
@@ -741,15 +742,31 @@ fn cmd_self_update(args: &[String]) -> Result<(), String> {
         );
     }
     match self_update::check_for_launcher_update()? {
-        self_update::UpdateCheckOutcome::UpToDate { current_version } => {
-            println!("✓ 当前已是最新版本 (v{current_version})");
+        self_update::UpdateCheckOutcome::UpToDate {
+            current_version,
+            channel,
+            source,
+        } => {
+            println!(
+                "✓ 当前已是最新版本 (v{current_version}，通道: {channel}，来源: {})",
+                source.display_name()
+            );
             Ok(())
         }
         self_update::UpdateCheckOutcome::UpdateAvailable(cand) => {
-            println!("发现新版本: {} ({})", cand.tag_name, cand.html_url);
-            if cand.sha256sums_sig_url.is_empty() {
+            println!(
+                "发现新版本: {} (通道: {}，来源: {}，发布页: {})",
+                cand.tag_name,
+                cand.channel,
+                cand.source.display_name(),
+                cand.notes_url
+            );
+            if let Some(ref reason) = cand.forced_reason {
+                eprintln!("注意: {reason}");
+            }
+            if !cand.manifest_signature_verified {
                 eprintln!(
-                    "警告: 目标版本 ({}) 未附带 SHA256SUMS.txt.sig 数字签名！",
+                    "警告: 当前构建未校验 {} 的 Ed25519 清单签名！",
                     cand.tag_name
                 );
             }
@@ -759,7 +776,7 @@ fn cmd_self_update(args: &[String]) -> Result<(), String> {
             if !cand.install_mode.can_self_update_in_place() {
                 return Err(format!(
                     "当前安装方式不支持原地覆盖，请前往 {} 下载更新",
-                    cand.html_url
+                    cand.notes_url
                 ));
             }
             println!("正在下载并校验 {} ...", cand.asset_name);

@@ -1,15 +1,19 @@
-//! Atomic self-updater for Sharlayan (supporting both portable `.tar.gz` installs and `.AppImage` bundles).
+//! Atomic self-updater v2 for Sharlayan (supporting both portable `.tar.gz` installs and `.AppImage` bundles).
 //!
 //! Security & Reliability Guarantees:
 //! 1. Detects read-only / package-managed paths (`/usr`, `/app`, Flatpak) and disables in-place mutation.
-//! 2. Enforces origin/tag URL pinning on GitHub Releases assets and verifies detached Ed25519 signatures
-//!    (`SHA256SUMS.txt.sig`) against the embedded release public key before trusting `SHA256SUMS.txt`.
-//! 3. Verifies downloaded release archives against `SHA256SUMS.txt` BEFORE unpacking or replacing.
-//! 4. Executes a pre-commit `--help` startup smoke check on the staged executable so broken builds or
+//! 2. Dual-source signed manifest discovery: primary Bitiful CDN (`{UPDATE_BASE}/{channel}/latest.json(.sig)`)
+//!    with automatic fallback to GitHub Releases (`releases/latest/download/{channel}-latest.json(.sig)`).
+//! 3. Verifies detached 64-byte Ed25519 signatures against the embedded release public key BEFORE
+//!    parsing or trusting `latest.json` (fail-closed on official builds).
+//! 4. Enforces strict HTTPS origin/tag URL allowlists and custom safe redirect handling (rejecting
+//!    `https -> http` downgrades and untrusted redirect hosts while allowing GitHub's official asset CDN).
+//! 5. Verifies downloaded release archives against the signed `assets[].sha256` BEFORE unpacking or replacing.
+//! 6. Executes a pre-commit `--help` startup smoke check on the staged executable so broken builds or
 //!    missing shared libraries abort cleanly without touching the live installation.
-//! 5. Preserves the previous verified executable at `<exe>.old` (via zero-gap hardlink/copy) and uses
+//! 7. Preserves the previous verified executable at `<exe>.old` (via zero-gap hardlink/copy) and uses
 //!    same-filesystem `fsync` + atomic `fs::rename`, enabling automatic Supervisor rollback if `execv` fails.
-//! 6. Coordinates with the parent Supervisor (`main.rs`) via `execv` hot-restart so Steam Gaming Mode
+//! 8. Coordinates with the parent Supervisor (`main.rs`) via `execv` hot-restart so Steam Gaming Mode
 //!    (`gamescope`) stays alive without dropping back to the Steam Library.
 
 use std::env;
@@ -25,31 +29,101 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub const GITHUB_LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/Astrian/sharlayan/releases/latest";
+pub const DEFAULT_UPDATE_BASE: &str = "https://sharlayan.astrianzheng.cn";
+pub const UPDATE_CHANNEL: &str = "beta";
 pub const GITHUB_RELEASES_HTML_URL: &str = "https://github.com/Astrian/sharlayan/releases/latest";
-pub const TRUSTED_RELEASE_HTML_PREFIX: &str = "https://github.com/Astrian/sharlayan/releases/";
+pub const GITHUB_LATEST_DOWNLOAD_PREFIX: &str =
+    "https://github.com/Astrian/sharlayan/releases/latest/download/";
 pub const TRUSTED_RELEASE_DOWNLOAD_PREFIX: &str =
     "https://github.com/Astrian/sharlayan/releases/download/";
 
-const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
+const MAX_MANIFEST_BYTES: usize = 32 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 512;
 const MAX_RELEASE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_TAR_METADATA_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_TAR_EXTRACTED_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TAR_ENTRY_COUNT: usize = 2048;
 const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+const TRUSTED_GITHUB_REDIRECT_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+];
+
 /// Optional 32-byte (64-hex) Ed25519 release signing public key compiled into official CI builds
 /// via `SHARLAYAN_RELEASE_ED25519_PUBKEY`. Automatic in-place self-update is fail-closed unless
-/// this public key is embedded and `SHA256SUMS.txt.sig` verifies cleanly.
+/// this public key is embedded and `latest.json.sig` verifies cleanly.
 pub const EMBEDDED_RELEASE_ED25519_PUBKEY_HEX: Option<&str> =
     option_env!("SHARLAYAN_RELEASE_ED25519_PUBKEY");
+
+/// Optional compile-time override for the primary update CDN base URL (`SHARLAYAN_UPDATE_BASE`).
+pub const EMBEDDED_UPDATE_BASE: Option<&str> = option_env!("SHARLAYAN_UPDATE_BASE");
+
+/// Returns the effective primary update CDN base URL without trailing slash.
+pub fn effective_update_base() -> String {
+    let raw = EMBEDDED_UPDATE_BASE
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_UPDATE_BASE);
+    raw.trim_end_matches('/').to_string()
+}
 
 /// Returns `true` when this binary was compiled with an official Ed25519 release verification key.
 pub fn has_embedded_release_signing_pubkey() -> bool {
     EMBEDDED_RELEASE_ED25519_PUBKEY_HEX
         .map(str::trim)
         .is_some_and(|s| !s.is_empty())
+}
+
+/// Origin from which the signed update manifest was obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestSource {
+    PrimaryCdn,
+    GitHubFallback,
+    CustomEndpoint,
+}
+
+impl ManifestSource {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::PrimaryCdn => "Bitiful CDN",
+            Self::GitHubFallback => "GitHub Releases (回退源)",
+            Self::CustomEndpoint => "自定义端点",
+        }
+    }
+}
+
+/// Endpoint descriptor for fetching a signed `latest.json` + `.sig` pair.
+#[derive(Debug, Clone)]
+pub struct ManifestEndpoint {
+    pub source: ManifestSource,
+    pub manifest_url: String,
+    pub sig_url: String,
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+}
+
+pub fn default_manifest_endpoints() -> Vec<ManifestEndpoint> {
+    let base = effective_update_base();
+    vec![
+        ManifestEndpoint {
+            source: ManifestSource::PrimaryCdn,
+            manifest_url: format!("{base}/{UPDATE_CHANNEL}/latest.json"),
+            sig_url: format!("{base}/{UPDATE_CHANNEL}/latest.json.sig"),
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(10),
+        },
+        ManifestEndpoint {
+            source: ManifestSource::GitHubFallback,
+            manifest_url: format!("{GITHUB_LATEST_DOWNLOAD_PREFIX}{UPDATE_CHANNEL}-latest.json"),
+            sig_url: format!("{GITHUB_LATEST_DOWNLOAD_PREFIX}{UPDATE_CHANNEL}-latest.json.sig"),
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(15),
+        },
+    ]
 }
 
 /// Detected runtime packaging & filesystem mutability mode.
@@ -76,49 +150,74 @@ impl InstallMode {
 pub struct ReleaseUpdateCandidate {
     /// Clean version string without leading `v` (e.g. `"0.2.0"`).
     pub version: String,
-    /// Raw GitHub tag (e.g. `"v0.2.0"`).
+    /// Release tag (e.g. `"v0.2.0"`).
     pub tag_name: String,
-    /// Browser release page URL.
-    pub html_url: String,
+    /// Release channel (e.g. `"beta"`).
+    pub channel: String,
+    /// Which manifest source delivered this candidate.
+    pub source: ManifestSource,
+    /// Browser release notes page URL (HTTPS-verified or fallback).
+    pub notes_url: String,
+    /// Non-`None` when current version is revoked or below `min_supported` (advisory banner only).
+    pub forced_reason: Option<String>,
     /// Selected binary asset filename (`Sharlayan-v0.2.0-x86_64.AppImage` or `sharlayan-v0.2.0-x86_64-linux.tar.gz`).
     pub asset_name: String,
-    pub asset_download_url: String,
+    /// Ordered download URLs (Bitiful CDN primary -> GitHub Releases fallback).
+    pub asset_urls: Vec<String>,
+    /// Expected lowercase 64-hex SHA-256 digest from the signed `latest.json`.
+    pub asset_sha256: String,
     pub asset_size_bytes: u64,
-    /// Companion `SHA256SUMS.txt` download URL.
-    pub sha256sums_url: String,
-    /// Optional detached Ed25519 signature (`SHA256SUMS.txt.sig`) download URL.
-    pub sha256sums_sig_url: String,
+    /// Whether `latest.json` passed Ed25519 signature verification before parsing.
+    pub manifest_signature_verified: bool,
     pub install_mode: InstallMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckOutcome {
-    UpToDate { current_version: String },
-    UpdateAvailable(ReleaseUpdateCandidate),
+    UpToDate {
+        current_version: String,
+        channel: String,
+        source: ManifestSource,
+    },
+    UpdateAvailable(Box<ReleaseUpdateCandidate>),
 }
 
 #[derive(Deserialize)]
-struct GithubReleaseDto {
+struct UpdateManifest {
+    schema: u32,
     #[serde(default)]
-    tag_name: String,
+    channel: String,
     #[serde(default)]
-    html_url: String,
+    version: String,
     #[serde(default)]
-    draft: bool,
+    tag: String,
     #[serde(default)]
-    prerelease: bool,
+    #[allow(dead_code)]
+    published_at: String,
     #[serde(default)]
-    assets: Vec<GithubAssetDto>,
+    notes_url: String,
+    #[serde(default)]
+    min_supported: String,
+    #[serde(default)]
+    revoked: Vec<String>,
+    #[serde(default)]
+    assets: Vec<UpdateManifestAsset>,
 }
 
 #[derive(Deserialize)]
-struct GithubAssetDto {
+struct UpdateManifestAsset {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    arch: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
-    browser_download_url: String,
-    #[serde(default)]
     size: u64,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    urls: Vec<String>,
 }
 
 /// Detects how Sharlayan is currently installed and whether atomic in-place self-update is safe.
@@ -243,10 +342,149 @@ pub fn is_newer_version(current_ver: &str, candidate_tag: &str) -> bool {
     cand > cur
 }
 
-fn build_update_http_agent() -> ureq::Agent {
+// ============================================================================
+// Minimal URL Parsing & Safe Redirect Enforcement (No Extra Crates)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedHttpUrl {
+    scheme: String,
+    host: String,
+    authority: String,
+    path_and_query: String,
+}
+
+fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("更新链接包含非法空白或控制字符".to_string());
+    }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return Err("更新链接仅支持 HTTP(S) 协议".to_string());
+    };
+
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let no_frag = tail.split('#').next().unwrap_or(tail);
+            (&rest[..idx], no_frag)
+        }
+        None => (rest, "/"),
+    };
+
+    if authority.is_empty() || authority.contains('@') {
+        return Err("更新链接主机段无效或包含禁止的用户凭据字段".to_string());
+    }
+
+    let host = if let Some(bracket_rest) = authority.strip_prefix('[') {
+        let Some(end) = bracket_rest.find(']') else {
+            return Err("更新链接 IPv6 主机格式无效".to_string());
+        };
+        let after = &bracket_rest[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return Err("更新链接 IPv6 端口格式无效".to_string());
+        }
+        format!("[{}]", bracket_rest[..end].to_ascii_lowercase())
+    } else {
+        let h = authority.split(':').next().unwrap_or("");
+        if h.is_empty() {
+            return Err("更新链接主机名为空".to_string());
+        }
+        h.to_ascii_lowercase()
+    };
+
+    let path_norm = if path_and_query.is_empty() {
+        "/".to_string()
+    } else if path_and_query.starts_with('/') {
+        path_and_query.to_string()
+    } else {
+        format!("/{path_and_query}")
+    };
+
+    Ok(ParsedHttpUrl {
+        scheme: scheme.to_string(),
+        host,
+        authority: authority.to_string(),
+        path_and_query: path_norm,
+    })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "127.0.0.1" || host == "[::1]"
+}
+
+fn resolve_redirect_url(current: &ParsedHttpUrl, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("重定向响应缺少 Location 头".to_string());
+    }
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Ok(loc.to_string());
+    }
+    if let Some(scheme_rel) = loc.strip_prefix("//") {
+        return Ok(format!("{}://{scheme_rel}", current.scheme));
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{}://{}{loc}", current.scheme, current.authority));
+    }
+    let base_dir = match current.path_and_query.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    };
+    Ok(format!(
+        "{}://{}{base_dir}/{loc}",
+        current.scheme, current.authority
+    ))
+}
+
+fn trusted_update_hosts(update_base: &str) -> Vec<String> {
+    let mut hosts = Vec::with_capacity(TRUSTED_GITHUB_REDIRECT_HOSTS.len() + 1);
+    if let Ok(parsed) = parse_http_url(update_base) {
+        if parsed.scheme == "https" {
+            hosts.push(parsed.host);
+        }
+    }
+    for &h in TRUSTED_GITHUB_REDIRECT_HOSTS {
+        if !hosts.iter().any(|existing| existing == h) {
+            hosts.push(h.to_string());
+        }
+    }
+    hosts
+}
+
+fn validate_redirect_target(
+    prev: &ParsedHttpUrl,
+    next: &ParsedHttpUrl,
+    allowed_hosts: &[String],
+    allow_loopback: bool,
+) -> Result<(), String> {
+    // Strictly forbid HTTPS -> HTTP protocol downgrade on any redirect hop.
+    if prev.scheme == "https" && next.scheme != "https" {
+        return Err("检测到更新源重定向试图降级为明文 HTTP，已拒绝自动更新".to_string());
+    }
+    if next.scheme == "http" && !(allow_loopback && is_loopback_host(&next.host)) {
+        return Err("检测到非 HTTPS 更新重定向目标，已拒绝自动更新".to_string());
+    }
+    let host_allowed = allowed_hosts.iter().any(|h| h == &next.host)
+        || (allow_loopback && is_loopback_host(&next.host));
+    if !host_allowed {
+        return Err(format!(
+            "检测到重定向至不受信任的域名 ({})，已拒绝自动更新",
+            next.host
+        ));
+    }
+    Ok(())
+}
+
+fn build_update_http_agent(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
+        .redirects(0)
+        .timeout_connect(connect_timeout)
+        .timeout_read(read_timeout)
         .user_agent(&format!(
             "Sharlayan/{} (Linux x86_64)",
             env!("CARGO_PKG_VERSION")
@@ -254,112 +492,338 @@ fn build_update_http_agent() -> ureq::Agent {
         .build()
 }
 
-/// Checks GitHub Releases `releases/latest` against `env!("CARGO_PKG_VERSION")`.
+fn fetch_response_with_safe_redirects(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    allowed_hosts: &[String],
+    allow_loopback: bool,
+    context_label: &str,
+) -> Result<ureq::Response, String> {
+    let mut current_url = initial_url.to_string();
+    let mut current_parsed = parse_http_url(&current_url)?;
+    if current_parsed.scheme == "http"
+        && !(allow_loopback && is_loopback_host(&current_parsed.host))
+    {
+        return Err(format!("{context_label}: 拒绝使用非 HTTPS 更新地址"));
+    }
+
+    for _hop in 0..=MAX_REDIRECT_HOPS {
+        let resp = match agent.get(&current_url).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("{context_label}: 服务器返回 HTTP {code}"));
+            }
+            Err(e) => {
+                return Err(sharlayan_cn::auth::format_redacted_ureq_error(
+                    context_label,
+                    e,
+                ));
+            }
+        };
+
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp.header("Location") else {
+                return Err(format!("{context_label}: HTTP {status} 响应缺少 Location 头"));
+            };
+            let next_url = resolve_redirect_url(&current_parsed, loc)?;
+            let next_parsed = parse_http_url(&next_url)?;
+            validate_redirect_target(&current_parsed, &next_parsed, allowed_hosts, allow_loopback)?;
+            current_url = next_url;
+            current_parsed = next_parsed;
+            continue;
+        }
+
+        return Ok(resp);
+    }
+
+    Err(format!(
+        "{context_label}: 重定向次数超过安全上限 ({MAX_REDIRECT_HOPS})"
+    ))
+}
+
+fn fetch_bounded_bytes(
+    agent: &ureq::Agent,
+    url: &str,
+    max_bytes: usize,
+    allowed_hosts: &[String],
+    allow_loopback: bool,
+    context_label: &str,
+) -> Result<Vec<u8>, String> {
+    let resp = fetch_response_with_safe_redirects(
+        agent,
+        url,
+        allowed_hosts,
+        allow_loopback,
+        context_label,
+    )?;
+    let mut reader = resp.into_reader().take((max_bytes + 1) as u64);
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
+    reader
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{context_label}: 读取响应失败: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "{context_label}: 响应体积超出安全上限 ({max_bytes} 字节)，已拒绝"
+        ));
+    }
+    Ok(out)
+}
+
+fn validate_asset_url_against_tag(
+    url: &str,
+    clean_tag: &str,
+    update_base: &str,
+    allow_loopback: bool,
+) -> Result<(), String> {
+    let parsed = parse_http_url(url)?;
+    if allow_loopback && parsed.scheme == "http" && is_loopback_host(&parsed.host) {
+        return Ok(());
+    }
+    if parsed.scheme != "https" {
+        return Err("检测到非 HTTPS 版本下载链接，已拒绝自动更新".to_string());
+    }
+    let clean_base = update_base.trim_end_matches('/');
+    let expected_cdn_prefix = format!("{clean_base}/releases/{clean_tag}/");
+    let expected_gh_prefix = format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}{clean_tag}/");
+    if url.starts_with(&expected_cdn_prefix) || url.starts_with(&expected_gh_prefix) {
+        Ok(())
+    } else {
+        Err("检测到不受信任的版本下载源域名或标签路径不匹配，已拒绝自动更新".to_string())
+    }
+}
+
+fn sanitize_notes_url(raw: &str, allow_loopback: bool) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = parse_http_url(trimmed) {
+        if parsed.scheme == "https" || (allow_loopback && is_loopback_host(&parsed.host)) {
+            return trimmed.to_string();
+        }
+    }
+    GITHUB_RELEASES_HTML_URL.to_string()
+}
+
+/// Checks the configured dual-source signed manifests (Bitiful CDN primary -> GitHub Releases fallback)
+/// against `env!("CARGO_PKG_VERSION")`.
 pub fn check_for_launcher_update() -> Result<UpdateCheckOutcome, String> {
     let mode = detect_install_mode();
-    check_for_launcher_update_with_endpoint(
-        GITHUB_LATEST_RELEASE_API,
+    let endpoints = default_manifest_endpoints();
+    let update_base = effective_update_base();
+    check_for_launcher_update_with_endpoints(
+        &endpoints,
         env!("CARGO_PKG_VERSION"),
         mode,
+        EMBEDDED_RELEASE_ED25519_PUBKEY_HEX,
+        &update_base,
+        false,
     )
 }
 
-pub fn check_for_launcher_update_with_endpoint(
-    api_url: &str,
+pub fn check_for_launcher_update_with_endpoints(
+    endpoints: &[ManifestEndpoint],
     current_version: &str,
     install_mode: InstallMode,
+    pinned_pubkey_hex: Option<&str>,
+    update_base: &str,
+    allow_loopback: bool,
 ) -> Result<UpdateCheckOutcome, String> {
-    let agent = build_update_http_agent();
-    let resp = agent
-        .get(api_url)
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| sharlayan_cn::auth::format_redacted_ureq_error("检查启动器更新失败", e))?;
-    let dto: GithubReleaseDto = resp
-        .into_json()
-        .map_err(|e| format!("解析版本发布信息失败: {e}"))?;
-
-    if dto.draft || dto.prerelease || !is_newer_version(current_version, &dto.tag_name) {
-        return Ok(UpdateCheckOutcome::UpToDate {
-            current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
-        });
+    if endpoints.is_empty() {
+        return Err("未配置任何更新清单源".to_string());
     }
 
-    let selected_asset = match &install_mode {
-        InstallMode::AppImage { .. } => dto.assets.iter().find(|a| {
-            let low = a.name.to_ascii_lowercase();
-            low.ends_with("x86_64.appimage") || low.ends_with(".appimage")
-        }),
-        InstallMode::StandaloneDir { .. } => dto.assets.iter().find(|a| {
-            let low = a.name.to_ascii_lowercase();
-            low.ends_with("x86_64-linux.tar.gz") || low.ends_with("linux.tar.gz")
-        }),
-        InstallMode::ManagedReadOnly { .. } => None,
-    };
+    let allowed_hosts = trusted_update_hosts(update_base);
+    let pinned_pk = pinned_pubkey_hex.map(str::trim).filter(|s| !s.is_empty());
+    let mut errors: Vec<String> = Vec::new();
 
-    let sums_url = dto
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-        .map(|a| a.browser_download_url.clone())
-        .unwrap_or_default();
-
-    let sums_sig_url = dto
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"))
-        .map(|a| a.browser_download_url.clone())
-        .unwrap_or_default();
-
-    let clean_tag = dto.tag_name.trim().to_string();
-    let clean_ver = clean_tag.trim_start_matches(['v', 'V']).to_string();
-    let raw_html = dto.html_url.trim();
-    let html_url = if api_url == GITHUB_LATEST_RELEASE_API {
-        if raw_html.starts_with(TRUSTED_RELEASE_HTML_PREFIX) {
-            raw_html.to_string()
-        } else {
-            GITHUB_RELEASES_HTML_URL.to_string()
-        }
-    } else if raw_html.starts_with("https://")
-        || raw_html.starts_with("http://127.0.0.1:")
-        || raw_html.starts_with("http://[::1]:")
-    {
-        raw_html.to_string()
-    } else {
-        GITHUB_RELEASES_HTML_URL.to_string()
-    };
-
-    let (asset_name, asset_download_url, asset_size_bytes) = match selected_asset {
-        Some(a) => (a.name.clone(), a.browser_download_url.clone(), a.size),
-        None => (String::new(), String::new(), 0),
-    };
-
-    // Enforce strict origin + tag prefix pinning when querying the official GitHub Releases API
-    // so a poisoned JSON response cannot redirect binary/sums downloads to an arbitrary origin.
-    if api_url == GITHUB_LATEST_RELEASE_API {
-        let expected_prefix = format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}{clean_tag}/");
-        for url in [&asset_download_url, &sums_url, &sums_sig_url] {
-            if !url.is_empty() && !url.starts_with(&expected_prefix) {
-                return Err(
-                    "检测到不受信任的版本下载源域名或标签路径不匹配，已拒绝自动更新".to_string(),
-                );
+    for ep in endpoints {
+        match check_single_manifest_endpoint(
+            ep,
+            current_version,
+            &install_mode,
+            pinned_pk,
+            update_base,
+            &allowed_hosts,
+            allow_loopback,
+        ) {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => {
+                errors.push(format!("[{}] {err}", ep.source.display_name()));
             }
         }
     }
 
-    Ok(UpdateCheckOutcome::UpdateAvailable(
+    Err(format!("检查启动器更新失败: {}", errors.join("；")))
+}
+
+fn check_single_manifest_endpoint(
+    ep: &ManifestEndpoint,
+    current_version: &str,
+    install_mode: &InstallMode,
+    pinned_pk: Option<&str>,
+    update_base: &str,
+    allowed_hosts: &[String],
+    allow_loopback: bool,
+) -> Result<UpdateCheckOutcome, String> {
+    let agent = build_update_http_agent(ep.connect_timeout, ep.read_timeout);
+
+    // 1. Fetch raw `latest.json` bytes (bounded to 32 KiB)
+    let manifest_bytes = fetch_bounded_bytes(
+        &agent,
+        &ep.manifest_url,
+        MAX_MANIFEST_BYTES,
+        allowed_hosts,
+        allow_loopback,
+        "拉取更新清单 latest.json 失败",
+    )?;
+
+    // 2. Verify detached Ed25519 signature BEFORE parsing JSON whenever a pinned public key is present!
+    let sig_verified = if let Some(pk_hex) = pinned_pk {
+        let sig_bytes = fetch_bounded_bytes(
+            &agent,
+            &ep.sig_url,
+            MAX_SIGNATURE_BYTES,
+            allowed_hosts,
+            allow_loopback,
+            "拉取清单签名 latest.json.sig 失败",
+        )?;
+        verify_ed25519_detached_signature(pk_hex, &manifest_bytes, &sig_bytes)?;
+        true
+    } else {
+        false
+    };
+
+    // 3. Parse and strictly validate manifest schema & fields
+    let manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("解析版本清单 latest.json 失败: {e}"))?;
+
+    if manifest.schema != 1 {
+        return Err(format!(
+            "不支持的更新清单格式版本 (schema={})",
+            manifest.schema
+        ));
+    }
+    if manifest.channel.trim() != UPDATE_CHANNEL {
+        return Err(format!(
+            "更新清单通道不匹配 (期望 {UPDATE_CHANNEL}，实际 {})",
+            manifest.channel.trim()
+        ));
+    }
+
+    let clean_ver = manifest.version.trim().to_string();
+    let Some(target_semver) = parse_stable_semver(&clean_ver) else {
+        return Err("更新清单版本号格式非法".to_string());
+    };
+    let clean_tag = manifest.tag.trim().to_string();
+    if clean_tag != format!("v{clean_ver}") {
+        return Err(format!(
+            "更新清单 tag ({clean_tag}) 与 version ({clean_ver}) 不一致"
+        ));
+    }
+
+    let cur_clean = current_version.trim().trim_start_matches(['v', 'V']).to_string();
+    let Some(cur_semver) = parse_stable_semver(&cur_clean) else {
+        return Err("本地版本号格式异常".to_string());
+    };
+
+    if target_semver <= cur_semver {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current_version: cur_clean,
+            channel: UPDATE_CHANNEL.to_string(),
+            source: ep.source,
+        });
+    }
+
+    // Advisory forced-update detection (revoked / min_supported); never disables the app.
+    let mut forced_reason: Option<String> = None;
+    if manifest
+        .revoked
+        .iter()
+        .any(|r| r.trim().trim_start_matches(['v', 'V']) == cur_clean)
+    {
+        forced_reason = Some(format!(
+            "当前版本 v{cur_clean} 已被撤回，请尽快升级至 v{clean_ver}"
+        ));
+    } else if !manifest.min_supported.trim().is_empty() {
+        let min_clean = manifest
+            .min_supported
+            .trim()
+            .trim_start_matches(['v', 'V']);
+        if let Some(min_semver) = parse_stable_semver(min_clean) {
+            if cur_semver < min_semver {
+                forced_reason = Some(format!(
+                    "当前版本 v{cur_clean} 低于最低支持版本 v{min_clean}，请尽快升级至 v{clean_ver}"
+                ));
+            }
+        }
+    }
+
+    let wanted_kind = match install_mode {
+        InstallMode::AppImage { .. } => Some("appimage"),
+        InstallMode::StandaloneDir { .. } => Some("tarball"),
+        InstallMode::ManagedReadOnly { .. } => None,
+    };
+
+    let selected_asset = wanted_kind.and_then(|kind| {
+        manifest
+            .assets
+            .iter()
+            .find(|a| a.kind.eq_ignore_ascii_case(kind) && a.arch.eq_ignore_ascii_case("x86_64"))
+    });
+
+    let (asset_name, asset_urls, asset_sha256, asset_size_bytes) = match selected_asset {
+        Some(a) => {
+            if a.name.is_empty() || a.name.contains('/') || a.name.contains('\\') {
+                return Err("更新清单中的安装包文件名非法".to_string());
+            }
+            if !a
+                .name
+                .to_ascii_lowercase()
+                .contains(&clean_tag.to_ascii_lowercase())
+            {
+                return Err(format!(
+                    "安装包文件名 ({}) 与发布标签 ({clean_tag}) 不一致",
+                    a.name
+                ));
+            }
+            if a.size == 0 || a.size > MAX_RELEASE_ARCHIVE_BYTES {
+                return Err("更新清单中的安装包体积超出安全范围".to_string());
+            }
+            let sha = a.sha256.trim().to_ascii_lowercase();
+            if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("更新清单中的安装包 SHA-256 摘要格式无效".to_string());
+            }
+            if a.urls.is_empty() {
+                return Err("更新清单中的安装包缺少下载地址".to_string());
+            }
+            let mut valid_urls = Vec::with_capacity(a.urls.len());
+            for u in &a.urls {
+                let u_trim = u.trim();
+                validate_asset_url_against_tag(u_trim, &clean_tag, update_base, allow_loopback)?;
+                valid_urls.push(u_trim.to_string());
+            }
+            (a.name.clone(), valid_urls, sha, a.size)
+        }
+        None => (String::new(), Vec::new(), String::new(), 0),
+    };
+
+    let notes_url = sanitize_notes_url(&manifest.notes_url, allow_loopback);
+
+    Ok(UpdateCheckOutcome::UpdateAvailable(Box::new(
         ReleaseUpdateCandidate {
             version: clean_ver,
             tag_name: clean_tag,
-            html_url,
+            channel: UPDATE_CHANNEL.to_string(),
+            source: ep.source,
+            notes_url,
+            forced_reason,
             asset_name,
-            asset_download_url,
+            asset_urls,
+            asset_sha256,
             asset_size_bytes,
-            sha256sums_url: sums_url,
-            sha256sums_sig_url: sums_sig_url,
-            install_mode,
+            manifest_signature_verified: sig_verified,
+            install_mode: install_mode.clone(),
         },
-    ))
+    )))
 }
 
 /// Parses `SHA256SUMS.txt` lines (`<64-hex>  <filename>` or `<64-hex> *<filename>`) and returns
@@ -425,15 +889,15 @@ pub fn verify_ed25519_detached_signature(
     } else if let Ok(s) = std::str::from_utf8(sig_raw_or_hex) {
         decode_hex_bytes(s)
             .filter(|b| b.len() == 64)
-            .ok_or_else(|| "SHA256SUMS.txt.sig 签名长度无效".to_string())?
+            .ok_or_else(|| "数字签名文件长度无效".to_string())?
     } else {
-        return Err("SHA256SUMS.txt.sig 签名格式无效".to_string());
+        return Err("数字签名文件格式无效".to_string());
     };
 
     let verifier = UnparsedPublicKey::new(&ED25519, &pk_bytes);
     verifier
         .verify(message, &sig_bytes)
-        .map_err(|_| "SHA256SUMS.txt 数字签名校验失败（疑似发布源或网络被篡改），已拒绝自动更新".to_string())
+        .map_err(|_| "更新清单 Ed25519 数字签名校验失败（疑似发布源或网络被篡改），已拒绝自动更新".to_string())
 }
 
 /// Returns the rollback backup path (`<exe>.old`) created before atomic binary replacement.
@@ -514,55 +978,10 @@ fn smoke_test_staged_executable(staged_bin: &Path, is_appimage: bool) -> Result<
     }
 }
 
-fn validate_official_github_candidate_urls(candidate: &ReleaseUpdateCandidate) -> Result<(), String> {
-    let clean_tag = candidate.tag_name.trim();
-    if !is_safe_release_tag(clean_tag) {
-        return Err("发布版本标签格式异常，已拒绝自动更新".to_string());
-    }
-    let expected_prefix = format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}{clean_tag}/");
-    for url in [
-        &candidate.asset_download_url,
-        &candidate.sha256sums_url,
-        &candidate.sha256sums_sig_url,
-    ] {
-        if !url.is_empty() && !url.starts_with(&expected_prefix) {
-            return Err(
-                "检测到不受信任的版本下载源域名或标签路径不匹配，已拒绝自动更新".to_string(),
-            );
-        }
-    }
-    Ok(())
-}
-
-fn validate_candidate_url_safety(candidate: &ReleaseUpdateCandidate) -> Result<(), String> {
-    let clean_tag = candidate.tag_name.trim();
-    if !is_safe_release_tag(clean_tag) {
-        return Err("发布版本标签格式异常，已拒绝自动更新".to_string());
-    }
-    let expected_gh_prefix = format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}{clean_tag}/");
-    let is_allowed_url = |u: &str| -> bool {
-        u.starts_with(&expected_gh_prefix)
-            || u.starts_with("http://127.0.0.1:")
-            || u.starts_with("http://[::1]:")
-    };
-    for url in [
-        &candidate.asset_download_url,
-        &candidate.sha256sums_url,
-        &candidate.sha256sums_sig_url,
-    ] {
-        if !url.is_empty() && !is_allowed_url(url) {
-            return Err(
-                "检测到不受信任的版本下载源域名或协议，已拒绝自动更新".to_string(),
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Downloads `candidate`, strictly verifies detached Ed25519 signature (`SHA256SUMS.txt.sig`)
-/// against the embedded release public key (fail-closed when the binary has no embedded key!),
-/// verifies `SHA-256` against `SHA256SUMS.txt`, runs a `--help` startup smoke test, preserves
-/// `<exe>.old`, and atomically replaces the local binary.
+/// Downloads `candidate` across its ordered mirrors (Bitiful CDN -> GitHub Releases fallback),
+/// enforces that `latest.json` passed Ed25519 signature verification (fail-closed when the binary
+/// has no embedded key!), verifies `SHA-256` against the signed manifest, runs a `--help` startup
+/// smoke test, preserves `<exe>.old`, and atomically replaces the local binary.
 ///
 /// Returns the executable path to `execv` for an in-place Supervisor hot-restart.
 pub fn download_and_apply_self_update<F>(
@@ -572,22 +991,22 @@ pub fn download_and_apply_self_update<F>(
 where
     F: FnMut(u64, u64, f64),
 {
-    let Some(pinned_pk) = EMBEDDED_RELEASE_ED25519_PUBKEY_HEX
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    if !has_embedded_release_signing_pubkey() {
         return Err(
-            "当前构建未内嵌官方 Ed25519 发布签名公钥 (SHARLAYAN_RELEASE_ED25519_PUBKEY)，已禁用自动覆盖更新；请前往 GitHub Releases 页面手动下载校验，或在 CLI 显式传入 --allow-unsigned-self-update"
+            "当前构建未内嵌官方 Ed25519 发布签名公钥 (SHARLAYAN_RELEASE_ED25519_PUBKEY)，已禁用自动覆盖更新；请前往发布页手动下载校验，或在 CLI 显式传入 --allow-unsigned-self-update"
                 .to_string(),
         );
-    };
-    validate_official_github_candidate_urls(candidate)?;
-    download_and_apply_self_update_with_pubkey(candidate, Some(pinned_pk), on_progress)
+    }
+    if !candidate.manifest_signature_verified {
+        return Err("更新清单未经 Ed25519 数字签名校验，已拒绝自动更新".to_string());
+    }
+    let update_base = effective_update_base();
+    download_and_apply_self_update_inner(candidate, &update_base, false, on_progress)
 }
 
 /// CLI opt-in escape hatch (`sharlayan self-update --allow-unsigned-self-update`) for custom
-/// local builds without an embedded Ed25519 public key. Still enforces official GitHub Releases
-/// URL pinning, `SHA256SUMS.txt` digest verification, and loud stderr warnings.
+/// local builds without an embedded Ed25519 public key. Still enforces official URL allowlist,
+/// redirect safety, and SHA-256 verification.
 pub fn download_and_apply_self_update_allowing_unsigned<F>(
     candidate: &ReleaseUpdateCandidate,
     on_progress: F,
@@ -595,21 +1014,21 @@ pub fn download_and_apply_self_update_allowing_unsigned<F>(
 where
     F: FnMut(u64, u64, f64),
 {
-    validate_official_github_candidate_urls(candidate)?;
-    let pinned_pk = EMBEDDED_RELEASE_ED25519_PUBKEY_HEX
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if pinned_pk.is_none() {
+    if !has_embedded_release_signing_pubkey() {
         eprintln!(
-            "警告: 当前构建未内嵌 Ed25519 发布签名公钥，正在按 --allow-unsigned-self-update 仅依赖同源 SHA256SUMS.txt 更新！"
+            "警告: 当前构建未内嵌 Ed25519 发布签名公钥，正在按 --allow-unsigned-self-update 仅依赖清单 SHA-256 更新！"
         );
+    } else if !candidate.manifest_signature_verified {
+        return Err("更新清单未经 Ed25519 数字签名校验，已拒绝自动更新".to_string());
     }
-    download_and_apply_self_update_with_pubkey(candidate, pinned_pk, on_progress)
+    let update_base = effective_update_base();
+    download_and_apply_self_update_inner(candidate, &update_base, false, on_progress)
 }
 
-pub fn download_and_apply_self_update_with_pubkey<F>(
+fn download_and_apply_self_update_inner<F>(
     candidate: &ReleaseUpdateCandidate,
-    pinned_pubkey_hex: Option<&str>,
+    update_base: &str,
+    allow_loopback: bool,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
@@ -618,20 +1037,26 @@ where
     if !candidate.install_mode.can_self_update_in_place() {
         return Err("当前安装目录为只读，无法执行原地更新".to_string());
     }
-    if candidate.asset_download_url.is_empty() || candidate.asset_name.is_empty() {
+    if candidate.asset_urls.is_empty() || candidate.asset_name.is_empty() {
         return Err("当前版本发布中未找到匹配的 Linux x86_64 安装包".to_string());
     }
-    if candidate.sha256sums_url.is_empty() {
-        return Err("版本发布缺少 SHA256SUMS.txt 校验文件，已拒绝自动更新".to_string());
+    if candidate.asset_sha256.len() != 64
+        || !candidate
+            .asset_sha256
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("版本清单缺少有效的安装包 SHA-256 摘要，已拒绝自动更新".to_string());
     }
-    validate_candidate_url_safety(candidate)?;
 
     let clean_tag = candidate.tag_name.trim();
-    if !clean_tag.is_empty()
-        && !candidate
-            .asset_name
-            .to_ascii_lowercase()
-            .contains(&clean_tag.to_ascii_lowercase())
+    if !is_safe_release_tag(clean_tag) {
+        return Err("发布版本标签格式异常，已拒绝自动更新".to_string());
+    }
+    if !candidate
+        .asset_name
+        .to_ascii_lowercase()
+        .contains(&clean_tag.to_ascii_lowercase())
     {
         return Err(format!(
             "安装包文件名 ({}) 与发布版本标签 ({clean_tag}) 不一致，已拒绝自动更新",
@@ -639,60 +1064,15 @@ where
         ));
     }
 
-    let agent = build_update_http_agent();
+    for url in &candidate.asset_urls {
+        validate_asset_url_against_tag(url, clean_tag, update_base, allow_loopback)?;
+    }
+
+    let allowed_hosts = trusted_update_hosts(update_base);
+    let agent = build_update_http_agent(Duration::from_secs(10), Duration::from_secs(45));
     on_progress(0, candidate.asset_size_bytes, 0.0);
 
-    // 1. Fetch `SHA256SUMS.txt` (bounded) and verify detached Ed25519 signature `SHA256SUMS.txt.sig`
-    let mut sums_reader = agent
-        .get(&candidate.sha256sums_url)
-        .call()
-        .map_err(|e| sharlayan_cn::auth::format_redacted_ureq_error("拉取 SHA256SUMS.txt 失败", e))?
-        .into_reader()
-        .take((MAX_SHA256SUMS_BYTES + 1) as u64);
-    let mut sums_bytes = Vec::with_capacity(1024);
-    sums_reader
-        .read_to_end(&mut sums_bytes)
-        .map_err(|e| format!("读取 SHA256SUMS.txt 失败: {e}"))?;
-    if sums_bytes.len() > MAX_SHA256SUMS_BYTES {
-        return Err("SHA256SUMS.txt 体积超出安全上限 (64 KiB)，已拒绝自动更新".to_string());
-    }
-    let sums_text = String::from_utf8(sums_bytes)
-        .map_err(|_| "SHA256SUMS.txt 不是有效的 UTF-8 文本".to_string())?;
-
-    if candidate.sha256sums_sig_url.is_empty() {
-        eprintln!(
-            "警告: 版本发布 ({}) 缺少 SHA256SUMS.txt.sig 数字签名文件！",
-            candidate.tag_name
-        );
-    }
-
-    if let Some(pk_hex) = pinned_pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
-        if candidate.sha256sums_sig_url.is_empty() {
-            return Err("版本发布缺少 SHA256SUMS.txt.sig 数字签名，已拒绝自动更新".to_string());
-        }
-        let mut sig_reader = agent
-            .get(&candidate.sha256sums_sig_url)
-            .call()
-            .map_err(|e| {
-                sharlayan_cn::auth::format_redacted_ureq_error("拉取 SHA256SUMS.txt.sig 失败", e)
-            })?
-            .into_reader()
-            .take(4096);
-        let mut sig_bytes = Vec::with_capacity(128);
-        sig_reader
-            .read_to_end(&mut sig_bytes)
-            .map_err(|e| format!("读取 SHA256SUMS.txt.sig 失败: {e}"))?;
-        verify_ed25519_detached_signature(pk_hex, sums_text.as_bytes(), &sig_bytes)?;
-    }
-
-    let expected_sha256 = find_expected_sha256(&sums_text, &candidate.asset_name).ok_or_else(|| {
-        format!(
-            "SHA256SUMS.txt 中未包含 {} 的校验条目",
-            candidate.asset_name
-        )
-    })?;
-
-    // 2. Determine staging directory on the SAME filesystem as the target binary so `fs::rename` is atomic!
+    // 1. Determine staging directory on the SAME filesystem as the target binary so `fs::rename` is atomic!
     let target_parent = match &candidate.install_mode {
         InstallMode::AppImage { appimage_path } => appimage_path
             .parent()
@@ -708,75 +1088,91 @@ where
         ".sharlayan-selfupdate-{}.download.tmp",
         std::process::id()
     ));
-    let _ = fs::remove_file(&dl_tmp);
 
-    // 3. Stream download while computing SHA-256
-    let dl_result = (|| -> Result<String, String> {
-        let resp = agent
-            .get(&candidate.asset_download_url)
-            .call()
-            .map_err(|e| sharlayan_cn::auth::format_redacted_ureq_error("下载更新包失败", e))?;
-        let total = resp
-            .header("Content-Length")
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(candidate.asset_size_bytes);
+    // 2. Stream download across mirrors (primary CDN -> GitHub fallback) while computing SHA-256
+    let mut dl_errors: Vec<String> = Vec::new();
+    let mut actual_sha256: Option<String> = None;
 
-        let mut reader = resp.into_reader();
-        let mut out_file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&dl_tmp)
-            .map_err(|e| format!("无法创建临时更新包 {}: {e}", dl_tmp.display()))?;
+    for url in &candidate.asset_urls {
+        let _ = fs::remove_file(&dl_tmp);
+        let attempt = (|| -> Result<String, String> {
+            let resp = fetch_response_with_safe_redirects(
+                &agent,
+                url,
+                &allowed_hosts,
+                allow_loopback,
+                "下载更新包失败",
+            )?;
+            let total = resp
+                .header("Content-Length")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(candidate.asset_size_bytes);
 
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut downloaded = 0u64;
-        let started = Instant::now();
-        let mut last_emit = Instant::now();
+            let mut reader = resp.into_reader();
+            let mut out_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&dl_tmp)
+                .map_err(|e| format!("无法创建临时更新包 {}: {e}", dl_tmp.display()))?;
 
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("下载更新包网络中断: {e}"))?;
-            if n == 0 {
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut downloaded = 0u64;
+            let started = Instant::now();
+            let mut last_emit = Instant::now();
+
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("下载更新包网络中断: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                downloaded = downloaded
+                    .checked_add(n as u64)
+                    .ok_or_else(|| "更新包体积溢出".to_string())?;
+                if downloaded > MAX_RELEASE_ARCHIVE_BYTES {
+                    return Err("更新包体积超出安全上限 (256 MiB)，已中止下载".to_string());
+                }
+                hasher.update(&buf[..n]);
+                out_file
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("写入临时更新包失败: {e}"))?;
+                if last_emit.elapsed() >= Duration::from_millis(80) {
+                    let bps = downloaded as f64 / started.elapsed().as_secs_f64().max(0.001);
+                    on_progress(downloaded, total.max(downloaded), bps);
+                    last_emit = Instant::now();
+                }
+            }
+            out_file
+                .sync_all()
+                .map_err(|e| format!("落盘同步更新包失败: {e}"))?;
+            let bps = downloaded as f64 / started.elapsed().as_secs_f64().max(0.001);
+            on_progress(downloaded, total.max(downloaded), bps);
+
+            let digest_hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            Ok(digest_hex)
+        })();
+
+        match attempt {
+            Ok(digest) => {
+                actual_sha256 = Some(digest);
                 break;
             }
-            downloaded = downloaded
-                .checked_add(n as u64)
-                .ok_or_else(|| "更新包体积溢出".to_string())?;
-            if downloaded > MAX_RELEASE_ARCHIVE_BYTES {
-                return Err("更新包体积超出安全上限 (256 MiB)，已中止下载".to_string());
-            }
-            hasher.update(&buf[..n]);
-            out_file
-                .write_all(&buf[..n])
-                .map_err(|e| format!("写入临时更新包失败: {e}"))?;
-            if last_emit.elapsed() >= Duration::from_millis(80) {
-                let bps = downloaded as f64 / started.elapsed().as_secs_f64().max(0.001);
-                on_progress(downloaded, total.max(downloaded), bps);
-                last_emit = Instant::now();
+            Err(e) => {
+                let _ = fs::remove_file(&dl_tmp);
+                dl_errors.push(e);
             }
         }
-        out_file
-            .sync_all()
-            .map_err(|e| format!("落盘同步更新包失败: {e}"))?;
-        let bps = downloaded as f64 / started.elapsed().as_secs_f64().max(0.001);
-        on_progress(downloaded, total.max(downloaded), bps);
+    }
 
-        let digest_hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        Ok(digest_hex)
-    })();
-
-    let actual_sha256 = match dl_result {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = fs::remove_file(&dl_tmp);
-            return Err(e);
-        }
+    let Some(actual_sha256) = actual_sha256 else {
+        return Err(dl_errors.join("；"));
     };
 
+    let expected_sha256 = candidate.asset_sha256.to_ascii_lowercase();
     if actual_sha256 != expected_sha256 {
         let _ = fs::remove_file(&dl_tmp);
         return Err(format!(
@@ -786,7 +1182,7 @@ where
         ));
     }
 
-    // 4. Verified! Perform smoke test, `.old` backup, and atomic replacement depending on InstallMode
+    // 3. Verified! Perform smoke test, `.old` backup, and atomic replacement depending on InstallMode
     match &candidate.install_mode {
         InstallMode::AppImage { appimage_path } => {
             let apply_res = (|| -> Result<(), String> {
@@ -1239,14 +1635,18 @@ mod tests {
             let dummy_cand = ReleaseUpdateCandidate {
                 version: "0.2.0".into(),
                 tag_name: "v0.2.0".into(),
-                html_url: GITHUB_RELEASES_HTML_URL.into(),
+                channel: UPDATE_CHANNEL.into(),
+                source: ManifestSource::PrimaryCdn,
+                notes_url: GITHUB_RELEASES_HTML_URL.into(),
+                forced_reason: None,
                 asset_name: "sharlayan-v0.2.0-x86_64-linux.tar.gz".into(),
-                asset_download_url: format!(
-                    "{TRUSTED_RELEASE_DOWNLOAD_PREFIX}v0.2.0/sharlayan-v0.2.0-x86_64-linux.tar.gz"
-                ),
+                asset_urls: vec![format!(
+                    "{DEFAULT_UPDATE_BASE}/releases/v0.2.0/sharlayan-v0.2.0-x86_64-linux.tar.gz"
+                )],
+                asset_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .into(),
                 asset_size_bytes: 123,
-                sha256sums_url: format!("{TRUSTED_RELEASE_DOWNLOAD_PREFIX}v0.2.0/SHA256SUMS.txt"),
-                sha256sums_sig_url: String::new(),
+                manifest_signature_verified: true,
                 install_mode: InstallMode::StandaloneDir {
                     exe_path: stage.join("sharlayan"),
                     install_dir: stage.clone(),
@@ -1261,12 +1661,77 @@ mod tests {
     }
 
     #[test]
-    fn mock_github_release_verifies_ed25519_sig_sha256_smoke_test_and_old_rollback_backup() {
+    fn rejects_https_downgrade_userinfo_and_untrusted_redirect_hosts() {
+        let allowed = trusted_update_hosts(DEFAULT_UPDATE_BASE);
+
+        // Userinfo spoofing must be rejected at parse time
+        assert!(parse_http_url("https://github.com@evil.example.com/latest.json").is_err());
+
+        // HTTPS -> HTTP downgrade must be rejected
+        let from_https =
+            parse_http_url("https://github.com/Astrian/sharlayan/releases/latest/download/beta-latest.json")
+                .unwrap();
+        let to_http = parse_http_url("http://release-assets.githubusercontent.com/file").unwrap();
+        assert!(validate_redirect_target(&from_https, &to_http, &allowed, false).is_err());
+
+        // Untrusted redirect host must be rejected
+        let to_evil = parse_http_url("https://evil.example.com/payload.tar.gz").unwrap();
+        assert!(validate_redirect_target(&from_https, &to_evil, &allowed, false).is_err());
+
+        // Official GitHub asset CDN & Bitiful primary host must be allowed
+        let to_gh_cdn =
+            parse_http_url("https://release-assets.githubusercontent.com/github-production-release-asset/123")
+                .unwrap();
+        assert!(validate_redirect_target(&from_https, &to_gh_cdn, &allowed, false).is_ok());
+
+        let to_gh_obj =
+            parse_http_url("https://objects.githubusercontent.com/github-production-release-asset/456")
+                .unwrap();
+        assert!(validate_redirect_target(&from_https, &to_gh_obj, &allowed, false).is_ok());
+
+        let to_bitiful =
+            parse_http_url("https://sharlayan.astrianzheng.cn/releases/v0.2.0/sharlayan-v0.2.0-x86_64-linux.tar.gz")
+                .unwrap();
+        assert!(validate_redirect_target(&from_https, &to_bitiful, &allowed, false).is_ok());
+
+        // Production asset URL allowlist checks
+        assert!(validate_asset_url_against_tag(
+            "https://sharlayan.astrianzheng.cn/releases/v0.2.0/sharlayan-v0.2.0-x86_64-linux.tar.gz",
+            "v0.2.0",
+            DEFAULT_UPDATE_BASE,
+            false
+        )
+        .is_ok());
+        assert!(validate_asset_url_against_tag(
+            "https://github.com/Astrian/sharlayan/releases/download/v0.2.0/sharlayan-v0.2.0-x86_64-linux.tar.gz",
+            "v0.2.0",
+            DEFAULT_UPDATE_BASE,
+            false
+        )
+        .is_ok());
+        assert!(validate_asset_url_against_tag(
+            "https://evil.example.com/releases/v0.2.0/sharlayan-v0.2.0-x86_64-linux.tar.gz",
+            "v0.2.0",
+            DEFAULT_UPDATE_BASE,
+            false
+        )
+        .is_err());
+        assert!(validate_asset_url_against_tag(
+            "http://sharlayan.astrianzheng.cn/releases/v0.2.0/sharlayan-v0.2.0-x86_64-linux.tar.gz",
+            "v0.2.0",
+            DEFAULT_UPDATE_BASE,
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mock_v2_manifest_dual_source_fallback_redirects_forced_update_and_atomic_replace() {
         use ring::rand::SystemRandom;
         use ring::signature::{Ed25519KeyPair, KeyPair};
 
         let base = PathBuf::from(format!(
-            "/tmp/sharlayan-self-update-qa-{}",
+            "/tmp/sharlayan-self-update-v2-qa-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -1300,7 +1765,6 @@ mod tests {
         fs::write(&appimage_path, &old_elf).unwrap();
         fs::set_permissions(&appimage_path, fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Generate an offline Ed25519 release signing keypair + attacker keypair
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
@@ -1310,6 +1774,9 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+
+        let attacker_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let attacker_signer = Ed25519KeyPair::from_pkcs8(attacker_pkcs8.as_ref()).unwrap();
 
         let tar_gz = build_synthetic_tar_gz(&[
             ("sharlayan/sharlayan", &new_elf),
@@ -1330,83 +1797,157 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
 
-        // Spin up local Mock GitHub Releases HTTP server
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
 
-        let release_json = serde_json::json!({
-            "tag_name": "v0.2.0",
-            "html_url": format!("{origin}/html/v0.2.0"),
-            "draft": false,
-            "prerelease": false,
-            "assets": [
-                {
-                    "name": "sharlayan-v0.2.0-x86_64-linux.tar.gz",
-                    "browser_download_url": format!("{origin}/dl/sharlayan-v0.2.0-x86_64-linux.tar.gz"),
-                    "size": tar_gz.len()
-                },
-                {
-                    "name": "Sharlayan-v0.2.0-x86_64.AppImage",
-                    "browser_download_url": format!("{origin}/dl/Sharlayan-v0.2.0-x86_64.AppImage"),
-                    "size": new_appimg.len()
-                },
-                {
-                    "name": "SHA256SUMS.txt",
-                    "browser_download_url": format!("{origin}/dl/SHA256SUMS.txt"),
-                    "size": 200
-                },
-                {
-                    "name": "SHA256SUMS.txt.sig",
-                    "browser_download_url": format!("{origin}/dl/SHA256SUMS.txt.sig"),
-                    "size": 64
-                }
-            ]
-        })
-        .to_string()
-        .into_bytes();
+        let build_manifest = |version: &str,
+                              min_supported: &str,
+                              revoked: Vec<&str>,
+                              tar_urls: Vec<String>,
+                              tar_hash: &str,
+                              tar_len: usize|
+         -> Vec<u8> {
+            serde_json::json!({
+                "schema": 1,
+                "channel": "beta",
+                "version": version,
+                "tag": format!("v{version}"),
+                "published_at": "2026-12-12T12:00:00Z",
+                "notes_url": format!("{origin}/notes/v{version}"),
+                "min_supported": min_supported,
+                "revoked": revoked,
+                "assets": [
+                    {
+                        "kind": "tarball",
+                        "arch": "x86_64",
+                        "name": format!("sharlayan-v{version}-x86_64-linux.tar.gz"),
+                        "size": tar_len,
+                        "sha256": tar_hash,
+                        "urls": tar_urls
+                    },
+                    {
+                        "kind": "appimage",
+                        "arch": "x86_64",
+                        "name": format!("Sharlayan-v{version}-x86_64.AppImage"),
+                        "size": new_appimg.len(),
+                        "sha256": appimg_sha,
+                        "urls": [format!("{origin}/dl/Sharlayan-v{version}-x86_64.AppImage")]
+                    }
+                ]
+            })
+            .to_string()
+            .into_bytes()
+        };
 
-        let sums_good = format!(
-            "{tar_sha}  sharlayan-v0.2.0-x86_64-linux.tar.gz\n\
-             {appimg_sha}  Sharlayan-v0.2.0-x86_64.AppImage\n"
-        )
-        .into_bytes();
-        let sig_good = signer.sign(&sums_good).as_ref().to_vec();
+        // Primary manifest has a failing first mirror (502) and a working second mirror!
+        let manifest_good = build_manifest(
+            "0.2.0",
+            "0.1.0",
+            vec![],
+            vec![
+                format!("{origin}/err/502"),
+                format!("{origin}/dl/sharlayan-v0.2.0-x86_64-linux.tar.gz"),
+            ],
+            &tar_sha,
+            tar_gz.len(),
+        );
+        let sig_good = signer.sign(&manifest_good).as_ref().to_vec();
+        let sig_attacker = attacker_signer.sign(&manifest_good).as_ref().to_vec();
 
-        // Signed sums pointing to a broken ELF that fails `--help` smoke test (`exit 1`)
-        let sums_broken_smoke =
-            format!("{broken_tar_sha}  sharlayan-v0.2.0-x86_64-linux.tar.gz\n").into_bytes();
-        let sig_broken_smoke = signer.sign(&sums_broken_smoke).as_ref().to_vec();
+        // Forced update manifests: revoked & min_supported
+        let manifest_revoked = build_manifest(
+            "0.2.0",
+            "0.1.0",
+            vec!["0.1.0"],
+            vec![format!("{origin}/dl/sharlayan-v0.2.0-x86_64-linux.tar.gz")],
+            &tar_sha,
+            tar_gz.len(),
+        );
+        let sig_revoked = signer.sign(&manifest_revoked).as_ref().to_vec();
 
-        // Compromised Release scenario: attacker replaces BOTH `SHA256SUMS.txt` AND `.tar.gz`
-        // so SHA-256 matches, but without the offline Ed25519 private key!
-        let attacker_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let attacker_signer = Ed25519KeyPair::from_pkcs8(attacker_pkcs8.as_ref()).unwrap();
-        let sig_attacker = attacker_signer.sign(&sums_broken_smoke).as_ref().to_vec();
+        let manifest_min_sup = build_manifest(
+            "0.2.0",
+            "0.1.5",
+            vec![],
+            vec![format!("{origin}/dl/sharlayan-v0.2.0-x86_64-linux.tar.gz")],
+            &tar_sha,
+            tar_gz.len(),
+        );
+        let sig_min_sup = signer.sign(&manifest_min_sup).as_ref().to_vec();
 
-        let sums_bad =
-            b"0000000000000000000000000000000000000000000000000000000000000000  sharlayan-v0.2.0-x86_64-linux.tar.gz\n"
-                .to_vec();
-        let sig_for_bad_hash = signer.sign(&sums_bad).as_ref().to_vec();
+        // Signed manifest pointing to broken ELF failing `--help` smoke test
+        let manifest_broken_smoke = build_manifest(
+            "0.2.0",
+            "0.1.0",
+            vec![],
+            vec![format!("{origin}/dl/broken-sharlayan-v0.2.0-x86_64-linux.tar.gz")],
+            &broken_tar_sha,
+            broken_tar_gz.len(),
+        );
+        let sig_broken_smoke = signer.sign(&manifest_broken_smoke).as_ref().to_vec();
 
-        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
-        routes.insert("/repos/latest".into(), release_json);
-        routes.insert("/dl/sharlayan-v0.2.0-x86_64-linux.tar.gz".into(), tar_gz);
+        // Oversized (> 32 KiB) manifest payload
+        let oversized_manifest = vec![b' '; MAX_MANIFEST_BYTES + 128];
+
+        enum MockReply {
+            Ok(Vec<u8>),
+            Status(u16),
+            Redirect(String),
+        }
+
+        let mut routes: HashMap<String, MockReply> = HashMap::new();
+        routes.insert("/beta/latest.json".into(), MockReply::Ok(manifest_good));
+        routes.insert("/beta/latest.json.sig".into(), MockReply::Ok(sig_good));
+        routes.insert(
+            "/beta/attacker.json.sig".into(),
+            MockReply::Ok(sig_attacker),
+        );
+        routes.insert(
+            "/beta/revoked.json".into(),
+            MockReply::Ok(manifest_revoked),
+        );
+        routes.insert(
+            "/beta/revoked.json.sig".into(),
+            MockReply::Ok(sig_revoked),
+        );
+        routes.insert(
+            "/beta/minsup.json".into(),
+            MockReply::Ok(manifest_min_sup),
+        );
+        routes.insert(
+            "/beta/minsup.json.sig".into(),
+            MockReply::Ok(sig_min_sup),
+        );
+        routes.insert(
+            "/beta/broken-smoke.json".into(),
+            MockReply::Ok(manifest_broken_smoke),
+        );
+        routes.insert(
+            "/beta/broken-smoke.json.sig".into(),
+            MockReply::Ok(sig_broken_smoke),
+        );
+        routes.insert(
+            "/beta/oversized.json".into(),
+            MockReply::Ok(oversized_manifest),
+        );
+        routes.insert("/err/502".into(), MockReply::Status(502));
+        routes.insert(
+            "/redir/evil".into(),
+            MockReply::Redirect("https://evil.example.com/hijack.tar.gz".into()),
+        );
+        routes.insert(
+            "/dl/sharlayan-v0.2.0-x86_64-linux.tar.gz".into(),
+            MockReply::Ok(tar_gz),
+        );
         routes.insert(
             "/dl/broken-sharlayan-v0.2.0-x86_64-linux.tar.gz".into(),
-            broken_tar_gz,
+            MockReply::Ok(broken_tar_gz),
         );
-        routes.insert("/dl/Sharlayan-v0.2.0-x86_64.AppImage".into(), new_appimg.clone());
-        routes.insert("/dl/SHA256SUMS.txt".into(), sums_good);
-        routes.insert("/dl/SHA256SUMS.txt.sig".into(), sig_good);
-        routes.insert("/dl/SHA256SUMS_BAD.txt".into(), sums_bad);
-        routes.insert("/dl/SHA256SUMS_BAD.txt.sig".into(), sig_for_bad_hash);
-        routes.insert("/dl/SHA256SUMS_BROKEN_SMOKE.txt".into(), sums_broken_smoke);
         routes.insert(
-            "/dl/SHA256SUMS_BROKEN_SMOKE.txt.sig".into(),
-            sig_broken_smoke,
+            "/dl/Sharlayan-v0.2.0-x86_64.AppImage".into(),
+            MockReply::Ok(new_appimg.clone()),
         );
-        routes.insert("/dl/SHA256SUMS_ATTACKER.txt.sig".into(), sig_attacker);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -1423,16 +1964,32 @@ mod tests {
                             .next()
                             .and_then(|l| l.split_whitespace().nth(1))
                             .unwrap_or("/");
-                        if let Some(body) = routes.get(path) {
-                            let hdr = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = s.write_all(hdr.as_bytes());
-                            let _ = s.write_all(body);
-                        } else {
-                            let _ =
-                                s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        match routes.get(path) {
+                            Some(MockReply::Ok(body)) => {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = s.write_all(hdr.as_bytes());
+                                let _ = s.write_all(body);
+                            }
+                            Some(MockReply::Status(code)) => {
+                                let hdr = format!(
+                                    "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = s.write_all(hdr.as_bytes());
+                            }
+                            Some(MockReply::Redirect(loc)) => {
+                                let hdr = format!(
+                                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = s.write_all(hdr.as_bytes());
+                            }
+                            None => {
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                                );
+                            }
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1443,105 +2000,235 @@ mod tests {
             }
         });
 
+        let make_ep = |source: ManifestSource, json_path: &str, sig_path: &str| ManifestEndpoint {
+            source,
+            manifest_url: format!("{origin}{json_path}"),
+            sig_url: format!("{origin}{sig_path}"),
+            connect_timeout: Duration::from_secs(3),
+            read_timeout: Duration::from_secs(5),
+        };
+
         let mode_dir = InstallMode::StandaloneDir {
             exe_path: exe_path.clone(),
             install_dir: opt_dir.clone(),
         };
-        let UpdateCheckOutcome::UpdateAvailable(cand_dir) = check_for_launcher_update_with_endpoint(
-            &format!("{origin}/repos/latest"),
-            "0.1.0",
-            mode_dir,
-        )
-        .unwrap() else {
-            panic!("expected UpdateAvailable");
+
+        // 1a. Primary 502 automatically falls back to GitHubFallback endpoint!
+        let fallback_eps = vec![
+            make_ep(ManifestSource::PrimaryCdn, "/err/502", "/err/502"),
+            make_ep(
+                ManifestSource::GitHubFallback,
+                "/beta/latest.json",
+                "/beta/latest.json.sig",
+            ),
+        ];
+        let UpdateCheckOutcome::UpdateAvailable(cand_dir) =
+            check_for_launcher_update_with_endpoints(
+                &fallback_eps,
+                "0.1.0",
+                mode_dir.clone(),
+                Some(&pubkey_hex),
+                DEFAULT_UPDATE_BASE,
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("expected UpdateAvailable via GitHubFallback");
         };
+        assert_eq!(cand_dir.source, ManifestSource::GitHubFallback);
         assert_eq!(cand_dir.version, "0.2.0");
-        assert_eq!(cand_dir.asset_name, "sharlayan-v0.2.0-x86_64-linux.tar.gz");
+        assert!(cand_dir.manifest_signature_verified);
+        assert!(cand_dir.forced_reason.is_none());
 
-        // 1a. Missing `SHA256SUMS.txt.sig` when pinned Ed25519 key is active -> REJECTED!
-        let mut unsigned_cand = cand_dir.clone();
-        unsigned_cand.sha256sums_sig_url.clear();
+        // 1b. Attacker-signed manifest is rejected BEFORE JSON parsing!
+        let bad_sig_ep = vec![make_ep(
+            ManifestSource::PrimaryCdn,
+            "/beta/latest.json",
+            "/beta/attacker.json.sig",
+        )];
+        assert!(check_for_launcher_update_with_endpoints(
+            &bad_sig_ep,
+            "0.1.0",
+            mode_dir.clone(),
+            Some(&pubkey_hex),
+            DEFAULT_UPDATE_BASE,
+            true,
+        )
+        .is_err());
+
+        // 1c. Oversized (>32 KiB) manifest is rejected!
+        let big_ep = vec![make_ep(
+            ManifestSource::PrimaryCdn,
+            "/beta/oversized.json",
+            "/beta/latest.json.sig",
+        )];
+        assert!(check_for_launcher_update_with_endpoints(
+            &big_ep,
+            "0.1.0",
+            mode_dir.clone(),
+            Some(&pubkey_hex),
+            DEFAULT_UPDATE_BASE,
+            true,
+        )
+        .is_err());
+
+        // 1d. Redirect to untrusted external host is rejected!
+        let evil_redir_ep = vec![make_ep(
+            ManifestSource::PrimaryCdn,
+            "/redir/evil",
+            "/beta/latest.json.sig",
+        )];
+        let redir_err = check_for_launcher_update_with_endpoints(
+            &evil_redir_ep,
+            "0.1.0",
+            mode_dir.clone(),
+            Some(&pubkey_hex),
+            DEFAULT_UPDATE_BASE,
+            true,
+        )
+        .unwrap_err();
         assert!(
-            download_and_apply_self_update_with_pubkey(
-                &unsigned_cand,
-                Some(&pubkey_hex),
-                |_, _, _| {}
-            )
-            .is_err(),
-            "pinned Ed25519 build must reject unsigned releases"
+            redir_err.contains("不受信任的域名"),
+            "unexpected redirect err: {redir_err}"
         );
 
-        // 1b. Compromised Release where BOTH archive AND SHA256SUMS match each other, but signed by attacker -> REJECTED!
-        let mut hijacked_cand = cand_dir.clone();
-        hijacked_cand.asset_download_url =
-            format!("{origin}/dl/broken-sharlayan-v0.2.0-x86_64-linux.tar.gz");
-        hijacked_cand.sha256sums_url = format!("{origin}/dl/SHA256SUMS_BROKEN_SMOKE.txt");
-        hijacked_cand.sha256sums_sig_url = format!("{origin}/dl/SHA256SUMS_ATTACKER.txt.sig");
-        assert!(
-            download_and_apply_self_update_with_pubkey(
-                &hijacked_cand,
-                Some(&pubkey_hex),
-                |_, _, _| {}
-            )
-            .is_err(),
-            "Ed25519 verification must block attacker-replaced binary + sums pair"
-        );
-        assert_eq!(fs::read(&exe_path).unwrap(), old_elf);
+        // 1e. Same or newer local version returns UpToDate silently!
+        let good_ep = vec![make_ep(
+            ManifestSource::PrimaryCdn,
+            "/beta/latest.json",
+            "/beta/latest.json.sig",
+        )];
+        let up_to_date = check_for_launcher_update_with_endpoints(
+            &good_ep,
+            "0.2.0",
+            mode_dir.clone(),
+            Some(&pubkey_hex),
+            DEFAULT_UPDATE_BASE,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            up_to_date,
+            UpdateCheckOutcome::UpToDate {
+                source: ManifestSource::PrimaryCdn,
+                ..
+            }
+        ));
 
-        // 1c. Tampered SHA-256 archive mismatch -> REJECTED!
+        // 1f. Revoked & min_supported trigger advisory forced_reason
+        let rev_ep = vec![make_ep(
+            ManifestSource::PrimaryCdn,
+            "/beta/revoked.json",
+            "/beta/revoked.json.sig",
+        )];
+        let UpdateCheckOutcome::UpdateAvailable(rev_cand) =
+            check_for_launcher_update_with_endpoints(
+                &rev_ep,
+                "0.1.0",
+                mode_dir.clone(),
+                Some(&pubkey_hex),
+                DEFAULT_UPDATE_BASE,
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("expected revoked UpdateAvailable");
+        };
+        assert!(rev_cand
+            .forced_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("已被撤回")));
+
+        let min_ep = vec![make_ep(
+            ManifestSource::PrimaryCdn,
+            "/beta/minsup.json",
+            "/beta/minsup.json.sig",
+        )];
+        let UpdateCheckOutcome::UpdateAvailable(min_cand) =
+            check_for_launcher_update_with_endpoints(
+                &min_ep,
+                "0.1.0",
+                mode_dir.clone(),
+                Some(&pubkey_hex),
+                DEFAULT_UPDATE_BASE,
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("expected min_supported UpdateAvailable");
+        };
+        assert!(min_cand
+            .forced_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("低于最低支持版本")));
+
+        // 2a. Tampered SHA-256 archive mismatch -> REJECTED!
         let mut bad_hash_cand = cand_dir.clone();
-        bad_hash_cand.sha256sums_url = format!("{origin}/dl/SHA256SUMS_BAD.txt");
-        bad_hash_cand.sha256sums_sig_url = format!("{origin}/dl/SHA256SUMS_BAD.txt.sig");
-        assert!(
-            download_and_apply_self_update_with_pubkey(
-                &bad_hash_cand,
-                Some(&pubkey_hex),
-                |_, _, _| {}
-            )
-            .is_err()
-        );
+        bad_hash_cand.asset_sha256 =
+            "0000000000000000000000000000000000000000000000000000000000000000".into();
+        assert!(download_and_apply_self_update_inner(
+            &bad_hash_cand,
+            DEFAULT_UPDATE_BASE,
+            true,
+            |_, _, _| {}
+        )
+        .is_err());
         assert_eq!(fs::read(&exe_path).unwrap(), old_elf);
 
-        // 1d. Valid signature + valid SHA-256 + valid `\x7FELF` header, EXCEPT `--help` smoke test exits 1 -> REJECTED!
-        let mut broken_smoke_cand = cand_dir.clone();
-        broken_smoke_cand.asset_download_url =
-            format!("{origin}/dl/broken-sharlayan-v0.2.0-x86_64-linux.tar.gz");
-        broken_smoke_cand.sha256sums_url = format!("{origin}/dl/SHA256SUMS_BROKEN_SMOKE.txt");
-        broken_smoke_cand.sha256sums_sig_url =
-            format!("{origin}/dl/SHA256SUMS_BROKEN_SMOKE.txt.sig");
-        assert!(
-            download_and_apply_self_update_with_pubkey(
-                &broken_smoke_cand,
+        // 2b. Asset download redirecting to untrusted host -> REJECTED!
+        let mut evil_asset_cand = cand_dir.clone();
+        evil_asset_cand.asset_urls = vec![format!("{origin}/redir/evil")];
+        let asset_redir_err = download_and_apply_self_update_inner(
+            &evil_asset_cand,
+            DEFAULT_UPDATE_BASE,
+            true,
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(asset_redir_err.contains("不受信任的域名"));
+
+        // 2c. Failed `--help` smoke test -> REJECTED and leaves binary + lan-auth-dist untouched!
+        let smoke_ep = vec![make_ep(
+            ManifestSource::PrimaryCdn,
+            "/beta/broken-smoke.json",
+            "/beta/broken-smoke.json.sig",
+        )];
+        let UpdateCheckOutcome::UpdateAvailable(broken_smoke_cand) =
+            check_for_launcher_update_with_endpoints(
+                &smoke_ep,
+                "0.1.0",
+                mode_dir.clone(),
                 Some(&pubkey_hex),
-                |_, _, _| {}
+                DEFAULT_UPDATE_BASE,
+                true,
             )
-            .is_err(),
-            "failed --help startup smoke test must abort update and keep old binary"
-        );
-        assert_eq!(
-            fs::read(&exe_path).unwrap(),
-            old_elf,
-            "failed smoke test must leave running binary and lan-auth-dist untouched"
-        );
+            .unwrap()
+        else {
+            panic!("expected broken smoke candidate");
+        };
+        assert!(download_and_apply_self_update_inner(
+            &broken_smoke_cand,
+            DEFAULT_UPDATE_BASE,
+            true,
+            |_, _, _| {}
+        )
+        .is_err());
+        assert_eq!(fs::read(&exe_path).unwrap(), old_elf);
         assert_eq!(
             fs::read(opt_dir.join("lan-auth-dist/index.html")).unwrap(),
             b"old"
         );
 
-        // 2. Valid signed StandaloneDir atomic update passes smoke test, writes `sharlayan.old` backup,
-        //    and replaces BOTH `sharlayan` and `lan-auth-dist/index.html`!
-        let exec_after = download_and_apply_self_update_with_pubkey(
-            &cand_dir,
-            Some(&pubkey_hex),
-            |_, _, _| {},
-        )
-        .unwrap();
+        // 3. Valid signed StandaloneDir update (first mirror 502 -> auto-fallback to second mirror!),
+        //    passes smoke test, writes `sharlayan.old`, and replaces both binary & `lan-auth-dist`!
+        let exec_after =
+            download_and_apply_self_update_inner(&cand_dir, DEFAULT_UPDATE_BASE, true, |_, _, _| {})
+                .unwrap();
         assert_eq!(exec_after, exe_path);
         assert_eq!(fs::read(&exe_path).unwrap(), new_elf);
         assert_eq!(
             fs::read(rollback_backup_path_for(&exe_path)).unwrap(),
-            old_elf,
-            "previous binary must be preserved at sharlayan.old for rollback"
+            old_elf
         );
         assert_eq!(
             fs::read(opt_dir.join("lan-auth-dist/index.html")).unwrap(),
@@ -1552,25 +2239,28 @@ mod tests {
             0o755
         );
 
-        // 3. Valid signed AppImage atomic update verifies signature, smoke-tests `--appimage-extract-and-run --help`,
-        //    preserves `Sharlayan.AppImage.old`, and replaces `$APPIMAGE`!
+        // 4. Valid signed AppImage update
         let mode_appimg = InstallMode::AppImage {
             appimage_path: appimage_path.clone(),
         };
         let UpdateCheckOutcome::UpdateAvailable(cand_appimg) =
-            check_for_launcher_update_with_endpoint(
-                &format!("{origin}/repos/latest"),
+            check_for_launcher_update_with_endpoints(
+                &good_ep,
                 "0.1.0",
                 mode_appimg,
+                Some(&pubkey_hex),
+                DEFAULT_UPDATE_BASE,
+                true,
             )
             .unwrap()
         else {
             panic!("expected AppImage UpdateAvailable");
         };
         assert_eq!(cand_appimg.asset_name, "Sharlayan-v0.2.0-x86_64.AppImage");
-        let exec_appimg = download_and_apply_self_update_with_pubkey(
+        let exec_appimg = download_and_apply_self_update_inner(
             &cand_appimg,
-            Some(&pubkey_hex),
+            DEFAULT_UPDATE_BASE,
+            true,
             |_, _, _| {},
         )
         .unwrap();
