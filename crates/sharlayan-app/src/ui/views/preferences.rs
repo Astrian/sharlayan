@@ -108,6 +108,7 @@ pub struct PreferencesTabProps<'a> {
     pub launcher_update_right_label: String,
     pub launcher_update_busy: bool,
     pub launcher_update_badge: bool,
+    pub launcher_update_notes: Option<&'a str>,
     pub auto_check_launcher_update: bool,
     pub controller_style: ControllerPromptStyle,
     pub wallpaper_thumbs: &'a [Option<image::Handle>; 8],
@@ -786,16 +787,51 @@ fn view_cat_information<'a>(
         UiMessage::ToggleAutoCheckLauncherUpdate,
     );
 
-    let sec_about = column![
+    let mut sec_about = column![
         view_section_title(p, props.base_sans_font, "关于 SHARLAYAN"),
         view_section_divider(p),
         view_static_pref_row(p, "版本", VERSION_STR),
         view_section_divider(p),
         update_action_row,
-        view_section_divider(p),
-        auto_check_row,
-        view_section_divider(p),
-        view_interactive_pref_row(
+    ]
+    .spacing(2.0)
+    .width(Length::Fill);
+
+    if let Some(notes) = props.launcher_update_notes.filter(|s| !s.trim().is_empty()) {
+        let notes_box = container(
+            column![
+                text("新版本更新说明")
+                    .size(FONT_XS)
+                    .color(p.accent),
+                text(notes.trim())
+                    .size(FONT_XS)
+                    .color(p.text_secondary),
+            ]
+            .spacing(4.0)
+            .width(Length::Fill),
+        )
+        .padding(Padding::from([8.0, 12.0]))
+        .width(Length::Fill)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(p.accent_soft_bg)),
+            border: Border {
+                color: Color {
+                    a: 0.25,
+                    ..p.accent
+                },
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        });
+        sec_about = sec_about.push(container(notes_box).padding(Padding::from([4.0, 0.0])));
+    }
+
+    sec_about = sec_about
+        .push(view_section_divider(p))
+        .push(auto_check_row)
+        .push(view_section_divider(p))
+        .push(view_interactive_pref_row(
             p,
             props.focus,
             2,
@@ -803,9 +839,9 @@ fn view_cat_information<'a>(
             false,
             PrefRightWidget::ActionArrow,
             UiMessage::OpenExternalUrl("https://github.com/Astrian/sharlayan".to_string()),
-        ),
-        view_section_divider(p),
-        view_interactive_pref_row(
+        ))
+        .push(view_section_divider(p))
+        .push(view_interactive_pref_row(
             p,
             props.focus,
             3,
@@ -815,9 +851,9 @@ fn view_cat_information<'a>(
             UiMessage::OpenExternalUrl(
                 "https://github.com/Astrian/sharlayan/blob/main/README.md".to_string(),
             ),
-        ),
-        view_section_divider(p),
-        view_interactive_pref_row(
+        ))
+        .push(view_section_divider(p))
+        .push(view_interactive_pref_row(
             p,
             props.focus,
             4,
@@ -827,9 +863,9 @@ fn view_cat_information<'a>(
             UiMessage::OpenExternalUrl(
                 "https://github.com/Astrian/sharlayan/blob/main/UNLICENSE".to_string(),
             ),
-        ),
-        view_section_divider(p),
-        view_interactive_pref_row(
+        ))
+        .push(view_section_divider(p))
+        .push(view_interactive_pref_row(
             p,
             props.focus,
             5,
@@ -837,15 +873,12 @@ fn view_cat_information<'a>(
             false,
             PrefRightWidget::ActionArrow,
             UiMessage::OpenAcknowledgementsModal,
-        ),
-        view_section_divider(p),
-        view_section_footer(
+        ))
+        .push(view_section_divider(p))
+        .push(view_section_footer(
             p,
             "Sharlayan 是面向 Linux 掌机的第三方《最终幻想 XIV》国服原生启动器，遵循零注入、零插件的纯净客户端原则，与 Square Enix 及盛趣游戏无关联。",
-        ),
-    ]
-    .spacing(2.0)
-    .width(Length::Fill);
+        ));
 
     let sec_ffxiv = column![
         view_section_title(p, props.base_sans_font, "关于《最终幻想 XIV》"),

@@ -764,6 +764,9 @@ fn cmd_self_update(args: &[String]) -> Result<(), String> {
             if let Some(ref reason) = cand.forced_reason {
                 eprintln!("注意: {reason}");
             }
+            if !cand.notes.is_empty() {
+                println!("更新说明:\n{}", cand.notes);
+            }
             if !cand.manifest_signature_verified {
                 eprintln!(
                     "警告: 当前构建未校验 {} 的 Ed25519 清单签名！",
