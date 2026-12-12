@@ -30,7 +30,25 @@
 
 ## 快速使用
 
-- 直接运行 `sharlayan`（或打包后的 AppImage）即可进入掌机原生界面；首次使用可在「设置」中选择游戏存储位置与 Proton 版本，并支持在桌面模式下一键添加到 Steam 游戏库。
+### 一键安装（SteamOS / Bazzite / Linux 掌机桌面模式）
+
+```bash
+curl -fsSL https://sharlayan.astrianzheng.cn/install.sh | bash -s -- --add-to-steam
+```
+
+脚本会自动获取并校验签名清单（Ed25519 + SHA-256），将启动器安装到 `~/.local/opt/sharlayan`，注册桌面入口并添加到 Steam 游戏库（省略 `--add-to-steam` 则仅安装启动器；亦可在应用内「偏好设置」随时添加到 Steam）。
+
+### 卸载
+
+```bash
+# 仅卸载启动器、桌面入口与 Steam 快捷方式（保留游戏本体与配置）
+sharlayan uninstall
+
+# 连同配置、登录会话与 Proton Prefix 一并清理（仍绝不删除游戏本体目录）
+sharlayan uninstall --purge
+```
+
+- 也可直接下载 AppImage 运行；首次使用可在「设置」中选择游戏存储位置与 Proton 版本。
 - 面向开发者与 AI 代理的仓库结构、技术实现说明、构建命令及详细文档入口，请参见 [AGENTS.md](./AGENTS.md)。
 
 ## 开源与安全边界

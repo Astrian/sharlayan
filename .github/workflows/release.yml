@@ -251,8 +251,11 @@ jobs:
           cp crates/sharlayan-app/assets/sharlayan.desktop dist-staging/sharlayan/sharlayan.desktop
           cp crates/sharlayan-app/assets/icons/sharlayan.svg dist-staging/sharlayan/sharlayan.svg
           cp packaging/install.sh dist-staging/sharlayan/install.sh
+          cp packaging/uninstall.sh dist-staging/sharlayan/uninstall.sh
           cp UNLICENSE dist-staging/sharlayan/UNLICENSE
-          chmod +x dist-staging/sharlayan/sharlayan dist-staging/sharlayan/install.sh
+          chmod +x dist-staging/sharlayan/sharlayan dist-staging/sharlayan/install.sh dist-staging/sharlayan/uninstall.sh
+          cp packaging/web-install.sh release-out/web-install.sh
+          cp packaging/uninstall.sh release-out/uninstall.sh
 
           tar -C dist-staging -czf "release-out/${TAR_NAME}" sharlayan
           bash packaging/build-appimage.sh \
@@ -543,12 +546,26 @@ jobs:
             --content-type "application/json" \
             --cache-control "no-cache, max-age=0"
 
+          # Publish hosted one-line install.sh & uninstall.sh at bucket root.
+          if [[ -f release-out/web-install.sh ]]; then
+            aws --endpoint-url https://s3.bitiful.net s3 cp \
+              release-out/web-install.sh "s3://${SHARLAYAN_BUCKET}/install.sh" \
+              --content-type "text/x-shellscript; charset=utf-8" \
+              --cache-control "no-cache, max-age=0"
+          fi
+          if [[ -f release-out/uninstall.sh ]]; then
+            aws --endpoint-url https://s3.bitiful.net s3 cp \
+              release-out/uninstall.sh "s3://${SHARLAYAN_BUCKET}/uninstall.sh" \
+              --content-type "text/x-shellscript; charset=utf-8" \
+              --cache-control "no-cache, max-age=0"
+          fi
+
           # Best-effort CDN cache refresh (warning only; never blocks a published release).
           if [[ -n "${BITIFUL_API_TOKEN:-}" ]]; then
             if ! curl -fsS --max-time 15 -X POST https://api.bitiful.com/cdn/cache/refresh \
               -H "Authorization: ${BITIFUL_API_TOKEN}" \
               -H "Content-Type: application/json" \
-              -d "{\"type\":\"url\",\"url_list\":[\"${BASE}/${UPDATE_CHANNEL}/latest.json\",\"${BASE}/${UPDATE_CHANNEL}/latest.json.sig\"]}"; then
+              -d "{\"type\":\"url\",\"url_list\":[\"${BASE}/${UPDATE_CHANNEL}/latest.json\",\"${BASE}/${UPDATE_CHANNEL}/latest.json.sig\",\"${BASE}/install.sh\",\"${BASE}/uninstall.sh\"]}"; then
               echo "::warning::Bitiful CDN cache refresh request failed; continuing to live verification."
             fi
           else
