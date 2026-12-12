@@ -275,7 +275,7 @@ def build_weight(
     noto_cmap = noto.getBestCmap()
     numeral_dot_overrides = {
         ("7", "."): -120,
-        (".", "9"): -146,
+        (".", "9"): -70,
         ("9", "."): -70,
         (".", "7"): -50,
     }
