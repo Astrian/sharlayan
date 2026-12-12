@@ -119,6 +119,9 @@ jobs:
           SHARLAYAN_CI_REQUIRE_XDELTA3: "1"
         run: cargo test --locked --all-targets -- --nocapture
 
+      - name: Run release manifest generator unit tests
+        run: python3 packaging/test_gen_update_manifest.py -v
+
   package-dry-run:
     name: Portable Linux Bundle Dry Run (ubuntu-22.04 / glibc 2.35)
     needs:
