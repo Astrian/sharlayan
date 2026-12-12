@@ -102,7 +102,7 @@ pub fn view_good_to_know<'a>(props: GoodToKnowProps<'a>) -> Element<'a, UiMessag
                 text("Sharlayan 是一款用于《最终幻想 XIV》中国服务器的第三方启动器。")
                     .size(FONT_BODY)
                     .color(p.text_primary),
-                text("虽然 Sharlayan 尽可能在开发过程中遵循（模拟）官方启动器的行为、保持游戏进程完整，也不会主动注入插件、外挂等作弊工具，但使用第三方启动器并非游戏用户协议中允许的行为。")
+                text("虽然 Sharlayan 尽可能在开发过程中遵循（模拟）官方启动器的行为、保持游戏进程完整，也不会主动注入插件、外挂等额外工具，但使用第三方启动器并非游戏用户协议中允许的行为。")
                     .size(FONT_BODY)
                     .color(p.text_primary),
                 rich_text![
