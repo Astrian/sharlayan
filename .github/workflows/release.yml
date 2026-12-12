@@ -5,11 +5,17 @@ on:
     tags:
       - "v*.*.*"
 
+# Queue duplicate runs for the same tag instead of racing on S4 / GitHub Release.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  UPDATE_CHANNEL: beta
 
 jobs:
   validate-tag:
@@ -58,6 +64,16 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Validate release-policy.json and manifest generator unit tests
+        run: |
+          python3 packaging/test_gen_update_manifest.py -v
+          python3 -c '
+          import json
+          from pathlib import Path
+          p = json.loads(Path("packaging/release-policy.json").read_text(encoding="utf-8"))
+          assert isinstance(p, dict) and isinstance(p.get("revoked", []), list)
+          '
 
   web-qa:
     name: Mobile Portal & LAN Crypto QA
@@ -158,10 +174,12 @@ jobs:
           SHARLAYAN_CI_REQUIRE_XDELTA3: "1"
         run: cargo test --locked --all-targets -- --nocapture
 
-  publish-release:
-    name: Build & Publish Portable Linux Release (tar.gz + AppImage)
-    permissions:
-      contents: write
+  # Separate build/packaging from publishing so:
+  # 1. Third-party Cargo build scripts never run in a job with signing or S4 secrets.
+  # 2. Re-running a failed publish job reuses the exact immutable tarball/AppImage bytes
+  #    (preventing hash drift against 365-day immutable CDN cache entries).
+  build-release:
+    name: Build & Package Portable Linux Release (tar.gz + AppImage)
     needs:
       - validate-tag
       - web-qa
@@ -171,10 +189,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install desktop-file-utils, file, openssl, and xxd
+      - name: Require public release configuration variables (fail-closed)
+        env:
+          RELEASE_PUBKEY_HEX: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
+          UPDATE_BASE: ${{ vars.SHARLAYAN_UPDATE_BASE }}
+        run: |
+          if [[ -z "${RELEASE_PUBKEY_HEX:-}" ]]; then
+            echo "ERROR: Repository variable SHARLAYAN_RELEASE_ED25519_PUBKEY is required for official releases!" >&2
+            exit 1
+          fi
+          if ! [[ "${RELEASE_PUBKEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PUBKEY must be a 64-character hex Ed25519 public key!" >&2
+            exit 1
+          fi
+          if [[ -z "${UPDATE_BASE:-}" ]] || [[ "${UPDATE_BASE}" != https://* ]]; then
+            echo "ERROR: Repository variable SHARLAYAN_UPDATE_BASE must be an https:// URL!" >&2
+            exit 1
+          fi
+
+      - name: Install desktop-file-utils and file
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils file openssl xxd
+          sudo apt-get install -y --no-install-recommends desktop-file-utils file
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -182,33 +218,16 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Require Ed25519 release signing key configuration (fail-closed)
-        env:
-          RELEASE_PUBKEY_HEX: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
-          RELEASE_PRIVKEY_PEM: ${{ secrets.SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM }}
-        run: |
-          if [[ -z "${RELEASE_PUBKEY_HEX:-}" ]]; then
-            echo "ERROR: Repository variable SHARLAYAN_RELEASE_ED25519_PUBKEY is required for official releases (refusing fail-open unsigned build)!" >&2
-            exit 1
-          fi
-          if ! [[ "${RELEASE_PUBKEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PUBKEY must be a 64-character hex Ed25519 public key!" >&2
-            exit 1
-          fi
-          if [[ -z "${RELEASE_PRIVKEY_PEM:-}" ]]; then
-            echo "ERROR: Repository secret SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM is missing!" >&2
-            exit 1
-          fi
-
       - name: Download lan-auth-dist artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: lan-auth-dist
           path: dist-staging/sharlayan/lan-auth-dist
 
-      - name: Build optimized release binary (with embedded Ed25519 pubkey & lan-auth-dist SHA-256)
+      - name: Build optimized release binary (with embedded Ed25519 pubkey, update base & lan-auth-dist SHA-256)
         env:
           SHARLAYAN_RELEASE_ED25519_PUBKEY: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
+          SHARLAYAN_UPDATE_BASE: ${{ vars.SHARLAYAN_UPDATE_BASE }}
         run: |
           (cd dist-staging/sharlayan/lan-auth-dist && sha256sum -c sha256sums.txt)
           DIST_ROOT_SHA256="$(sha256sum dist-staging/sharlayan/lan-auth-dist/sha256sums.txt | awk '{print $1}')"
@@ -218,11 +237,11 @@ jobs:
       - name: Audit ELF DT_NEEDED whitelist, GLIBC_2.35 ceiling, .desktop, and CLI smoke
         run: bash packaging/audit-release-binary.sh target/release/sharlayan --max-glibc 2.35
 
-      - name: Package tar.gz, AppImage, SHA256SUMS.txt, and verified Ed25519 detached signature
+      - name: Package tar.gz, AppImage, SHA256SUMS.txt, and unsigned latest.json manifest
         env:
-          RELEASE_PUBKEY_HEX: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
-          RELEASE_PRIVKEY_PEM: ${{ secrets.SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM }}
+          UPDATE_BASE: ${{ vars.SHARLAYAN_UPDATE_BASE }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           TAR_NAME="sharlayan-${TAG}-x86_64-linux.tar.gz"
           APPIMG_NAME="Sharlayan-${TAG}-x86_64.AppImage"
@@ -245,31 +264,277 @@ jobs:
           (cd release-out && sha256sum "$TAR_NAME" "$APPIMG_NAME" > SHA256SUMS.txt)
           cat release-out/SHA256SUMS.txt
 
+          python3 packaging/gen-update-manifest.py \
+            --tag "${TAG}" \
+            --channel "${UPDATE_CHANNEL}" \
+            --release-dir release-out \
+            --base-url "${UPDATE_BASE}" \
+            --github-repo "${GITHUB_REPOSITORY}" \
+            --notes-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
+            --policy packaging/release-policy.json \
+            --out release-out/latest.json
+          cat release-out/latest.json
+
+      - name: Upload immutable release bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-bundle
+          path: release-out
+          if-no-files-found: error
+
+  publish-release:
+    name: Sign & Publish Dual-Source Release (Bitiful S4 + GitHub)
+    permissions:
+      contents: write
+    needs:
+      - validate-tag
+      - build-release
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install openssl and xxd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssl xxd
+
+      - name: Require 1Password Service Account configuration (fail-closed)
+        env:
+          OP_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          OP_VAULT_NAME: ${{ secrets.OP_VAULT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OP_TOKEN:-}" ]]; then
+            echo "ERROR: Repository secret OP_SERVICE_ACCOUNT_TOKEN is missing!" >&2
+            exit 1
+          fi
+          if [[ -z "${OP_VAULT_NAME:-}" ]]; then
+            echo "ERROR: Repository secret OP_VAULT is missing!" >&2
+            exit 1
+          fi
+
+      - name: Load release secrets from 1Password
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
+        with:
+          export-env: true
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          BITIFUL_S4_ACCESS_KEY: op://${{ secrets.OP_VAULT }}/action_config/BITIFUL_S4_ACCESS_KEY
+          BITIFUL_S4_SECRET_KEY: op://${{ secrets.OP_VAULT }}/action_config/BITIFUL_S4_SECRET_KEY
+          BITIFUL_API_TOKEN: op://${{ secrets.OP_VAULT }}/action_config/BITIFUL_API_TOKEN
+          SHARLAYAN_BUCKET: op://${{ secrets.OP_VAULT }}/action_config/SHARLAYAN_BUCKET
+          SHARLAYAN_UPDATE_BASE: op://${{ secrets.OP_VAULT }}/action_config/SHARLAYAN_UPDATE_BASE
+          SHARLAYAN_RELEASE_ED25519_PUBKEY: op://${{ secrets.OP_VAULT }}/action_config/SHARLAYAN_RELEASE_ED25519_PUBKEY
+          SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM: op://${{ secrets.OP_VAULT }}/action_config/SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM
+
+      - name: Validate loaded 1Password secrets and cross-check public build variables
+        env:
+          BUILD_PUBKEY_HEX: ${{ vars.SHARLAYAN_RELEASE_ED25519_PUBKEY }}
+          BUILD_UPDATE_BASE: ${{ vars.SHARLAYAN_UPDATE_BASE }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SHARLAYAN_RELEASE_ED25519_PUBKEY:-}" ]] || ! [[ "${SHARLAYAN_RELEASE_ED25519_PUBKEY}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PUBKEY from 1Password must be a 64-character hex Ed25519 public key!" >&2
+            exit 1
+          fi
+          if [[ "${SHARLAYAN_RELEASE_ED25519_PUBKEY,,}" != "${BUILD_PUBKEY_HEX,,}" ]]; then
+            echo "ERROR: 1Password SHARLAYAN_RELEASE_ED25519_PUBKEY does not match GitHub Variable SHARLAYAN_RELEASE_ED25519_PUBKEY!" >&2
+            exit 1
+          fi
+          if [[ -z "${SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM:-}" ]]; then
+            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM from 1Password is missing!" >&2
+            exit 1
+          fi
+          if [[ -z "${SHARLAYAN_BUCKET:-}" ]]; then
+            echo "ERROR: SHARLAYAN_BUCKET from 1Password is missing!" >&2
+            exit 1
+          fi
+          if [[ -z "${SHARLAYAN_UPDATE_BASE:-}" ]] || [[ "${SHARLAYAN_UPDATE_BASE}" != https://* ]]; then
+            echo "ERROR: SHARLAYAN_UPDATE_BASE from 1Password must be an https:// URL!" >&2
+            exit 1
+          fi
+          if [[ "${SHARLAYAN_UPDATE_BASE%/}" != "${BUILD_UPDATE_BASE%/}" ]]; then
+            echo "ERROR: 1Password SHARLAYAN_UPDATE_BASE does not match GitHub Variable SHARLAYAN_UPDATE_BASE!" >&2
+            exit 1
+          fi
+          if [[ -z "${BITIFUL_S4_ACCESS_KEY:-}" ]] || [[ -z "${BITIFUL_S4_SECRET_KEY:-}" ]]; then
+            echo "ERROR: BITIFUL_S4_ACCESS_KEY / BITIFUL_S4_SECRET_KEY from 1Password are required!" >&2
+            exit 1
+          fi
+
+      - name: Download immutable release bundle artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+          path: release-out
+
+      - name: Sign SHA256SUMS.txt & latest.json (Ed25519) and stage S4 / GitHub asset sets
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          TAR_NAME="sharlayan-${TAG}-x86_64-linux.tar.gz"
+          APPIMG_NAME="Sharlayan-${TAG}-x86_64.AppImage"
+
+          (cd release-out && sha256sum -c SHA256SUMS.txt)
+
           KEY_TMP="$(mktemp /tmp/sharlayan-sign.XXXXXX)"
-          PUB_TMP="$(mktemp /tmp/sharlayan-pub.XXXXXX)"
-          chmod 0600 "$KEY_TMP" "$PUB_TMP"
-          trap 'rm -f "$KEY_TMP" "$PUB_TMP"' EXIT
-          printf '%s\n' "$RELEASE_PRIVKEY_PEM" > "$KEY_TMP"
+          PUB_PATH="/tmp/sharlayan-release-pub.pem"
+          chmod 0600 "$KEY_TMP"
+          trap 'rm -f "$KEY_TMP"' EXIT
+
+          # Reconstruct standard PKCS#8 PEM from headerless base64 body stored in 1Password
+          # (also tolerates full PEM if headers/footers are present).
+          PRIV_BODY="$(
+            printf '%s' "$SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM" \
+              | sed -e 's/-----BEGIN PRIVATE KEY-----//g' -e 's/-----END PRIVATE KEY-----//g' \
+              | tr -d '[:space:]'
+          )"
+          if [[ -z "$PRIV_BODY" ]]; then
+            echo "ERROR: SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM is empty after normalization!" >&2
+            exit 1
+          fi
+          {
+            echo "-----BEGIN PRIVATE KEY-----"
+            printf '%s\n' "$PRIV_BODY" | fold -w 64
+            echo "-----END PRIVATE KEY-----"
+          } > "$KEY_TMP"
 
           DERIVED_HEX="$(openssl pkey -in "$KEY_TMP" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
-          if [[ "${DERIVED_HEX,,}" != "${RELEASE_PUBKEY_HEX,,}" ]]; then
+          if [[ "${DERIVED_HEX,,}" != "${SHARLAYAN_RELEASE_ED25519_PUBKEY,,}" ]]; then
             echo "ERROR: SHARLAYAN_RELEASE_ED25519_PRIVKEY_PEM does not match SHARLAYAN_RELEASE_ED25519_PUBKEY!" >&2
             exit 1
           fi
-          openssl pkey -in "$KEY_TMP" -pubout -out "$PUB_TMP"
-          openssl pkeyutl -sign -inkey "$KEY_TMP" -rawin \
-            -in release-out/SHA256SUMS.txt \
-            -out release-out/SHA256SUMS.txt.sig
-          openssl pkeyutl -verify -pubin -inkey "$PUB_TMP" -rawin \
-            -in release-out/SHA256SUMS.txt \
-            -sigfile release-out/SHA256SUMS.txt.sig
-          test "$(wc -c < release-out/SHA256SUMS.txt.sig)" -eq 64
-          rm -f "$KEY_TMP" "$PUB_TMP"
-          echo "✓ Signed & verified SHA256SUMS.txt.sig (64-byte Ed25519 signature)"
+          openssl pkey -in "$KEY_TMP" -pubout -out "$PUB_PATH"
 
-      - name: Publish GitHub Release
+          for FILE in SHA256SUMS.txt latest.json; do
+            openssl pkeyutl -sign -inkey "$KEY_TMP" -rawin \
+              -in "release-out/${FILE}" \
+              -out "release-out/${FILE}.sig"
+            openssl pkeyutl -verify -pubin -inkey "$PUB_PATH" -rawin \
+              -in "release-out/${FILE}" \
+              -sigfile "release-out/${FILE}.sig"
+            test "$(wc -c < "release-out/${FILE}.sig")" -eq 64
+          done
+          rm -f "$KEY_TMP"
+          echo "✓ Signed & verified SHA256SUMS.txt.sig and latest.json.sig (64-byte Ed25519)"
+
+          # Stage separate directories so channel-prefixed GitHub fallback manifests
+          # are never uploaded into the immutable S4 /releases/<tag>/ prefix.
+          mkdir -p s4-release gh-release
+          cp \
+            "release-out/${TAR_NAME}" \
+            "release-out/${APPIMG_NAME}" \
+            release-out/SHA256SUMS.txt \
+            release-out/SHA256SUMS.txt.sig \
+            release-out/latest.json \
+            release-out/latest.json.sig \
+            s4-release/
+
+          cp \
+            "release-out/${TAR_NAME}" \
+            "release-out/${APPIMG_NAME}" \
+            release-out/SHA256SUMS.txt \
+            release-out/SHA256SUMS.txt.sig \
+            gh-release/
+          cp release-out/latest.json "gh-release/${UPDATE_CHANNEL}-latest.json"
+          cp release-out/latest.json.sig "gh-release/${UPDATE_CHANNEL}-latest.json.sig"
+
+      - name: Upload immutable release artifacts to Bitiful S4 and read-back verify via CDN
+        env:
+          AWS_DEFAULT_REGION: cn-east-1
+          # Disable AWS CLI v2.23+ default CRC32/streaming trailer checksums for S3-compatible S4.
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+          export AWS_ACCESS_KEY_ID="$BITIFUL_S4_ACCESS_KEY"
+          export AWS_SECRET_ACCESS_KEY="$BITIFUL_S4_SECRET_KEY"
+          TAG="${GITHUB_REF_NAME}"
+          BASE="${SHARLAYAN_UPDATE_BASE%/}"
+          TAR_NAME="sharlayan-${TAG}-x86_64-linux.tar.gz"
+          APPIMG_NAME="Sharlayan-${TAG}-x86_64.AppImage"
+          PUB_PATH="/tmp/sharlayan-release-pub.pem"
+
+          # 1) Upload immutable versioned artifacts (including archived latest.json + .sig)
+          aws --endpoint-url https://s3.bitiful.net s3 cp s4-release/ "s3://${SHARLAYAN_BUCKET}/releases/${TAG}/" \
+            --recursive \
+            --cache-control "public, max-age=31536000, immutable"
+
+          # 2) Read-back verify SHA256SUMS.txt, archived manifest signature, and both binary streams
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+            "${BASE}/releases/${TAG}/SHA256SUMS.txt" -o /tmp/remote-sums.txt
+          cmp -s s4-release/SHA256SUMS.txt /tmp/remote-sums.txt
+
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+            "${BASE}/releases/${TAG}/latest.json" -o /tmp/remote-archived-latest.json
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+            "${BASE}/releases/${TAG}/latest.json.sig" -o /tmp/remote-archived-latest.json.sig
+          openssl pkeyutl -verify -pubin -inkey "$PUB_PATH" -rawin \
+            -in /tmp/remote-archived-latest.json \
+            -sigfile /tmp/remote-archived-latest.json.sig
+
+          for ASSET in "$TAR_NAME" "$APPIMG_NAME"; do
+            EXPECTED_HASH="$(awk -v f="$ASSET" '$2 == f { print $1; exit }' s4-release/SHA256SUMS.txt)"
+            test -n "$EXPECTED_HASH"
+            ACTUAL_HASH="$(
+              curl -fsSL --retry 3 --retry-delay 2 --max-time 180 \
+                "${BASE}/releases/${TAG}/${ASSET}" | sha256sum | awk '{print $1}'
+            )"
+            if [[ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]]; then
+              echo "ERROR: CDN read-back SHA-256 mismatch for ${ASSET} (expected=${EXPECTED_HASH}, got=${ACTUAL_HASH})" >&2
+              exit 1
+            fi
+            echo "✓ Verified CDN read-back SHA-256 for ${ASSET}"
+          done
+
+      - name: Publish GitHub Release (fallback origin & release notes)
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          prerelease: false
           generate_release_notes: true
           fail_on_unmatched_files: true
-          files: release-out/*
+          files: gh-release/*
+
+      - name: Switch mutable Bitiful channel pointer, refresh CDN, and verify live manifest
+        env:
+          AWS_DEFAULT_REGION: cn-east-1
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+          export AWS_ACCESS_KEY_ID="$BITIFUL_S4_ACCESS_KEY"
+          export AWS_SECRET_ACCESS_KEY="$BITIFUL_S4_SECRET_KEY"
+          TAG="${GITHUB_REF_NAME}"
+          BASE="${SHARLAYAN_UPDATE_BASE%/}"
+          PUB_PATH="/tmp/sharlayan-release-pub.pem"
+
+          # Upload signature first, then manifest pointer last (atomic switchover).
+          aws --endpoint-url https://s3.bitiful.net s3 cp \
+            s4-release/latest.json.sig "s3://${SHARLAYAN_BUCKET}/${UPDATE_CHANNEL}/latest.json.sig" \
+            --content-type "application/octet-stream" \
+            --cache-control "no-cache, max-age=0"
+          aws --endpoint-url https://s3.bitiful.net s3 cp \
+            s4-release/latest.json "s3://${SHARLAYAN_BUCKET}/${UPDATE_CHANNEL}/latest.json" \
+            --content-type "application/json" \
+            --cache-control "no-cache, max-age=0"
+
+          # Best-effort CDN cache refresh (warning only; never blocks a published release).
+          if [[ -n "${BITIFUL_API_TOKEN:-}" ]]; then
+            if ! curl -fsS --max-time 15 -X POST https://api.bitiful.com/cdn/cache/refresh \
+              -H "Authorization: ${BITIFUL_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "{\"type\":\"url\",\"url_list\":[\"${BASE}/${UPDATE_CHANNEL}/latest.json\",\"${BASE}/${UPDATE_CHANNEL}/latest.json.sig\"]}"; then
+              echo "::warning::Bitiful CDN cache refresh request failed; continuing to live verification."
+            fi
+          else
+            echo "::warning::BITIFUL_API_TOKEN is not set; skipping CDN cache refresh call."
+          fi
+
+          # Post-publish live verification against public CDN endpoint.
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+            "${BASE}/${UPDATE_CHANNEL}/latest.json" -o /tmp/pub.json
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+            "${BASE}/${UPDATE_CHANNEL}/latest.json.sig" -o /tmp/pub.sig
+          openssl pkeyutl -verify -pubin -inkey "$PUB_PATH" -rawin \
+            -in /tmp/pub.json -sigfile /tmp/pub.sig
+          jq -e --arg v "${TAG#v}" --arg ch "${UPDATE_CHANNEL}" \
+            '.schema == 1 and .version == $v and .channel == $ch' /tmp/pub.json
+          echo "✓ Live ${UPDATE_CHANNEL} manifest verified at ${BASE}/${UPDATE_CHANNEL}/latest.json"
