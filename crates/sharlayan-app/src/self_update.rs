@@ -1275,24 +1275,29 @@ fn extract_and_commit_tarball(
     // Run `--help` startup smoke test BEFORE mutating `lan-auth-dist/` or the running executable!
     smoke_test_staged_executable(&staged_bin, false)?;
 
-    // Sync & atomically replace `lan-auth-dist/` first if included in the tarball
-    let staged_web = payload_root.join("lan-auth-dist");
-    if staged_web.is_dir() {
-        let dest_web = install_dir.join("lan-auth-dist");
-        let old_web = install_dir.join(".lan-auth-dist.old.tmp");
-        let _ = fs::remove_dir_all(&old_web);
-        if dest_web.exists() {
-            fs::rename(&dest_web, &old_web)
-                .map_err(|e| format!("备份旧版局域网登录前端资源失败: {e}"))?;
-        }
-        if let Err(e) = fs::rename(&staged_web, &dest_web) {
-            // Rollback old web assets if rename failed
-            if old_web.exists() {
-                let _ = fs::rename(&old_web, &dest_web);
+    // Sync & atomically replace `lan-auth-dist/` and `fonts/` first if included in the tarball
+    for (subdir, label) in [
+        ("lan-auth-dist", "局域网登录前端资源"),
+        ("fonts", "内置界面字体资源"),
+    ] {
+        let staged_dir = payload_root.join(subdir);
+        if staged_dir.is_dir() {
+            let dest_dir = install_dir.join(subdir);
+            let old_dir = install_dir.join(format!(".{subdir}.old.tmp"));
+            let _ = fs::remove_dir_all(&old_dir);
+            if dest_dir.exists() {
+                fs::rename(&dest_dir, &old_dir)
+                    .map_err(|e| format!("备份旧版{label}失败: {e}"))?;
             }
-            return Err(format!("替换局域网登录前端资源失败: {e}"));
+            if let Err(e) = fs::rename(&staged_dir, &dest_dir) {
+                // Rollback old assets if rename failed
+                if old_dir.exists() {
+                    let _ = fs::rename(&old_dir, &dest_dir);
+                }
+                return Err(format!("替换{label}失败: {e}"));
+            }
+            let _ = fs::remove_dir_all(&old_dir);
         }
-        let _ = fs::remove_dir_all(&old_web);
     }
 
     // Preserve previous executable at `<target_exe_path>.old` (zero-gap hardlink/copy) and
@@ -1788,6 +1793,10 @@ mod tests {
         let tar_gz = build_synthetic_tar_gz(&[
             ("sharlayan/sharlayan", &new_elf),
             ("sharlayan/lan-auth-dist/index.html", new_portal_html),
+            (
+                "sharlayan/fonts/SharlayanUISans/SharlayanUISans-Regular.ttf",
+                b"TTF_V0_2_0_REGULAR",
+            ),
         ]);
         let broken_tar_gz = build_synthetic_tar_gz(&[("sharlayan/sharlayan", &broken_elf)]);
 
@@ -2238,6 +2247,10 @@ mod tests {
         assert_eq!(
             fs::read(opt_dir.join("lan-auth-dist/index.html")).unwrap(),
             new_portal_html
+        );
+        assert_eq!(
+            fs::read(opt_dir.join("fonts/SharlayanUISans/SharlayanUISans-Regular.ttf")).unwrap(),
+            b"TTF_V0_2_0_REGULAR"
         );
         assert_eq!(
             fs::metadata(&exe_path).unwrap().permissions().mode() & 0o777,

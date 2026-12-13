@@ -69,15 +69,22 @@ else
     fi
 
     ALLO_VF="${WORK_DIR}/AlloVariable.ttf"
-    if [[ -f "packaging/build-ui-font.py" ]] && command -v uv >/dev/null 2>&1; then
+    if [[ -f "packaging/build-ui-font.py" ]] && (command -v uv >/dev/null 2>&1 || python3 -c "import fontTools" >/dev/null 2>&1); then
         echo "↓ Downloading AlloVariable.ttf (SIL OFL 1.1) and synthesizing Sharlayan UI Sans..."
         curl -fsSL -o "$ALLO_VF" \
             "https://raw.githubusercontent.com/joshpuckett/allo/main/fonts/variable/AlloVariable.ttf"
         mkdir -p "${APPDIR}/usr/share/fonts/SharlayanUISans"
-        uv run --with fonttools packaging/build-ui-font.py \
-            --allo "$ALLO_VF" \
-            --noto-dir "$NOTO_STAGE" \
-            --out-dir "${APPDIR}/usr/share/fonts/SharlayanUISans"
+        if command -v uv >/dev/null 2>&1; then
+            uv run --with fonttools packaging/build-ui-font.py \
+                --allo "$ALLO_VF" \
+                --noto-dir "$NOTO_STAGE" \
+                --out-dir "${APPDIR}/usr/share/fonts/SharlayanUISans"
+        else
+            python3 packaging/build-ui-font.py \
+                --allo "$ALLO_VF" \
+                --noto-dir "$NOTO_STAGE" \
+                --out-dir "${APPDIR}/usr/share/fonts/SharlayanUISans"
+        fi
         echo "✓ Synthesized and bundled Sharlayan UI Sans (Regular + Bold)"
     else
         mkdir -p "${APPDIR}/usr/share/fonts/NotoSansSC"
