@@ -207,10 +207,11 @@ jobs:
             exit 1
           fi
 
-      - name: Install desktop-file-utils and file
+      - name: Install desktop-file-utils, file, and fonttools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils file
+          sudo apt-get install -y --no-install-recommends desktop-file-utils file python3-pip
+          python3 -m pip install --no-cache-dir fonttools
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -237,6 +238,26 @@ jobs:
       - name: Audit ELF DT_NEEDED whitelist, GLIBC_2.35 ceiling, .desktop, and CLI smoke
         run: bash packaging/audit-release-binary.sh target/release/sharlayan --max-glibc 2.35
 
+      - name: Synthesize static TrueType Sharlayan UI Sans (Allo + Noto Sans SC)
+        run: |
+          set -euo pipefail
+          FONT_STAGE="/tmp/sharlayan-font-build"
+          rm -rf "$FONT_STAGE"
+          mkdir -p "$FONT_STAGE/NotoSansSC" dist-staging/sharlayan/fonts/SharlayanUISans
+          curl -fsSL --retry 3 --retry-delay 2 -o "$FONT_STAGE/AlloVariable.ttf" \
+            "https://raw.githubusercontent.com/joshpuckett/allo/main/fonts/variable/AlloVariable.ttf"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$FONT_STAGE/NotoSansSC/NotoSansSC-Regular.ttf" \
+            "https://fonts.gstatic.com/s/notosanssc/v41/k3kCo84MPvpLmixcA63oeAL7Iqp5IZJF9bmaG9_FnYw.ttf"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$FONT_STAGE/NotoSansSC/NotoSansSC-Bold.ttf" \
+            "https://fonts.gstatic.com/s/notosanssc/v41/k3kCo84MPvpLmixcA63oeAL7Iqp5IZJF9bmaGzjCnYw.ttf"
+          python3 packaging/build-ui-font.py \
+            --allo "$FONT_STAGE/AlloVariable.ttf" \
+            --noto-dir "$FONT_STAGE/NotoSansSC" \
+            --out-dir dist-staging/sharlayan/fonts/SharlayanUISans
+          test -s dist-staging/sharlayan/fonts/SharlayanUISans/SharlayanUISans-Regular.ttf
+          test -s dist-staging/sharlayan/fonts/SharlayanUISans/SharlayanUISans-Bold.ttf
+          ls -lh dist-staging/sharlayan/fonts/SharlayanUISans/
+
       - name: Package tar.gz, AppImage, SHA256SUMS.txt, and unsigned latest.json manifest
         env:
           UPDATE_BASE: ${{ vars.SHARLAYAN_UPDATE_BASE }}
@@ -258,10 +279,11 @@ jobs:
           cp packaging/uninstall.sh release-out/uninstall.sh
 
           tar -C dist-staging -czf "release-out/${TAR_NAME}" sharlayan
-          bash packaging/build-appimage.sh \
-            target/release/sharlayan \
-            dist-staging/sharlayan/lan-auth-dist \
-            "release-out/${APPIMG_NAME}"
+          SHARLAYAN_UI_FONT_DIR="dist-staging/sharlayan/fonts/SharlayanUISans" \
+            bash packaging/build-appimage.sh \
+              target/release/sharlayan \
+              dist-staging/sharlayan/lan-auth-dist \
+              "release-out/${APPIMG_NAME}"
           "./release-out/${APPIMG_NAME}" --appimage-extract-and-run --help
 
           (cd release-out && sha256sum "$TAR_NAME" "$APPIMG_NAME" > SHA256SUMS.txt)

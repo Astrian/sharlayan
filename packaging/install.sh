@@ -26,6 +26,14 @@ if [[ -d "${SCRIPT_DIR}/lan-auth-dist" ]]; then
     mv "${OPT_DIR}/lan-auth-dist.new" "${OPT_DIR}/lan-auth-dist"
 fi
 
+if [[ -d "${SCRIPT_DIR}/fonts" ]]; then
+    rm -rf "${OPT_DIR}/fonts.new"
+    cp -r "${SCRIPT_DIR}/fonts" "${OPT_DIR}/fonts.new"
+    chmod -R u=rwX,go=rX "${OPT_DIR}/fonts.new"
+    rm -rf "${OPT_DIR}/fonts"
+    mv "${OPT_DIR}/fonts.new" "${OPT_DIR}/fonts"
+fi
+
 ln -sfn "${OPT_DIR}/sharlayan" "${BIN_DIR}/sharlayan"
 
 if [[ -f "${SCRIPT_DIR}/sharlayan.svg" ]]; then

@@ -133,10 +133,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install desktop-file-utils and file
+      - name: Install desktop-file-utils, file, and fonttools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils file
+          sudo apt-get install -y --no-install-recommends desktop-file-utils file python3-pip
+          python3 -m pip install --no-cache-dir fonttools
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -160,6 +161,25 @@ jobs:
       - name: Audit ELF DT_NEEDED whitelist, GLIBC_2.35 ceiling, .desktop, and CLI smoke
         run: bash packaging/audit-release-binary.sh target/release/sharlayan --max-glibc 2.35
 
+      - name: Synthesize static TrueType Sharlayan UI Sans (Allo + Noto Sans SC)
+        run: |
+          set -euo pipefail
+          FONT_STAGE="/tmp/sharlayan-font-build"
+          rm -rf "$FONT_STAGE"
+          mkdir -p "$FONT_STAGE/NotoSansSC" dist-staging/sharlayan/fonts/SharlayanUISans
+          curl -fsSL --retry 3 --retry-delay 2 -o "$FONT_STAGE/AlloVariable.ttf" \
+            "https://raw.githubusercontent.com/joshpuckett/allo/main/fonts/variable/AlloVariable.ttf"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$FONT_STAGE/NotoSansSC/NotoSansSC-Regular.ttf" \
+            "https://fonts.gstatic.com/s/notosanssc/v41/k3kCo84MPvpLmixcA63oeAL7Iqp5IZJF9bmaG9_FnYw.ttf"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$FONT_STAGE/NotoSansSC/NotoSansSC-Bold.ttf" \
+            "https://fonts.gstatic.com/s/notosanssc/v41/k3kCo84MPvpLmixcA63oeAL7Iqp5IZJF9bmaGzjCnYw.ttf"
+          python3 packaging/build-ui-font.py \
+            --allo "$FONT_STAGE/AlloVariable.ttf" \
+            --noto-dir "$FONT_STAGE/NotoSansSC" \
+            --out-dir dist-staging/sharlayan/fonts/SharlayanUISans
+          test -s dist-staging/sharlayan/fonts/SharlayanUISans/SharlayanUISans-Regular.ttf
+          test -s dist-staging/sharlayan/fonts/SharlayanUISans/SharlayanUISans-Bold.ttf
+
       - name: Assemble dry-run release tarball & smoke-test user-space install.sh
         run: |
           mkdir -p dist-staging/sharlayan
@@ -167,8 +187,9 @@ jobs:
           cp crates/sharlayan-app/assets/sharlayan.desktop dist-staging/sharlayan/sharlayan.desktop
           cp crates/sharlayan-app/assets/icons/sharlayan.svg dist-staging/sharlayan/sharlayan.svg
           cp packaging/install.sh dist-staging/sharlayan/install.sh
+          cp packaging/uninstall.sh dist-staging/sharlayan/uninstall.sh
           cp UNLICENSE dist-staging/sharlayan/UNLICENSE
-          chmod +x dist-staging/sharlayan/sharlayan dist-staging/sharlayan/install.sh
+          chmod +x dist-staging/sharlayan/sharlayan dist-staging/sharlayan/install.sh dist-staging/sharlayan/uninstall.sh
 
           # Smoke-test install.sh in an isolated temporary $HOME
           SMOKE_HOME="/tmp/sharlayan-install-smoke"
@@ -179,15 +200,18 @@ jobs:
           desktop-file-validate "$SMOKE_HOME/.local/share/applications/sharlayan.desktop"
           test -f "$SMOKE_HOME/.local/opt/sharlayan/lan-auth-dist/index.html"
           test -f "$SMOKE_HOME/.local/opt/sharlayan/lan-auth-dist/sha256sums.txt"
+          test -s "$SMOKE_HOME/.local/opt/sharlayan/fonts/SharlayanUISans/SharlayanUISans-Regular.ttf"
+          test -s "$SMOKE_HOME/.local/opt/sharlayan/fonts/SharlayanUISans/SharlayanUISans-Bold.ttf"
           test -f "$SMOKE_HOME/.local/share/icons/hicolor/scalable/apps/sharlayan.svg"
 
           # Create dry-run tarball + AppImage + SHA256SUMS.txt (no GitHub Release published)
           mkdir -p release-dryrun-out
           tar -C dist-staging -czf release-dryrun-out/sharlayan-dryrun-x86_64-linux.tar.gz sharlayan
-          bash packaging/build-appimage.sh \
-            target/release/sharlayan \
-            dist-staging/sharlayan/lan-auth-dist \
-            release-dryrun-out/Sharlayan-dryrun-x86_64.AppImage
+          SHARLAYAN_UI_FONT_DIR="dist-staging/sharlayan/fonts/SharlayanUISans" \
+            bash packaging/build-appimage.sh \
+              target/release/sharlayan \
+              dist-staging/sharlayan/lan-auth-dist \
+              release-dryrun-out/Sharlayan-dryrun-x86_64.AppImage
           ./release-dryrun-out/Sharlayan-dryrun-x86_64.AppImage --appimage-extract-and-run --help
           (cd release-dryrun-out && sha256sum sharlayan-dryrun-x86_64-linux.tar.gz Sharlayan-dryrun-x86_64.AppImage > SHA256SUMS.txt)
           cat release-dryrun-out/SHA256SUMS.txt
