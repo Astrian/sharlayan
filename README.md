@@ -32,13 +32,24 @@
 
 ## 快速使用
 
-### 一键安装（SteamOS / Bazzite / Linux 掌机桌面模式）
+### 一键安装
+
+以 Steam Deck、Bazzite 掌机分支，或其他默认进入 Steam Gamescope 游戏模式的 Linux 发行版为例：
+
+- 启动 Steam Deck，并等待登录完毕、进入主页
+- 点按 STEAM 键弹出左侧菜单，选择「电源」，然后在对话框中选择「切换至桌面」并确认
+- 进入桌面后，点击底部任务栏左侧的应用程序列表按钮，在列表中找到 Konsole 程序
+- 输入以下指令之一，以执行 Sharlayan 安装脚本：
 
 ```bash
-curl -fsSL https://sharlayan.astrianzheng.cn/install.sh | bash -s -- --add-to-steam
+# 短链（方便掌机虚拟键盘输入）
+curl -fsSL https://astrian.link/sharlayan.sh | bash
+
+# 或直连国内主源（如短链访问较慢）
+curl -fsSL https://sharlayan.astrianzheng.cn/install.sh | bash
 ```
 
-脚本会自动获取并校验签名清单（Ed25519 + SHA-256），将启动器安装到 `~/.local/opt/sharlayan`，注册桌面入口并添加到 Steam 游戏库（省略 `--add-to-steam` 则仅安装启动器；亦可在应用内「偏好设置」随时添加到 Steam）。
+可通过 `bash -s -- --add-to-steam` 或 `--no-steam` 指定同时添加至 Steam 游戏库以便在游戏模式内访问，亦可在应用内「偏好设置」随时添加。
 
 ### 卸载
 
@@ -51,7 +62,7 @@ sharlayan uninstall --purge
 ```
 
 - 也可从[发布版本（Releases）页面](https://github.com/Astrian/sharlayan/releases)直接下载 AppImage 文件运行；首次使用可在「设置」中选择游戏存储位置与 Proton 版本。
-- 面向开发者与 AI 代理的仓库结构、技术实现说明、构建命令及详细文档入口，请参见 [AGENTS.md](./AGENTS.md)。
+- 面向开发者与 AI 代理的仓库结构、技术实现说明、构建命令及详细文档入口，参见 [AGENTS.md](./AGENTS.md)。
 
 ## 开源与安全边界
 
