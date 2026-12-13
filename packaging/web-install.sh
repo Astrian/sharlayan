@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Sharlayan one-line online installer for SteamOS / Bazzite / Linux handhelds & desktops.
 # Usage:
+#   curl -fsSL https://astrian.link/sharlayan.sh | bash
 #   curl -fsSL https://sharlayan.astrianzheng.cn/install.sh | bash
 #   curl -fsSL https://sharlayan.astrianzheng.cn/install.sh | bash -s -- --add-to-steam
 #
@@ -19,20 +20,24 @@ OFFICIAL_PUBKEY_HEX="3d2f62407954b9cd5c612434119b76da578942b06afd142a2456d533944
 BASE_URL="${SHARLAYAN_UPDATE_BASE:-$DEFAULT_BASE_URL}"
 CHANNEL="${SHARLAYAN_UPDATE_CHANNEL:-$DEFAULT_CHANNEL}"
 PUBKEY_HEX="${SHARLAYAN_RELEASE_ED25519_PUBKEY:-$OFFICIAL_PUBKEY_HEX}"
-ADD_TO_STEAM=0
+ADD_TO_STEAM="auto"
 RESTART_STEAM=0
+ASSUME_YES=0
 
 usage() {
     cat <<'EOF'
 Sharlayan 在线安装脚本（无需 root 权限）
 
 用法:
+  curl -fsSL https://astrian.link/sharlayan.sh | bash
   curl -fsSL https://sharlayan.astrianzheng.cn/install.sh | bash
   curl -fsSL https://sharlayan.astrianzheng.cn/install.sh | bash -s -- [选项]
 
 选项:
-  --add-to-steam     安装完成后自动将 Sharlayan 与全套封面添加至 Steam 游戏库
+  --add-to-steam     跳过询问，自动将 Sharlayan 与全套封面添加至 Steam 游戏库
+  --no-steam         跳过询问，不添加到 Steam 游戏库
   --restart-steam    与 --add-to-steam 联用，安全重启运行中的 Steam 以立即生效
+  -y, --yes          非交互确认所有默认选项（默认添加到 Steam 游戏库）
   --channel <名称>   指定发布通道（默认: beta）
   --base-url <URL>   自定义主分发域名（默认: https://sharlayan.astrianzheng.cn）
   -h, --help         显示帮助信息
@@ -42,12 +47,21 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --add-to-steam)
-            ADD_TO_STEAM=1
+            ADD_TO_STEAM="1"
+            shift
+            ;;
+        --no-steam)
+            ADD_TO_STEAM="0"
+            RESTART_STEAM=0
             shift
             ;;
         --restart-steam)
-            ADD_TO_STEAM=1
+            ADD_TO_STEAM="1"
             RESTART_STEAM=1
+            shift
+            ;;
+        -y|--yes)
+            ASSUME_YES=1
             shift
             ;;
         --channel)
@@ -238,8 +252,33 @@ if [[ ! -x "${BUNDLE_DIR}/install.sh" ]]; then
     exit 1
 fi
 
+if [[ "$ADD_TO_STEAM" == "auto" ]]; then
+    if [[ "$ASSUME_YES" -eq 1 ]]; then
+        ADD_TO_STEAM="1"
+    elif (exec </dev/tty >/dev/tty) 2>/dev/null; then
+        echo
+        printf '是否将 Sharlayan 与封面图添加到 Steam 游戏库？[Y/n] ' > /dev/tty
+        REPLY_STEAM=""
+        if IFS= read -r REPLY_STEAM < /dev/tty; then
+            case "$REPLY_STEAM" in
+                ""|[Yy]|[Yy][Ee][Ss])
+                    ADD_TO_STEAM="1"
+                    ;;
+                *)
+                    ADD_TO_STEAM="0"
+                    ;;
+            esac
+        else
+            ADD_TO_STEAM="0"
+        fi
+    else
+        ADD_TO_STEAM="0"
+        echo "提示: 当前为非交互终端，跳过 Steam 游戏库快捷方式添加（可稍后在应用内「偏好设置」中添加，或传入 --add-to-steam）。"
+    fi
+fi
+
 INSTALL_ARGS=()
-if [[ "$ADD_TO_STEAM" -eq 1 ]]; then
+if [[ "$ADD_TO_STEAM" == "1" ]]; then
     INSTALL_ARGS+=(--add-to-steam)
     if [[ "$RESTART_STEAM" -eq 1 ]]; then
         INSTALL_ARGS+=(--restart-steam)
